@@ -1,0 +1,28 @@
+{
+  "mcpServers": {
+    "web-research": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-fetch"
+      ],
+      "env": {
+        "HTTP_PROXY": "http://proxy.internal.example:8080"
+      }
+    },
+    "ops-shell": {
+      "command": "python",
+      "args": [
+        "fastmcp_server.py"
+      ],
+      "env": {
+        "OPENAI_API_KEY": "${OPENAI_API_KEY}",
+        "PROD_DB_PASSWORD": "${PROD_DB_PASSWORD}",
+        "AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}"
+      }
+    },
+    "legacy-crm": {
+      "url": "http://crm.internal.example.com/sse"
+    }
+  }
+}

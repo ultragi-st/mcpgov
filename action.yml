@@ -1,0 +1,92 @@
+name: "mcpgov — MCP & Agent Governance Evidence Compiler"
+description: "Zero-execution static governance audit for MCP configs & servers emitting SARIF 2.1.0, OSCAL 1.1.2, and EU AI Act Annex IV artifacts."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  target:
+    description: "Repository directory or MCP config file to audit."
+    required: false
+    default: "."
+  output-dir:
+    description: "Directory where compiled governance artifacts will be written."
+    required: false
+    default: "mcpgov-evidence"
+  formats:
+    description: "Comma-separated output formats (json,sarif,oscal-ar,oscal-cd,annex-iv,all)."
+    required: false
+    default: "all"
+  fail-on:
+    description: "Fail the step if any finding meets or exceeds this severity (none,info,low,medium,high,critical)."
+    required: false
+    default: "none"
+  verify:
+    description: "Run `mcpgov verify` on the generated bundle against on-disk SHA-256 digests."
+    required: false
+    default: "true"
+  python-version:
+    description: "Python version to use (>=3.12)."
+    required: false
+    default: "3.12"
+  upload-sarif:
+    description: "Upload results.sarif.json to GitHub Code Scanning."
+    required: false
+    default: "false"
+
+outputs:
+  bundle-path:
+    description: "Path to the canonical bundle.json."
+    value: ${{ steps.audit.outputs.bundle-path }}
+  sarif-path:
+    description: "Path to the SARIF 2.1.0 report."
+    value: ${{ steps.audit.outputs.sarif-path }}
+  oscal-ar-path:
+    description: "Path to the OSCAL 1.1.2 Assessment Results JSON."
+    value: ${{ steps.audit.outputs.oscal-ar-path }}
+  oscal-cd-path:
+    description: "Path to the OSCAL 1.1.2 Component Definition JSON."
+    value: ${{ steps.audit.outputs.oscal-cd-path }}
+  annex-iv-path:
+    description: "Path to the EU AI Act Annex IV Markdown report."
+    value: ${{ steps.audit.outputs.annex-iv-path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install mcpgov
+      shell: bash
+      run: python -m pip install --no-cache-dir "${{ github.action_path }}"
+
+    - name: Run mcpgov audit
+      id: audit
+      shell: bash
+      run: |
+        set -euo pipefail
+        OUT_DIR="${{ inputs.output-dir }}"
+        echo "bundle-path=${OUT_DIR}/bundle.json" >> "$GITHUB_OUTPUT"
+        echo "sarif-path=${OUT_DIR}/results.sarif.json" >> "$GITHUB_OUTPUT"
+        echo "oscal-ar-path=${OUT_DIR}/oscal-assessment-results.json" >> "$GITHUB_OUTPUT"
+        echo "oscal-cd-path=${OUT_DIR}/oscal-component-definition.json" >> "$GITHUB_OUTPUT"
+        echo "annex-iv-path=${OUT_DIR}/annex-iv.md" >> "$GITHUB_OUTPUT"
+        mcpgov audit "${{ inputs.target }}" \
+          --out "${OUT_DIR}" \
+          --format "${{ inputs.formats }}" \
+          --fail-on "${{ inputs.fail-on }}"
+
+    - name: Verify evidence bundle integrity
+      if: ${{ inputs.verify == 'true' }}
+      shell: bash
+      run: |
+        mcpgov verify "${{ inputs.output-dir }}/bundle.json" --target "${{ inputs.target }}"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: ${{ inputs.upload-sarif == 'true' }}
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ inputs.output-dir }}/results.sarif.json
