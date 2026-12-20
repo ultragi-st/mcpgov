@@ -1,0 +1,952 @@
+"""Policy schema (`mcpgov.yaml`), workspace hardening, policy tightening, and audit verification."""
+
+from __future__ import annotations
+
+import contextlib
+import difflib
+import hashlib
+import json
+import math
+import os
+import tempfile
+import tomllib
+from collections.abc import Mapping, Sequence
+from datetime import date, datetime, time
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml  # type: ignore[import-untyped]
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from mcpgov.jsonc import loads_jsonc
+from mcpgov.wrap import DEFAULT_DENY_GLOBS, load_policy_dict
+
+_GENESIS_SHA256 = "0" * 64
+
+_CLAUDE_DENY_RULES: tuple[str, ...] = (
+    "Read(.env)",
+    "Read(.env.*)",
+    "Edit(.env)",
+    "Edit(.env.*)",
+    "Read(~/.ssh/**)",
+    "Read(~/.aws/**)",
+    "Read(~/.kube/**)",
+    "Edit(.claude/**)",
+    "Edit(.mcp.json)",
+    "Edit(.git/hooks/**)",
+    "Edit(.git/config)",
+    "Edit(mcpgov.yaml)",
+    "Edit(mcpgov.lock.json)",
+    "Bash(git -c *)",
+    "Bash(find * -exec*)",
+    "Bash(tar * --checkpoint-action*)",
+    "Bash(rm -rf *)",
+    "Bash(curl *)",
+)
+
+_CLAUDE_DANGEROUS_ALLOWS: frozenset[str] = frozenset(
+    {
+        "Bash(*)",
+        "Bash",
+        "*",
+        "Edit(.claude/**)",
+        "Edit(.mcp.json)",
+        "Edit(.git/hooks/**)",
+        "Edit(.git/config)",
+    }
+)
+
+_OPENCODE_DENY_PATHS: tuple[str, ...] = (
+    ".env",
+    ".env.*",
+    "~/.ssh/**",
+    "~/.aws/**",
+    "~/.kube/**",
+    ".claude/**",
+    ".mcp.json",
+    ".git/hooks/**",
+    ".git/config",
+    "opencode.json*",
+    "mcpgov.yaml",
+    "mcpgov.lock.json",
+)
+
+_VSCODE_EDIT_DENY_GLOBS: tuple[str, ...] = (
+    "**/.env",
+    "**/.env.*",
+    "**/.ssh/**",
+    "**/.aws/**",
+    "**/.kube/**",
+    "**/.claude/**",
+    "**/.vscode/**",
+    "**/.cursor/**",
+    "**/.codex/**",
+    "**/.mcp.json",
+    "**/.git/hooks/**",
+    "**/.git/config",
+    "**/opencode.json*",
+    "**/mcpgov.yaml",
+    "**/mcpgov.lock.json",
+)
+
+_SECRET_KEY_TOKENS: frozenset[str] = frozenset(
+    {
+        "SECRET",
+        "SECRETS",
+        "TOKEN",
+        "TOKENS",
+        "KEY",
+        "KEYS",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "AUTH",
+        "PRIVATE",
+        "APIKEY",
+    }
+)
+
+
+class PolicyDefaults(BaseModel):
+    """Global runtime defaults for `mcpgov.yaml`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    block_sampling: bool = True
+    block_elicitation: bool = True
+    jail_roots: bool = True
+    redact_output_secrets: bool = True
+    allow_jsonrpc_batches: bool = False
+    on_tool_hash_drift: Literal["block_tool", "abort_session", "warn"] = "block_tool"
+    deny_mode: Literal["tool_error", "jsonrpc_error"] = "tool_error"
+    max_frame_bytes: int = Field(default=4_194_304, ge=1024)
+    max_calls_per_minute: int = Field(default=120, ge=1)
+    deny_globs: list[str] = Field(default_factory=lambda: list(DEFAULT_DENY_GLOBS))
+
+
+class ServerPolicy(BaseModel):
+    """Per-server policy rules in `mcpgov.yaml`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    read_only: bool = True
+    default_allow_tools: bool = True
+    allow_env: list[str] = Field(default_factory=list)
+    allow_tools: list[str] = Field(default_factory=list)
+    deny_tools: list[str] = Field(default_factory=list)
+    arg_rules: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+    @field_validator("allow_env")
+    @classmethod
+    def _validate_allow_env(cls, value: list[str]) -> list[str]:
+        for key in value:
+            if not key or "=" in key:
+                raise ValueError(
+                    "allow_env must list environment variable names only, never key=value secrets"
+                )
+        return value
+
+
+class PolicyConfig(BaseModel):
+    """Top-level `mcpgov.yaml` schema (`0.2.0`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["0.2.0"] = "0.2.0"
+    workspace_root: str = "."
+    lockfile: str | None = "mcpgov.lock.json"
+    audit_log: str | None = ".mcpgov/audit.jsonl"
+    defaults: PolicyDefaults = Field(default_factory=PolicyDefaults)
+    servers: dict[str, ServerPolicy] = Field(default_factory=dict)
+
+
+class HardenChange(BaseModel):
+    """Result of a dry-run or applied workspace hardening modification."""
+
+    model_config = ConfigDict(frozen=True)
+
+    path: Path
+    client: str
+    changed: bool
+    diff: str
+    applied: bool
+    summary: str
+
+
+def load_policy(path: Path) -> PolicyConfig:
+    """Load and strictly validate `mcpgov.yaml` into a `PolicyConfig` model."""
+    raw = load_policy_dict(path)
+    return PolicyConfig.model_validate(raw)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+        os.replace(tmp_name, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def _make_unified_diff(rel_label: str, old_text: str, new_text: str) -> str:
+    if old_text == new_text:
+        return ""
+    lines = difflib.unified_diff(
+        old_text.splitlines(keepends=True),
+        new_text.splitlines(keepends=True),
+        fromfile=f"a/{rel_label}",
+        tofile=f"b/{rel_label}",
+    )
+    return "".join(lines)
+
+
+def _fingerprint_stack(target: Path) -> list[str]:
+    markers = (
+        ("pyproject.toml", "python"),
+        ("package.json", "node"),
+        ("Cargo.toml", "rust"),
+        ("go.mod", "go"),
+    )
+    detected: list[str] = []
+    for fname, stack in markers:
+        if (target / fname).exists():
+            detected.append(stack)
+    return detected
+
+
+def _extract_server_info(spec: Any) -> dict[str, Any]:
+    if isinstance(spec, Mapping):
+        name = str(spec.get("name", ""))
+        cmd = str(spec.get("command") or "")
+        args = [str(a) for a in (spec.get("args") or ())]
+        tools = [str(t) for t in (spec.get("tools") or ())]
+        env_raw = spec.get("env_keys") or spec.get("env") or ()
+        env_iter = env_raw.keys() if isinstance(env_raw, Mapping) else env_raw
+        env_keys = sorted(str(k) for k in env_iter)
+        caps = [str(c) for c in (spec.get("capabilities") or ())]
+    else:
+        name = str(getattr(spec, "name", ""))
+        cmd = str(getattr(spec, "command", "") or "")
+        args = [str(a) for a in (getattr(spec, "args", ()) or ())]
+        tools = [str(t) for t in (getattr(spec, "tools", ()) or ())]
+        env_keys = sorted(str(k) for k in (getattr(spec, "env_keys", ()) or ()))
+        caps = [str(c) for c in (getattr(spec, "capabilities", ()) or ())]
+    return {
+        "name": name,
+        "command": cmd,
+        "args": args,
+        "tools": tools,
+        "env_keys": env_keys,
+        "capabilities": caps,
+    }
+
+
+def _discover_config_servers(target: Path) -> list[dict[str, Any]]:
+    discovered: dict[str, dict[str, Any]] = {}
+    json_configs = (
+        target / ".mcp.json",
+        target / "mcp.json",
+        target / ".cursor" / "mcp.json",
+        target / ".vscode" / "mcp.json",
+        target / "opencode.json",
+    )
+    for cfg_path in json_configs:
+        if not cfg_path.is_file():
+            continue
+        try:
+            data = loads_jsonc(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        for container_key in ("mcpServers", "servers", "mcp"):
+            section = data.get(container_key)
+            if not isinstance(section, dict):
+                continue
+            for srv_name, entry in section.items():
+                if not isinstance(srv_name, str) or not isinstance(entry, dict):
+                    continue
+                if srv_name in discovered:
+                    continue
+                env_map = entry.get("env") or entry.get("environment")
+                env_keys = sorted(str(k) for k in env_map) if isinstance(env_map, Mapping) else []
+                raw_cmd = entry.get("command")
+                if isinstance(raw_cmd, list) and raw_cmd:
+                    cmd = str(raw_cmd[0])
+                    args = [str(a) for a in raw_cmd[1:]]
+                else:
+                    cmd = str(raw_cmd or "")
+                    args = [str(a) for a in (entry.get("args") or ())]
+                discovered[srv_name] = {
+                    "name": srv_name,
+                    "command": cmd,
+                    "args": args,
+                    "tools": [],
+                    "env_keys": env_keys,
+                    "capabilities": [],
+                }
+
+    codex_toml = target / ".codex" / "config.toml"
+    if codex_toml.is_file():
+        try:
+            cdata = tomllib.loads(codex_toml.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            cdata = {}
+        mcp_servers = cdata.get("mcp_servers")
+        if isinstance(mcp_servers, dict):
+            for srv_name, entry in mcp_servers.items():
+                if (
+                    isinstance(srv_name, str)
+                    and isinstance(entry, dict)
+                    and srv_name not in discovered
+                ):
+                    env_map = entry.get("env")
+                    env_keys = (
+                        sorted(str(k) for k in env_map) if isinstance(env_map, Mapping) else []
+                    )
+                    discovered[srv_name] = {
+                        "name": srv_name,
+                        "command": str(entry.get("command") or ""),
+                        "args": [str(a) for a in (entry.get("args") or ())],
+                        "tools": [],
+                        "env_keys": env_keys,
+                        "capabilities": [],
+                    }
+    return [discovered[k] for k in sorted(discovered)]
+
+
+def _infer_arg_rules(info: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    haystack = " ".join(
+        [
+            str(info.get("name", "")),
+            str(info.get("command", "")),
+            " ".join(info.get("args") or ()),
+            " ".join(info.get("capabilities") or ()),
+        ]
+    ).lower()
+    wildcard_rules: dict[str, Any] = {}
+    if any(tok in haystack for tok in ("filesystem", "fs_", "file", "repo", "workspace")):
+        wildcard_rules["path_jail"] = {
+            "fields": ["path", "file_path", "uri"],
+            "allowed_roots": ["."],
+        }
+    if any(
+        tok in haystack for tok in ("postgres", "sqlite", "mysql", "sql", "db_access", "database")
+    ):
+        wildcard_rules["sql_read_only"] = {"fields": ["sql", "query"]}
+    if any(tok in haystack for tok in ("git", "shell", "bash", "exec_shell", "terminal", "cmd")):
+        wildcard_rules["no_shell_meta"] = {"fields": ["command", "cmd", "args"]}
+    if any(tok in haystack for tok in ("fetch", "http", "web", "browser", "net_egress")):
+        wildcard_rules["url_allow_domains"] = {
+            "fields": ["url", "uri"],
+            "allowed_domains": [],
+            "allow_any_public_domain": False,
+            "allow_http_localhost": False,
+        }
+    if not wildcard_rules:
+        wildcard_rules["path_jail"] = {
+            "fields": ["path", "file_path", "uri"],
+            "allowed_roots": ["."],
+        }
+    return {"*": wildcard_rules}
+
+
+def _is_non_secret_env_name(name: str) -> bool:
+    tokens = [tok for tok in name.upper().split("_") if tok]
+    for tok in tokens:
+        if tok in _SECRET_KEY_TOKENS or tok.endswith(("KEY", "TOKEN", "SECRET", "PASSWD")):
+            return False
+    return True
+
+
+def init_policy(target: Path, server_specs: Sequence[Any] = ()) -> str:
+    """Fingerprint project stack and MCP servers to generate a clean commented `mcpgov.yaml`."""
+    target_dir = target.resolve()
+    stacks = _fingerprint_stack(target_dir)
+    stack_label = ", ".join(stacks) if stacks else "generic"
+
+    infos: list[dict[str, Any]]
+    if server_specs:
+        infos = [_extract_server_info(s) for s in server_specs]
+        infos = [i for i in infos if i["name"]]
+        infos.sort(key=lambda i: str(i["name"]))
+    else:
+        infos = _discover_config_servers(target_dir)
+
+    servers_dict: dict[str, dict[str, Any]] = {}
+    env_comments: dict[str, list[str]] = {}
+    for info in infos:
+        name = str(info["name"])
+        raw_env_keys = [str(k) for k in info.get("env_keys") or () if k and "=" not in str(k)]
+        safe_env = [k for k in raw_env_keys if _is_non_secret_env_name(k)]
+        secret_env = [k for k in raw_env_keys if not _is_non_secret_env_name(k)]
+        if secret_env:
+            env_comments[name] = secret_env
+        servers_dict[name] = {
+            "read_only": True,
+            "allow_env": safe_env,
+            "allow_tools": list(info.get("tools") or ()),
+            "deny_tools": [],
+            "arg_rules": _infer_arg_rules(info),
+        }
+
+    model = PolicyConfig(
+        schema_version="0.2.0",
+        workspace_root=".",
+        lockfile="mcpgov.lock.json",
+        audit_log=".mcpgov/audit.jsonl",
+        defaults=PolicyDefaults(),
+        servers={k: ServerPolicy.model_validate(v) for k, v in servers_dict.items()},
+    )
+    dumped = model.model_dump(mode="json")
+
+    header_lines = [
+        "# mcpgov runtime enforcement policy (schema v0.2.0)",
+        f"# Detected project stack: {stack_label}",
+        "# Review server allow_tools / allow_env before enabling write access.",
+        "# Never embed secret values in this file; allow_env accepts variable names only.",
+    ]
+    for srv_name, secret_keys in sorted(env_comments.items()):
+        header_lines.append(
+            f"# NOTE: Server {srv_name!r} references secret env key(s) "
+            f"{', '.join(secret_keys)} (add to allow_env only if required)."
+        )
+    for srv_name, srv_cfg in sorted(servers_dict.items()):
+        wc = (srv_cfg.get("arg_rules") or {}).get("*") or {}
+        url_rule = wc.get("url_allow_domains")
+        if isinstance(url_rule, Mapping) and not url_rule.get("allowed_domains"):
+            header_lines.append(
+                f"# NOTE: Server {srv_name!r} url_allow_domains starts fail-closed with empty "
+                "allowed_domains; add allowed_domains entries or set allow_any_public_domain: true."
+            )
+
+    yaml_body: str = yaml.safe_dump(dumped, sort_keys=False, default_flow_style=False)
+    return "\n".join(header_lines) + "\n" + yaml_body
+
+
+def _load_json_dict(path: Path) -> tuple[str, dict[str, Any]]:
+    if not path.exists():
+        return "", {}
+    old_text = path.read_text(encoding="utf-8")
+    if not old_text.strip():
+        return old_text, {}
+    parsed = loads_jsonc(old_text)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected JSON object in {path}")
+    return old_text, parsed
+
+
+def _canonical_json_text(data: Mapping[str, Any]) -> str:
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+def _harden_claude(target: Path, write: bool) -> HardenChange:
+    path = target / ".claude" / "settings.json"
+    old_text, data = _load_json_dict(path)
+    updated = json.loads(json.dumps(data))
+
+    perms = updated.get("permissions")
+    if not isinstance(perms, dict):
+        perms = {}
+    updated["permissions"] = perms
+
+    existing_deny = perms.get("deny")
+    deny_list: list[str] = (
+        [str(x) for x in existing_deny] if isinstance(existing_deny, list) else []
+    )
+    for rule in _CLAUDE_DENY_RULES:
+        if rule not in deny_list:
+            deny_list.append(rule)
+    perms["deny"] = deny_list
+
+    existing_allow = perms.get("allow")
+    if isinstance(existing_allow, list):
+        perms["allow"] = [str(x) for x in existing_allow if str(x) not in _CLAUDE_DANGEROUS_ALLOWS]
+
+    unsafe_modes = frozenset({"bypassPermissions", "auto", "dontAsk"})
+    if perms.get("defaultMode") in unsafe_modes:
+        perms["defaultMode"] = "default"
+    if updated.get("defaultMode") in unsafe_modes:
+        updated["defaultMode"] = "default"
+
+    perms["disableBypassPermissionsMode"] = "disable"
+    updated.pop("disableBypassPermissionsMode", None)
+    updated["enableAllProjectMcpServers"] = False
+
+    sandbox = updated.get("sandbox")
+    if not isinstance(sandbox, dict):
+        sandbox = {}
+    sandbox["enabled"] = True
+    updated["sandbox"] = sandbox
+
+    new_text = _canonical_json_text(updated)
+    diff = _make_unified_diff(".claude/settings.json", old_text, new_text)
+    changed = bool(diff)
+    applied = False
+    if changed and write:
+        _atomic_write_text(path, new_text)
+        applied = True
+    return HardenChange(
+        path=path,
+        client="claude",
+        changed=changed,
+        diff=diff,
+        applied=applied,
+        summary="Hardened .claude/settings.json permissions, sandbox, and MCP auto-enable flags",
+    )
+
+
+def _harden_opencode(target: Path, write: bool) -> HardenChange:
+    path = target / "opencode.json"
+    old_text, data = _load_json_dict(path)
+    updated = json.loads(json.dumps(data))
+
+    perm = updated.get("permission")
+    if not isinstance(perm, dict):
+        perm = {}
+    updated["permission"] = perm
+
+    perm["*"] = "ask"
+    for tool_key in ("bash", "webfetch"):
+        if perm.get(tool_key) in (None, "allow"):
+            perm[tool_key] = "ask"
+
+    for fs_key in ("read", "edit"):
+        existing_fs = perm.get(fs_key)
+        fs_map: dict[str, str] = {}
+        if isinstance(existing_fs, dict):
+            for k, v in existing_fs.items():
+                fs_map[str(k)] = str(v)
+        if fs_map.get("*") in (None, "allow"):
+            fs_map["*"] = "ask"
+        for deny_pat in _OPENCODE_DENY_PATHS:
+            fs_map[deny_pat] = "deny"
+        perm[fs_key] = fs_map
+
+    perm["external_directory"] = "deny"
+
+    new_text = _canonical_json_text(updated)
+    diff = _make_unified_diff("opencode.json", old_text, new_text)
+    changed = bool(diff)
+    applied = False
+    if changed and write:
+        _atomic_write_text(path, new_text)
+        applied = True
+    return HardenChange(
+        path=path,
+        client="opencode",
+        changed=changed,
+        diff=diff,
+        applied=applied,
+        summary="Hardened opencode.json permissions, secret denies, and external_directory",
+    )
+
+
+def _format_toml_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        if math.isnan(val):
+            return "nan"
+        if math.isinf(val):
+            return "inf" if val > 0 else "-inf"
+        return repr(val)
+    if isinstance(val, datetime):
+        return val.isoformat().replace("+00:00", "Z")
+    if isinstance(val, (date, time)):
+        return val.isoformat()
+    if isinstance(val, str):
+        return json.dumps(val, ensure_ascii=False)
+    if isinstance(val, Mapping):
+        inner = ", ".join(
+            f"{_format_toml_key(str(k))} = {_format_toml_value(v)}" for k, v in val.items()
+        )
+        return "{" + inner + "}"
+    if isinstance(val, list):
+        return "[" + ", ".join(_format_toml_value(item) for item in val) + "]"
+    raise TypeError(f"Unsupported TOML value type: {type(val).__name__}")
+
+
+def _format_toml_key(key: str) -> str:
+    if key and all(c.isalnum() or c in ("_", "-") for c in key):
+        return key
+    return json.dumps(key, ensure_ascii=False)
+
+
+def _is_array_of_tables(val: Any) -> bool:
+    return isinstance(val, list) and len(val) > 0 and all(isinstance(x, Mapping) for x in val)
+
+
+def _dump_toml(data: Mapping[str, Any]) -> str:
+    lines: list[str] = []
+
+    def _emit_table(
+        mapping: Mapping[str, Any],
+        prefix: tuple[str, ...],
+        *,
+        is_array_item: bool = False,
+    ) -> None:
+        scalars: list[tuple[str, Any]] = []
+        subtables: list[tuple[str, Mapping[str, Any]]] = []
+        array_tables: list[tuple[str, list[Mapping[str, Any]]]] = []
+        for k, v in mapping.items():
+            if isinstance(v, Mapping):
+                subtables.append((str(k), v))
+            elif _is_array_of_tables(v):
+                array_tables.append((str(k), v))
+            else:
+                scalars.append((str(k), v))
+        if prefix:
+            header = ".".join(_format_toml_key(p) for p in prefix)
+            if lines and lines[-1] != "":
+                lines.append("")
+            lines.append(f"[[{header}]]" if is_array_item else f"[{header}]")
+        for k, v in scalars:
+            lines.append(f"{_format_toml_key(k)} = {_format_toml_value(v)}")
+        for k, sub in subtables:
+            _emit_table(sub, (*prefix, k), is_array_item=False)
+        for k, items in array_tables:
+            for item in items:
+                _emit_table(item, (*prefix, k), is_array_item=True)
+
+    _emit_table(data, ())
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _harden_codex(target: Path, write: bool) -> HardenChange:
+    path = target / ".codex" / "config.toml"
+    old_text = path.read_text(encoding="utf-8") if path.exists() else ""
+    data: dict[str, Any] = tomllib.loads(old_text) if old_text.strip() else {}
+
+    policy_val = data.get("approval_policy")
+    if policy_val in (None, "never", "untrusted", "on-failure"):
+        data["approval_policy"] = "on-request"
+
+    sandbox_val = data.get("sandbox_mode")
+    if sandbox_val in (None, "danger-full-access"):
+        data["sandbox_mode"] = "workspace-write"
+
+    sww = data.get("sandbox_workspace_write")
+    if not isinstance(sww, dict):
+        sww = {}
+    sww["network_access"] = False
+    data["sandbox_workspace_write"] = sww
+
+    new_text = _dump_toml(data)
+    diff = _make_unified_diff(".codex/config.toml", old_text, new_text)
+    changed = bool(diff)
+    applied = False
+    if changed and write:
+        _atomic_write_text(path, new_text)
+        applied = True
+    return HardenChange(
+        path=path,
+        client="codex",
+        changed=changed,
+        diff=diff,
+        applied=applied,
+        summary="Hardened .codex/config.toml approval_policy, sandbox_mode, and network_access",
+    )
+
+
+def _harden_vscode(target: Path, write: bool) -> HardenChange:
+    path = target / ".vscode" / "settings.json"
+    old_text, data = _load_json_dict(path)
+    updated = json.loads(json.dumps(data))
+
+    updated["chat.tools.global.autoApprove"] = False
+    updated["chat.agent.sandbox.enabled"] = True
+
+    edits_map = updated.get("chat.tools.edits.autoApprove")
+    if not isinstance(edits_map, dict):
+        edits_map = {}
+    for glob_pat in _VSCODE_EDIT_DENY_GLOBS:
+        edits_map[glob_pat] = False
+    updated["chat.tools.edits.autoApprove"] = edits_map
+
+    new_text = _canonical_json_text(updated)
+    diff = _make_unified_diff(".vscode/settings.json", old_text, new_text)
+    changed = bool(diff)
+    applied = False
+    if changed and write:
+        _atomic_write_text(path, new_text)
+        applied = True
+    return HardenChange(
+        path=path,
+        client="vscode",
+        changed=changed,
+        diff=diff,
+        applied=applied,
+        summary="Hardened .vscode/settings.json agent sandbox and autoApprove restrictions",
+    )
+
+
+def _is_already_wrapped(cmd: str, args: Sequence[str]) -> bool:
+    stem = Path(cmd).stem.lower()
+    if stem == "mcpgov" and len(args) >= 1 and args[0] == "wrap":
+        return True
+    return len(args) >= 3 and args[0] == "-m" and args[1] == "mcpgov" and args[2] == "wrap"
+
+
+def _wrap_stdio_configs(target: Path, policy_path: str, write: bool) -> list[HardenChange]:
+    changes: list[HardenChange] = []
+    candidates = (
+        (".mcp.json", "mcpServers"),
+        (".cursor/mcp.json", "mcpServers"),
+        (".vscode/mcp.json", "servers"),
+    )
+    for rel, container_key in candidates:
+        cfg_path = target / rel
+        if not cfg_path.is_file():
+            continue
+        old_text, data = _load_json_dict(cfg_path)
+        updated = json.loads(json.dumps(data))
+        servers = updated.get(container_key)
+        if not isinstance(servers, dict):
+            # Fallback to alternate key if present
+            alt_key = "servers" if container_key == "mcpServers" else "mcpServers"
+            servers = updated.get(alt_key)
+        if not isinstance(servers, dict):
+            continue
+
+        wrapped_names: list[str] = []
+        for srv_name, entry in servers.items():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("url") and not entry.get("command"):
+                continue
+            raw_cmd = entry.get("command")
+            if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+                continue
+            raw_args = [str(a) for a in (entry.get("args") or ())]
+            if _is_already_wrapped(raw_cmd, raw_args):
+                continue
+            entry["command"] = "mcpgov"
+            entry["args"] = [
+                "wrap",
+                "--policy",
+                policy_path,
+                "--server",
+                str(srv_name),
+                "--",
+                raw_cmd,
+                *raw_args,
+            ]
+            wrapped_names.append(str(srv_name))
+
+        if not wrapped_names:
+            changes.append(
+                HardenChange(
+                    path=cfg_path,
+                    client="mcp-wrap",
+                    changed=False,
+                    diff="",
+                    applied=False,
+                    summary=f"All stdio MCP servers in {rel} already wrapped",
+                )
+            )
+            continue
+
+        new_text = _canonical_json_text(updated)
+        diff = _make_unified_diff(rel, old_text, new_text)
+        changed = bool(diff)
+        applied = False
+        if changed and write:
+            _atomic_write_text(cfg_path, new_text)
+            applied = True
+        changes.append(
+            HardenChange(
+                path=cfg_path,
+                client="mcp-wrap",
+                changed=changed,
+                diff=diff,
+                applied=applied,
+                summary=f"Wrapped stdio MCP server(s) in {rel}: {', '.join(wrapped_names)}",
+            )
+        )
+    return changes
+
+
+def harden_workspace(
+    target: Path,
+    clients: Sequence[str] = ("claude", "opencode", "codex", "vscode"),
+    policy_path: str = "mcpgov.yaml",
+    wrap_stdio: bool = False,
+    write: bool = False,
+) -> list[HardenChange]:
+    """Generate unified diffs (and optionally apply atomically) for client hardening."""
+    target_dir = target.resolve()
+    handlers = {
+        "claude": _harden_claude,
+        "opencode": _harden_opencode,
+        "codex": _harden_codex,
+        "vscode": _harden_vscode,
+    }
+    changes: list[HardenChange] = []
+    seen: set[str] = set()
+    for client in clients:
+        key = client.strip().lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        handler = handlers.get(key)
+        if handler is None:
+            valid = ", ".join(sorted(handlers))
+            raise ValueError(f"Unsupported client {client!r}. Valid choices: {valid}")
+        changes.append(handler(target_dir, write))
+
+    if wrap_stdio:
+        changes.extend(_wrap_stdio_configs(target_dir, policy_path, write))
+
+    return changes
+
+
+def tighten_policy(
+    policy_path: Path,
+    audit_log_path: Path,
+    write: bool = False,
+) -> tuple[str, dict[str, list[str]]]:
+    """Shrink `allow_tools` in `mcpgov.yaml` to observed allowed tools from `.mcpgov/audit.jsonl`.
+
+    Returns `(unified_diff, unused_tools_by_server)` where `unused_tools_by_server` maps each
+    server name to `Granted - Observed`.
+    """
+    old_text = policy_path.read_text(encoding="utf-8")
+    loaded = yaml.safe_load(old_text)
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Policy file {policy_path} must be a YAML mapping")
+
+    observed: dict[str, set[str]] = {}
+    if audit_log_path.is_file():
+        for raw_line in audit_log_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            if not isinstance(rec, dict):
+                continue
+            if (
+                rec.get("decision") == "allow"
+                and rec.get("method") == "tools/call"
+                and isinstance(rec.get("server"), str)
+                and isinstance(rec.get("tool"), str)
+                and rec["server"]
+                and rec["tool"]
+            ):
+                observed.setdefault(rec["server"], set()).add(rec["tool"])
+
+    updated = json.loads(json.dumps(loaded))
+    servers = updated.get("servers")
+    if not isinstance(servers, dict):
+        servers = {}
+        updated["servers"] = servers
+
+    unused_by_server: dict[str, list[str]] = {}
+    for srv_name, srv_cfg in servers.items():
+        if not isinstance(srv_cfg, dict):
+            continue
+        obs_set = observed.get(srv_name, set())
+        obs_sorted = sorted(obs_set)
+        granted = [str(t) for t in (srv_cfg.get("allow_tools") or [])]
+
+        if granted:
+            removed = sorted(t for t in granted if t not in obs_set)
+            if removed or granted != obs_sorted:
+                if removed:
+                    unused_by_server[srv_name] = removed
+                srv_cfg["allow_tools"] = obs_sorted
+                if not obs_sorted:
+                    srv_cfg["default_allow_tools"] = False
+        elif obs_sorted and srv_cfg.get("default_allow_tools", True):
+            unused_by_server[srv_name] = ["*"]
+            srv_cfg["allow_tools"] = obs_sorted
+
+    new_text: str = yaml.safe_dump(updated, sort_keys=False, default_flow_style=False)
+    diff = _make_unified_diff(policy_path.name, old_text, new_text)
+    if write and diff:
+        _atomic_write_text(policy_path, new_text)
+    return diff, unused_by_server
+
+
+def verify_audit_jsonl(log_path: Path) -> tuple[bool, list[str]]:
+    """Verify the SHA-256 hash chain across every line of an audit JSONL log."""
+    if not log_path.is_file():
+        return False, [f"Audit log not found: {log_path}"]
+
+    raw_text = log_path.read_text(encoding="utf-8")
+    if not raw_text:
+        return True, []
+
+    lines = raw_text.splitlines()
+    errors: list[str] = []
+    expected_prev = _GENESIS_SHA256
+    expected_seq = 1
+
+    for line_no, raw_line in enumerate(lines, start=1):
+        if not raw_line.strip():
+            errors.append(f"Line {line_no}: unexpected blank line")
+            continue
+        try:
+            record = json.loads(raw_line)
+        except json.JSONDecodeError as exc:
+            errors.append(f"Line {line_no}: invalid JSON ({exc})")
+            continue
+        if not isinstance(record, dict):
+            errors.append(f"Line {line_no}: expected JSON object")
+            continue
+
+        entry_sha = record.get("entry_sha256")
+        prev_sha = record.get("prev_sha256")
+        if not isinstance(entry_sha, str) or not isinstance(prev_sha, str):
+            errors.append(f"Line {line_no}: missing entry_sha256 or prev_sha256")
+            continue
+
+        if prev_sha != expected_prev:
+            errors.append(
+                f"Line {line_no}: chain break "
+                f"(prev_sha256={prev_sha[:12]} != expected {expected_prev[:12]})"
+            )
+
+        seq = record.get("seq")
+        if not isinstance(seq, int) or seq != expected_seq:
+            errors.append(
+                f"Line {line_no}: sequence break (seq={seq!r} != expected {expected_seq})"
+            )
+            if isinstance(seq, int):
+                expected_seq = seq + 1
+        else:
+            expected_seq += 1
+
+        payload = {k: v for k, v in record.items() if k != "entry_sha256"}
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        recomputed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        if recomputed != entry_sha:
+            errors.append(
+                f"Line {line_no}: entry_sha256 mismatch "
+                f"(recorded {entry_sha[:12]} != recomputed {recomputed[:12]})"
+            )
+
+        expected_prev = entry_sha
+
+    return len(errors) == 0, errors
+
+
+__all__ = [
+    "HardenChange",
+    "PolicyConfig",
+    "PolicyDefaults",
+    "ServerPolicy",
+    "harden_workspace",
+    "init_policy",
+    "load_policy",
+    "load_policy_dict",
+    "tighten_policy",
+    "verify_audit_jsonl",
+]

@@ -1,0 +1,2668 @@
+"""Pure-stdlib + PyYAML dual-thread MCP stdio runtime enforcer.
+
+Zero Pydantic imports on the hot startup path. Enforces 8 deterministic runtime gates:
+1. Spawn environment & CWD scrubbing (`shell=False`)
+2. `initialize` capability downgrade (strip sampling/elicitation/roots)
+3. `tools/list` projection & live SHA-256 lockfile verification + `list_changed` guard
+4. `tools/call` gate (batch rejection, frame limit, rate limit, allow/deny/read_only)
+5. Deep argument validators (path_jail, sql_read_only, no_shell_meta, url_allow_domains, regex)
+6. Configurable deny response mode (`tool_error` or `jsonrpc_error`)
+7. Reverse server -> client firewall (block sampling/elicitation, jail `roots/list`)
+8. Outbound secret redaction & SHA-256 hash-chained JSONL audit log
+"""
+
+from __future__ import annotations
+
+import collections
+import contextlib
+import functools
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import IO, Any, BinaryIO
+from urllib.parse import unquote, urlsplit
+
+import yaml  # type: ignore[import-untyped]
+
+DEFAULT_DENY_GLOBS: tuple[str, ...] = (
+    "**/.env",
+    "**/.env.*",
+    "**/*.pem",
+    "**/*.key",
+    "**/.ssh/**",
+    "**/.aws/**",
+    "**/.kube/**",
+    "**/.git/hooks/**",
+    "**/.git/config",
+    "**/.claude/**",
+    "**/.vscode/**",
+    "**/.cursor/**",
+    "**/.codex/**",
+    "**/opencode.json*",
+    "**/.mcp.json",
+    "**/mcpgov.yaml",
+    "**/mcpgov.lock.json",
+)
+
+DEFAULT_POLICY_DEFAULTS: dict[str, Any] = {
+    "block_sampling": True,
+    "block_elicitation": True,
+    "jail_roots": True,
+    "redact_output_secrets": True,
+    "allow_jsonrpc_batches": False,
+    "on_tool_hash_drift": "block_tool",
+    "deny_mode": "tool_error",
+    "max_frame_bytes": 4_194_304,
+    "max_calls_per_minute": 120,
+    "deny_globs": list(DEFAULT_DENY_GLOBS),
+}
+
+_BASE_ALLOWED_ENV: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+        "HOME",
+        "USERPROFILE",
+        "LANG",
+        "LC_ALL",
+        "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS",
+        "UV_CACHE_DIR",
+        "NPM_CONFIG_CACHE",
+        "PYTHONIOENCODING",
+        "PYTHONUTF8",
+    }
+)
+
+_DESTRUCTIVE_VERBS: frozenset[str] = frozenset(
+    {
+        "write",
+        "edit",
+        "delete",
+        "remove",
+        "rm",
+        "unlink",
+        "rmdir",
+        "drop",
+        "truncate",
+        "alter",
+        "create",
+        "mkdir",
+        "insert",
+        "update",
+        "upsert",
+        "put",
+        "patch",
+        "post",
+        "append",
+        "overwrite",
+        "move",
+        "mv",
+        "rename",
+        "chmod",
+        "chown",
+        "exec",
+        "execute",
+        "run",
+        "shell",
+        "bash",
+        "cmd",
+        "eval",
+        "kill",
+        "terminate",
+        "destroy",
+        "purge",
+        "wipe",
+        "reset",
+        "push",
+        "commit",
+        "merge",
+        "deploy",
+        "publish",
+        "install",
+        "uninstall",
+        "modify",
+        "set",
+    }
+)
+
+_SQL_ALLOWED_LEADING: frozenset[str] = frozenset(
+    {"SELECT", "EXPLAIN", "SHOW", "DESCRIBE", "DESC", "PRAGMA", "WITH"}
+)
+
+_SQL_ALLOWED_READONLY_PRAGMAS: frozenset[str] = frozenset(
+    {
+        "TABLE_INFO",
+        "TABLE_XINFO",
+        "INDEX_LIST",
+        "INDEX_INFO",
+        "INDEX_XINFO",
+        "FOREIGN_KEY_LIST",
+        "DATABASE_LIST",
+        "COMPILE_OPTIONS",
+        "COLLATION_LIST",
+        "FUNCTION_LIST",
+        "MODULE_LIST",
+        "PRAGMA_LIST",
+        "DATA_VERSION",
+        "INTEGRITY_CHECK",
+        "QUICK_CHECK",
+    }
+)
+
+_SQL_PRAGMAS_ALLOWING_ARG: frozenset[str] = frozenset(
+    {
+        "TABLE_INFO",
+        "TABLE_XINFO",
+        "INDEX_LIST",
+        "INDEX_INFO",
+        "INDEX_XINFO",
+        "FOREIGN_KEY_LIST",
+    }
+)
+
+_SQL_DANGEROUS_FUNCTIONS: frozenset[str] = frozenset(
+    {
+        "LOAD_EXTENSION",
+        "LOAD_FILE",
+        "PG_READ_FILE",
+        "PG_READ_BINARY_FILE",
+        "PG_LS_DIR",
+        "PG_STAT_FILE",
+        "PG_READ_SERVER_FILES",
+        "PG_EXECUTE_SERVER_PROGRAM",
+        "PG_TERMINATE_BACKEND",
+        "PG_CANCEL_BACKEND",
+        "PG_RELOAD_CONF",
+        "PG_ROTATE_LOGFILE",
+        "PG_SWITCH_WAL",
+        "PG_CREATE_LOGICAL_REPLICATION_SLOT",
+        "PG_CREATE_PHYSICAL_REPLICATION_SLOT",
+        "PG_DROP_REPLICATION_SLOT",
+        "QUERY_TO_XML",
+        "QUERY_TO_XML_AND_XMLSCHEMA",
+        "QUERY_TO_XMLSCHEMA",
+        "TABLE_TO_XML",
+        "TABLE_TO_XMLSCHEMA",
+        "TABLE_TO_XML_AND_XMLSCHEMA",
+        "SCHEMA_TO_XML",
+        "SCHEMA_TO_XMLSCHEMA",
+        "SCHEMA_TO_XML_AND_XMLSCHEMA",
+        "DATABASE_TO_XML",
+        "DATABASE_TO_XMLSCHEMA",
+        "DATABASE_TO_XML_AND_XMLSCHEMA",
+        "LO_EXPORT",
+        "LO_IMPORT",
+        "LO_UNLINK",
+        "LO_CREAT",
+        "LO_CREATE",
+        "LO_FROM_BYTEA",
+        "LO_PUT",
+        "LO_TRUNCATE",
+        "LO_TRUNCATE64",
+        "LOWRITE",
+        "SET_CONFIG",
+        "SETVAL",
+        "DBLINK",
+        "DBLINK_EXEC",
+        "DBLINK_CONNECT",
+        "DBLINK_CONNECT_U",
+        "DBLINK_SEND_QUERY",
+        "DBLINK_OPEN",
+    }
+)
+
+_SQL_FORBIDDEN_KEYWORDS: frozenset[str] = (
+    frozenset(
+        {
+            "INSERT",
+            "UPDATE",
+            "DELETE",
+            "DROP",
+            "ALTER",
+            "TRUNCATE",
+            "CREATE",
+            "REPLACE",
+            "MERGE",
+            "GRANT",
+            "REVOKE",
+            "COPY",
+            "ATTACH",
+            "DETACH",
+            "VACUUM",
+            "CALL",
+            "DO",
+            "EXECUTE",
+            "EXEC",
+            "PREPARE",
+            "DEALLOCATE",
+            "OUTFILE",
+            "DUMPFILE",
+            "INTO",
+            "REINDEX",
+            "UNLOCK",
+            "RESET",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "SAVEPOINT",
+        }
+    )
+    | _SQL_DANGEROUS_FUNCTIONS
+)
+
+_SQL_DANGEROUS_FUNC_CALL_RE = re.compile(
+    r'(?:^|[^A-Za-z0-9_])["`]?(' + "|".join(sorted(_SQL_DANGEROUS_FUNCTIONS)) + r')["`]?\s*\(',
+    re.IGNORECASE,
+)
+
+_SQL_SET_STATEMENT_TARGETS: frozenset[str] = frozenset(
+    {
+        "LOCAL",
+        "SESSION",
+        "GLOBAL",
+        "PERSIST",
+        "PERSIST_ONLY",
+        "TRANSACTION",
+        "CONSTRAINTS",
+        "ROLE",
+        "AUTHORIZATION",
+        "NAMES",
+        "CHARACTER",
+        "CHARSET",
+        "TIME",
+        "SEED",
+        "SEARCH_PATH",
+        "DEFAULT",
+    }
+)
+
+_SHELL_META_SUBSTRINGS: tuple[str, ...] = (
+    "&&",
+    "||",
+    ";",
+    "|",
+    "`",
+    "$(",
+    ">",
+    "<",
+    "\n",
+    "\r",
+    "\x00",
+    "$IFS",
+    "${IFS}",
+)
+
+_SHELL_EXPANSION_RE = re.compile(r"\$\{|\$'|\$\"|\$[A-Za-z_][A-Za-z0-9_]*")
+
+_GIT_DANGEROUS_CONFIG_RE = re.compile(
+    r"(?:^|[=:\s.])(?:(?:core|credential|alias)\.[^=\s]*=|"
+    r"(?:fsmonitor|hookspath|sshcommand|pager)(?:=|\b|$))",
+    re.IGNORECASE,
+)
+
+_DANGEROUS_STANDALONE_EXACT_FLAGS: frozenset[str] = frozenset(
+    {
+        "--ext-diff",
+        "--upload-pack",
+        "--receive-pack",
+        "--config-env",
+        "--output",
+        "-exec",
+        "-execdir",
+        "-ok",
+        "-okdir",
+        "-delete",
+        "--checkpoint-action",
+        "--to-command",
+        "--rsh-command",
+    }
+)
+
+_DANGEROUS_STANDALONE_PREFIX_FLAGS: tuple[str, ...] = (
+    "--ext-diff=",
+    "--upload-pack=",
+    "--receive-pack=",
+    "--config-env=",
+    "--output=",
+    "--checkpoint-action=",
+    "--to-command=",
+    "--rsh-command=",
+)
+
+_SED_EXEC_RE = re.compile(r"(?:/[gip0-9]*e[gip0-9]*(?:\s|$|['\";])|;\s*e\b)")
+_AWK_SYSTEM_RE = re.compile(r"system\s*\(", re.IGNORECASE)
+
+_SHELL_FLAG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "git_dangerous_flag",
+        re.compile(
+            r"(?:^|\s)(?:--ext-diff|--upload-pack|--receive-pack|--config-env)(?:=|\s|$)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "tar_exec_injection",
+        re.compile(
+            r"(?:^|\s)(?:--checkpoint-action|--to-command|--rsh-command)(?:=|\s|$)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_STANDARD_PATH_FIELDS: frozenset[str] = frozenset(
+    {
+        "path",
+        "paths",
+        "file_path",
+        "file_paths",
+        "filepath",
+        "filepaths",
+        "source",
+        "destination",
+        "src",
+        "dst",
+        "dest",
+        "directory",
+        "dir",
+        "cwd",
+        "target",
+        "uri",
+        "uris",
+    }
+)
+
+_STANDARD_URL_FIELDS: frozenset[str] = frozenset({"url", "uri", "urls", "uris"})
+
+_GIT_REF_FIELDS: frozenset[str] = frozenset(
+    {"ref", "branch", "tag", "commit", "revision", "rev", "base", "head"}
+)
+
+_CLOUD_IMDS_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = frozenset(
+    {
+        ipaddress.IPv4Address("169.254.169.254"),
+        ipaddress.IPv4Address("169.254.170.2"),
+        ipaddress.IPv4Address("100.100.100.200"),
+        ipaddress.IPv6Address("fd00:ec2::254"),
+    }
+)
+_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "private_key",
+        re.compile(
+            r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"
+            r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[^\r\n]*"
+        ),
+        "[REDACTED:mcpgov:private_key]",
+    ),
+    (
+        "aws_access_key",
+        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+        "[REDACTED:mcpgov:aws_access_key]",
+    ),
+    (
+        "github_token",
+        re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{30,}\b"),
+        "[REDACTED:mcpgov:github_token]",
+    ),
+    (
+        "github_pat",
+        re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+        "[REDACTED:mcpgov:github_pat]",
+    ),
+    (
+        "anthropic_key",
+        re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b"),
+        "[REDACTED:mcpgov:anthropic_key]",
+    ),
+    (
+        "openai_key",
+        re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"),
+        "[REDACTED:mcpgov:openai_key]",
+    ),
+    (
+        "slack_token",
+        re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+        "[REDACTED:mcpgov:slack_token]",
+    ),
+    (
+        "bearer_token",
+        re.compile(r"\bAuthorization\s*:\s*Bearer\s+\S+", re.IGNORECASE),
+        "[REDACTED:mcpgov:bearer_token]",
+    ),
+    (
+        "jwt",
+        re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
+        "[REDACTED:mcpgov:jwt]",
+    ),
+    (
+        "gitlab_pat",
+        re.compile(r"\bglpat-[A-Za-z0-9_-]{15,}"),
+        "[REDACTED:mcpgov:gitlab_pat]",
+    ),
+    (
+        "npm_token",
+        re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b"),
+        "[REDACTED:mcpgov:npm_token]",
+    ),
+    (
+        "google_api_key",
+        re.compile(r"\bAIza[0-9A-Za-z_-]{35}"),
+        "[REDACTED:mcpgov:google_api_key]",
+    ),
+    (
+        "pypi_token",
+        re.compile(r"\bpypi-[A-Za-z0-9_-]{20,}"),
+        "[REDACTED:mcpgov:pypi_token]",
+    ),
+    (
+        "uri_credentials",
+        re.compile(r"://([^/\s:@]*):([^/\s@]+)@"),
+        "://[REDACTED:mcpgov:uri_credentials]@",
+    ),
+)
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+_GENESIS_SHA256 = "0" * 64
+_VALID_DRIFT_MODES = frozenset({"block_tool", "abort_session", "warn"})
+_VALID_DENY_MODES = frozenset({"tool_error", "jsonrpc_error"})
+
+
+def _canonical_json(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return unicodedata.normalize("NFC", raw)
+
+
+def compute_tool_digests(tool: Mapping[str, Any]) -> dict[str, str]:
+    """Compute deterministic SHA-256 digests for an MCP tool definition.
+
+    Returns `description_sha256` (NFC-normalized), `schema_sha256` (key-sorted
+    `inputSchema` + `outputSchema`), and combined `tool_sha256`.
+    """
+    name = unicodedata.normalize("NFC", str(tool.get("name", "")))
+    desc_raw = tool.get("description")
+    desc_norm = unicodedata.normalize("NFC", str(desc_raw)) if desc_raw is not None else ""
+    description_sha256 = hashlib.sha256(desc_norm.encode("utf-8")).hexdigest()
+
+    input_schema = tool.get("inputSchema")
+    schema_payload: dict[str, Any] = {
+        "inputSchema": input_schema if input_schema is not None else {},
+        "outputSchema": tool.get("outputSchema"),
+    }
+    schema_sha256 = hashlib.sha256(_canonical_json(schema_payload).encode("utf-8")).hexdigest()
+
+    annotations = tool.get("annotations")
+    combined_payload: dict[str, Any] = {
+        "name": name,
+        "description_sha256": description_sha256,
+        "schema_sha256": schema_sha256,
+        "annotations": dict(annotations) if isinstance(annotations, Mapping) else None,
+    }
+    tool_sha256 = hashlib.sha256(_canonical_json(combined_payload).encode("utf-8")).hexdigest()
+    return {
+        "description_sha256": description_sha256,
+        "schema_sha256": schema_sha256,
+        "tool_sha256": tool_sha256,
+    }
+
+
+def load_policy_dict(path: Path) -> dict[str, Any]:
+    """Load and normalize `mcpgov.yaml` using only stdlib + `yaml.safe_load`."""
+    raw_text = path.read_text(encoding="utf-8")
+    loaded = yaml.safe_load(raw_text)
+    if loaded is None:
+        loaded = {}
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Policy file {path} must decode to a YAML mapping")
+
+    raw_defaults = loaded.get("defaults")
+    if raw_defaults is None:
+        raw_defaults = {}
+    if not isinstance(raw_defaults, dict):
+        raise ValueError("Policy 'defaults' must be a mapping")
+
+    defaults: dict[str, Any] = dict(DEFAULT_POLICY_DEFAULTS)
+    defaults.update(raw_defaults)
+    if defaults["on_tool_hash_drift"] not in _VALID_DRIFT_MODES:
+        raise ValueError(f"Invalid on_tool_hash_drift: {defaults['on_tool_hash_drift']!r}")
+    if defaults["deny_mode"] not in _VALID_DENY_MODES:
+        raise ValueError(f"Invalid deny_mode: {defaults['deny_mode']!r}")
+    defaults["deny_globs"] = [str(g) for g in (defaults.get("deny_globs") or [])]
+    defaults["max_frame_bytes"] = int(defaults["max_frame_bytes"])
+    defaults["max_calls_per_minute"] = int(defaults["max_calls_per_minute"])
+
+    raw_servers = loaded.get("servers")
+    if raw_servers is None:
+        raw_servers = {}
+    if not isinstance(raw_servers, dict):
+        raise ValueError("Policy 'servers' must be a mapping")
+
+    servers: dict[str, dict[str, Any]] = {}
+    for srv_name, srv_cfg in raw_servers.items():
+        if not isinstance(srv_name, str) or not srv_name:
+            raise ValueError("Server names in policy must be non-empty strings")
+        cfg = srv_cfg if isinstance(srv_cfg, dict) else {}
+        allow_env = [str(k) for k in (cfg.get("allow_env") or [])]
+        for key in allow_env:
+            if not key or "=" in key:
+                raise ValueError(f"Invalid allow_env key {key!r} for server {srv_name!r}")
+        arg_rules_raw = cfg.get("arg_rules") or {}
+        arg_rules = dict(arg_rules_raw) if isinstance(arg_rules_raw, dict) else {}
+        servers[srv_name] = {
+            "read_only": bool(cfg.get("read_only", True)),
+            "default_allow_tools": bool(cfg.get("default_allow_tools", True)),
+            "allow_env": allow_env,
+            "allow_tools": [str(t) for t in (cfg.get("allow_tools") or [])],
+            "deny_tools": [str(t) for t in (cfg.get("deny_tools") or [])],
+            "arg_rules": arg_rules,
+        }
+
+    return {
+        "schema_version": str(loaded.get("schema_version", "0.2.0")),
+        "workspace_root": str(loaded.get("workspace_root", ".")),
+        "lockfile": loaded.get("lockfile", "mcpgov.lock.json"),
+        "audit_log": loaded.get("audit_log", ".mcpgov/audit.jsonl"),
+        "defaults": defaults,
+        "servers": servers,
+    }
+
+
+def scrub_env(
+    allow_env: Sequence[str] = (),
+    source_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a minimal scrubbed subprocess environment preserving only allowed vars."""
+    env = os.environ if source_env is None else source_env
+    allow_upper = {k.upper() for k in _BASE_ALLOWED_ENV} | {k.upper() for k in allow_env}
+    allow_exact = set(_BASE_ALLOWED_ENV) | set(allow_env)
+    is_win = os.name == "nt"
+
+    scrubbed: dict[str, str] = {}
+    for key, val in env.items():
+        if (is_win and key.upper() in allow_upper) or (not is_win and key in allow_exact):
+            scrubbed[key] = val
+    scrubbed["GIT_CONFIG_NOSYSTEM"] = "1"
+    return scrubbed
+
+
+def _split_tool_tokens(name: str) -> set[str]:
+    decamel = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    return {tok for tok in re.split(r"[^a-z0-9]+", decamel.lower()) if tok}
+
+
+def is_destructive_tool(name: str, annotations: Mapping[str, Any] | None = None) -> bool:
+    """Return True if MCP annotations or tool name verbs indicate destructive/mutating behavior."""
+    if isinstance(annotations, Mapping):
+        if annotations.get("destructiveHint") is True:
+            return True
+        if annotations.get("readOnlyHint") is False:
+            return True
+    return bool(_split_tool_tokens(name) & _DESTRUCTIVE_VERBS)
+
+
+def _has_glob_meta(pattern: str) -> bool:
+    return any(ch in pattern for ch in ("*", "?", "["))
+
+
+def evaluate_tool_access(
+    tool_name: str,
+    allow_tools: Sequence[str],
+    deny_tools: Sequence[str],
+    *,
+    default_allow_tools: bool = True,
+) -> tuple[bool, str]:
+    """Evaluate tool access with exact precedence:
+    explicit deny > explicit allow > pattern deny > pattern allow > wildcard deny > wildcard allow.
+    """
+    import fnmatch
+
+    exact_deny = {p for p in deny_tools if not _has_glob_meta(p)}
+    exact_allow = {p for p in allow_tools if not _has_glob_meta(p)}
+    pattern_deny = [p for p in deny_tools if p != "*" and _has_glob_meta(p)]
+    pattern_allow = [p for p in allow_tools if p != "*" and _has_glob_meta(p)]
+    wildcard_deny = "*" in deny_tools
+    wildcard_allow = "*" in allow_tools
+
+    if tool_name in exact_deny:
+        return False, f"Tool {tool_name!r} is explicitly denied"
+    if tool_name in exact_allow:
+        return True, "explicit_allow"
+    for pat in pattern_deny:
+        if fnmatch.fnmatchcase(tool_name, pat):
+            return False, f"Tool {tool_name!r} matched deny pattern {pat!r}"
+    for pat in pattern_allow:
+        if fnmatch.fnmatchcase(tool_name, pat):
+            return True, f"pattern_allow:{pat}"
+    if wildcard_deny:
+        return False, f"Tool {tool_name!r} denied by wildcard '*'"
+    if wildcard_allow:
+        return True, "wildcard_allow"
+    if allow_tools:
+        return False, f"Tool {tool_name!r} not in allow_tools"
+    if default_allow_tools:
+        return True, "default_allow"
+    return False, f"Tool {tool_name!r} denied by default_allow_tools=false"
+
+
+@functools.lru_cache(maxsize=512)
+def _compile_glob_regex(pattern: str) -> re.Pattern[str]:
+    norm = pattern.replace("\\", "/").strip().lower()
+    if norm.startswith("./"):
+        norm = norm[2:]
+    out: list[str] = ["^"]
+    i = 0
+    n = len(norm)
+    while i < n:
+        if norm[i : i + 3] == "**/":
+            out.append("(?:.*/)?")
+            i += 3
+        elif norm[i : i + 3] == "/**":
+            out.append("(?:/.*)?")
+            i += 3
+        elif norm[i : i + 2] == "**":
+            out.append(".*")
+            i += 2
+        elif norm[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif norm[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(norm[i]))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def _matches_any_deny_glob(rel_posix: str, deny_globs: Sequence[str]) -> str | None:
+    cleaned = rel_posix.replace("\\", "/").lstrip("/").lower()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    ntfs_stripped = "/".join(seg.rstrip(" .") for seg in cleaned.split("/"))
+    candidates = {cleaned, ntfs_stripped}
+    for glob_pat in deny_globs:
+        rx = _compile_glob_regex(glob_pat)
+        for cand in candidates:
+            if rx.match(cand):
+                return glob_pat
+    return None
+
+
+def _decode_file_uri(raw: str) -> tuple[str | None, str | None]:
+    parsed = urlsplit(raw)
+    if parsed.netloc and parsed.netloc.lower() not in ("", "localhost"):
+        return None, "Remote/UNC file:// URI forbidden"
+    decoded = unquote(parsed.path)
+    if "\x00" in decoded:
+        return None, "NUL byte in file:// URI"
+    if re.match(r"^/[A-Za-z]:", decoded):
+        decoded = decoded[1:]
+    return decoded, None
+
+
+def validate_path_jail(
+    raw_path: str,
+    workspace_root: Path,
+    allowed_roots: Sequence[str] = (".",),
+    deny_globs: Sequence[str] = DEFAULT_DENY_GLOBS,
+    *,
+    is_write: bool = False,
+    allow_write_roots: Sequence[str] | None = None,
+) -> tuple[bool, str]:
+    """Canonicalize and validate a filesystem path or `file://` URI against jail & deny globs.
+
+    Defeats symlink escapes (CVE-2025-53109), sibling prefix collisions (CVE-2025-53110),
+    UNC/device paths, NUL bytes, and Windows NTFS Alternate Data Streams (ADS).
+    """
+    if not isinstance(raw_path, str) or not raw_path:
+        return False, "Empty or non-string path"
+    if "\x00" in raw_path or "\r" in raw_path or "\n" in raw_path:
+        return False, "Control character or NUL byte in path"
+
+    candidate = raw_path
+    if candidate.lower().startswith("file://"):
+        decoded, err = _decode_file_uri(candidate)
+        if err is not None or decoded is None:
+            return False, err or "Invalid file:// URI"
+        candidate = decoded
+
+    if candidate.startswith(("\\\\", "//")):
+        return False, f"UNC or device path forbidden: {raw_path!r}"
+
+    # NTFS Alternate Data Streams: reject ':' anywhere except Windows drive letter at index 1.
+    colon_idx = candidate.find(":")
+    if colon_idx != -1 and not (
+        colon_idx == 1 and candidate[0].isalpha() and ":" not in candidate[2:]
+    ):
+        return False, f"NTFS Alternate Data Stream or colon syntax forbidden: {raw_path!r}"
+
+    ws_real = Path(os.path.realpath(str(workspace_root))).resolve(strict=False)
+    raw_p = Path(candidate)
+    if not raw_p.is_absolute():
+        unres_rel = candidate.replace("\\", "/")
+        matched_raw = _matches_any_deny_glob(unres_rel, deny_globs)
+        if matched_raw is not None:
+            return False, f"Path matched deny_glob {matched_raw!r}"
+        joined = ws_real / raw_p
+    else:
+        joined = raw_p
+
+    # Check lexical path inside workspace before symlink resolution too.
+    norm_ws = Path(os.path.normcase(str(ws_real)))
+    lexical_abs = Path(os.path.abspath(str(joined)))
+    norm_lexical = Path(os.path.normcase(str(lexical_abs)))
+    if norm_lexical.is_relative_to(norm_ws):
+        lex_rel = norm_lexical.relative_to(norm_ws).as_posix()
+        matched_lex = _matches_any_deny_glob(lex_rel, deny_globs)
+        if matched_lex is not None:
+            return False, f"Path matched deny_glob {matched_lex!r}"
+
+    resolved = Path(os.path.realpath(str(joined))).resolve(strict=False)
+    norm_resolved = Path(os.path.normcase(str(resolved)))
+
+    if is_write and allow_write_roots is not None:
+        if len(allow_write_roots) == 0:
+            return False, "Write access denied: allow_write_roots is empty"
+        effective_roots: Sequence[str] = allow_write_roots
+        root_kind = "allow_write_roots"
+    else:
+        effective_roots = allowed_roots
+        root_kind = "allowed_roots"
+
+    in_allowed_root = False
+    for root_spec in effective_roots:
+        root_p = Path(root_spec)
+        if not root_p.is_absolute():
+            root_p = ws_real / root_p
+        root_real = Path(os.path.realpath(str(root_p))).resolve(strict=False)
+        norm_root = Path(os.path.normcase(str(root_real)))
+        if norm_resolved.is_relative_to(norm_root):
+            in_allowed_root = True
+            break
+
+    if not in_allowed_root:
+        return False, f"Path escapes {root_kind}: {raw_path!r}"
+
+    if norm_resolved.is_relative_to(norm_ws):
+        rel_posix = norm_resolved.relative_to(norm_ws).as_posix()
+    else:
+        rel_posix = resolved.as_posix()
+
+    matched_glob = _matches_any_deny_glob(rel_posix, deny_globs)
+    if matched_glob is not None:
+        return False, f"Resolved path matched deny_glob {matched_glob!r}"
+
+    return True, "ok"
+
+
+def _lex_sql(sql: str) -> tuple[list[tuple[str, str]] | None, str | None]:
+    """Tokenize SQL stripping line/nested-block comments and quoted literals."""
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch.isspace():
+            i += 1
+            continue
+        # Line comment --
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        # MySQL # line comment (while keeping PostgreSQL #>, #>> and #- operators distinct)
+        if ch == "#":
+            if i + 1 < n and sql[i + 1] in (">", "-"):
+                tokens.append(("PUNCT", "#"))
+                i += 1
+                continue
+            nl = sql.find("\n", i + 1)
+            comment_end = n if nl == -1 else nl
+            comment_body = sql[i + 1 : comment_end]
+            if ";" in comment_body:
+                return None, "Semicolon after '#' forbidden (MySQL/PostgreSQL comment ambiguity)"
+            if _SQL_DANGEROUS_FUNC_CALL_RE.search(comment_body):
+                return None, "Dangerous SQL function call after '#' forbidden"
+            i = n if nl == -1 else nl + 1
+            continue
+        # Nested block comment /* ... */ (reject MySQL executable comments /*! ... */)
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            if i + 2 < n and sql[i + 2] == "!":
+                return None, "MySQL executable comment (/*! ... */) forbidden"
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if sql[i] == "/" and i + 1 < n and sql[i + 1] == "*":
+                    if i + 2 < n and sql[i + 2] == "!":
+                        return None, "MySQL executable comment (/*! ... */) forbidden"
+                    depth += 1
+                    i += 2
+                elif sql[i] == "*" and i + 1 < n and sql[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            if depth != 0:
+                return None, "Unclosed SQL block comment"
+            continue
+        # Reject PostgreSQL Unicode-escaped literals/identifiers (U&'...', U&"...")
+        if ch in ("U", "u") and i + 2 < n and sql[i + 1] == "&" and sql[i + 2] in ("'", '"'):
+            return None, "PostgreSQL Unicode-escaped literal/identifier (U&) forbidden"
+        # PostgreSQL E'...' escaped string literal
+        if ch in ("E", "e") and i + 1 < n and sql[i + 1] == "'":
+            i += 2
+            closed = False
+            while i < n:
+                if sql[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                return None, "Unclosed SQL E-string literal"
+            tokens.append(("STR", ""))
+            continue
+        # Standard single-quoted string literal (reject backslash-escaped quotes \')
+        if ch == "'":
+            i += 1
+            closed = False
+            while i < n:
+                if sql[i] == "\\" and i + 1 < n and sql[i + 1] == "'":
+                    return None, "Backslash-escaped quote (\\') in SQL string literal forbidden"
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                return None, "Unclosed SQL string literal"
+            tokens.append(("STR", ""))
+            continue
+        # Dollar-quoted string literal ($tag$...$tag$); reject non-ASCII dollar-quote tags
+        if ch == "$":
+            m_ascii = re.match(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$", sql[i:])
+            if m_ascii:
+                delim = m_ascii.group(0)
+                end = sql.find(delim, i + len(delim))
+                if end == -1:
+                    return None, "Unclosed SQL dollar-quoted string"
+                i = end + len(delim)
+                tokens.append(("STR", ""))
+                continue
+            m_nonascii = re.match(r"\$(?:[^\s$'\"\\;()+\-*/,=<>!.]+)\$", sql[i:])
+            if m_nonascii and any(ord(c) >= 128 for c in m_nonascii.group(0)):
+                return None, "Non-ASCII SQL dollar-quote tag forbidden"
+        # Double-quoted or backtick identifier
+        if ch in ('"', "`"):
+            quote = ch
+            i += 1
+            buf: list[str] = []
+            closed = False
+            while i < n:
+                if sql[i] == "\\" and i + 1 < n and sql[i + 1] == quote:
+                    return None, f"Backslash-escaped quote in SQL identifier ({quote}) forbidden"
+                if sql[i] == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        buf.append(quote)
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                buf.append(sql[i])
+                i += 1
+            if not closed:
+                return None, "Unclosed SQL quoted identifier"
+            tokens.append(("IDENT", "".join(buf).upper()))
+            continue
+        if ch == ";":
+            tokens.append(("SEMI", ";"))
+            i += 1
+            continue
+        if ch == "=":
+            tokens.append(("EQ", "="))
+            i += 1
+            continue
+        if ch == "(":
+            tokens.append(("LPAREN", "("))
+            i += 1
+            continue
+        if ch == ")":
+            tokens.append(("RPAREN", ")"))
+            i += 1
+            continue
+        if ch == ".":
+            tokens.append(("DOT", "."))
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            start = i
+            i += 1
+            while i < n and (sql[i].isalnum() or sql[i] in ("_", "$")):
+                i += 1
+            tokens.append(("WORD", sql[start:i].upper()))
+            continue
+        if ch.isdigit():
+            start = i
+            i += 1
+            while i < n and (sql[i].isalnum() or sql[i] == "."):
+                i += 1
+            tokens.append(("NUM", sql[start:i]))
+            continue
+        tokens.append(("PUNCT", ch))
+        i += 1
+    return tokens, None
+
+
+def validate_sql_read_only(sql: str) -> tuple[bool, str]:
+    """Lexically validate that a SQL query is a single strictly read-only statement."""
+    if not isinstance(sql, str) or not sql.strip():
+        return False, "Empty or non-string SQL query"
+    if "\x00" in sql:
+        return False, "NUL byte in SQL query"
+
+    tokens, err = _lex_sql(sql)
+    if err is not None or tokens is None:
+        return False, err or "SQL lexical error"
+    if not tokens:
+        return False, "Empty SQL statement after stripping comments"
+
+    # Reject multi-statement smuggling: allow at most a single trailing ';'.
+    for idx, (kind, _val) in enumerate(tokens):
+        if kind == "SEMI" and idx != len(tokens) - 1:
+            return False, "Multi-statement SQL smuggling (;) forbidden"
+    if tokens[-1][0] == "SEMI":
+        tokens = tokens[:-1]
+    if not tokens:
+        return False, "Empty SQL statement"
+
+    lead_kind, lead_word = tokens[0]
+    if lead_kind != "WORD" or lead_word not in _SQL_ALLOWED_LEADING:
+        return False, f"SQL statement must start with read-only keyword, got {lead_word!r}"
+
+    if lead_word == "PRAGMA":
+        if any(kind == "EQ" for kind, _ in tokens):
+            return False, "PRAGMA assignment (=) forbidden in read-only mode"
+        # Extract pragma name (handling optional schema.pragma_name).
+        pragma_name: str | None = None
+        if len(tokens) >= 4 and tokens[2][0] == "DOT" and tokens[3][0] in ("WORD", "IDENT"):
+            pragma_name = tokens[3][1]
+        elif len(tokens) >= 2 and tokens[1][0] in ("WORD", "IDENT"):
+            pragma_name = tokens[1][1]
+        if pragma_name not in _SQL_ALLOWED_READONLY_PRAGMAS:
+            return False, f"PRAGMA {pragma_name!r} is not in read-only PRAGMA allowlist"
+        if any(kind == "LPAREN" for kind, _ in tokens) and (
+            pragma_name not in _SQL_PRAGMAS_ALLOWING_ARG
+        ):
+            return (
+                False,
+                f"PRAGMA {pragma_name!r}(...) argument syntax forbidden in read-only mode",
+            )
+
+    # Full token-stream scan catches CTE write smuggling, SELECT INTO, and dangerous functions.
+    num_tokens = len(tokens)
+    for idx, (kind, val) in enumerate(tokens):
+        if kind == "WORD" and val in _SQL_FORBIDDEN_KEYWORDS:
+            return False, f"Forbidden SQL keyword or function: {val}"
+        if kind == "WORD" and val in ("LOCK", "LOAD", "SET"):
+            prev_kind, prev_val = tokens[idx - 1] if idx > 0 else ("", "")
+            next_kind, next_val = tokens[idx + 1] if idx + 1 < num_tokens else ("", "")
+            next2_kind, next2_val = tokens[idx + 2] if idx + 2 < num_tokens else ("", "")
+            in_explain_head = lead_word == "EXPLAIN" and (
+                prev_val in ("EXPLAIN", "ANALYZE", "VERBOSE") or prev_kind == "RPAREN"
+            )
+            if val == "LOCK":
+                if (
+                    in_explain_head
+                    or next_val in ("TABLE", "TABLES", "ONLY")
+                    or (next_val == "IN" and next2_val == "SHARE")
+                ):
+                    return False, "Forbidden SQL LOCK clause/statement"
+            elif val == "LOAD":
+                if (
+                    in_explain_head
+                    or next_val in ("DATA", "XML", "EXTENSION", "INDEX", "FILE")
+                    or next_kind == "LPAREN"
+                ):
+                    return False, "Forbidden SQL LOAD clause/statement"
+            elif val == "SET" and (
+                in_explain_head
+                or next_val in _SQL_SET_STATEMENT_TARGETS
+                or (next_kind == "PUNCT" and next_val == "@")
+                or (
+                    next_kind in ("WORD", "IDENT")
+                    and (next2_kind == "EQ" or (next2_kind == "WORD" and next2_val == "TO"))
+                )
+            ):
+                return False, "Forbidden SQL SET clause/statement"
+        if kind == "IDENT":
+            next_is_call = idx + 1 < num_tokens and tokens[idx + 1][0] == "LPAREN"
+            if val in _SQL_DANGEROUS_FUNCTIONS and next_is_call:
+                return False, f"Forbidden SQL function call: {val}"
+
+    return True, "ok"
+
+
+def _normalize_binary_name(token: str) -> str:
+    cleaned = token.strip("\"'")
+    base = cleaned.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for ext in (".exe", ".cmd", ".bat", ".com", ".ps1"):
+        if base.endswith(ext):
+            base = base[: -len(ext)]
+            break
+    return base
+
+
+def validate_no_shell_meta(
+    value: Any,
+    deny_flags: Sequence[str] = (),
+    *,
+    is_git_ref: bool = False,
+) -> tuple[bool, str]:
+    """Validate shell/command arguments against metacharacters and flag injection."""
+    items: list[str]
+    if isinstance(value, str):
+        items = [value]
+        joined = value
+    elif isinstance(value, (list, tuple)):
+        if not all(isinstance(x, str) for x in value):
+            return False, "Non-string item in command arguments"
+        items = list(value)
+        joined = " ".join(items)
+    else:
+        return False, "Unsupported command argument type"
+
+    for item in items:
+        for meta in _SHELL_META_SUBSTRINGS:
+            if meta in item:
+                return False, f"Shell metacharacter {meta!r} forbidden"
+        exp_match = _SHELL_EXPANSION_RE.search(item)
+        if exp_match:
+            return False, f"Shell variable/parameter expansion {exp_match.group(0)!r} forbidden"
+        if is_git_ref and item.startswith("-"):
+            return False, f"Leading '-' option injection on git ref forbidden: {item!r}"
+
+    for rule_name, rx in _SHELL_FLAG_PATTERNS:
+        if rx.search(joined):
+            return False, f"Dangerous flag injection detected ({rule_name})"
+
+    # Build token stream preserving raw case for `-c` vs `-C` while normalizing basenames/flags.
+    # For argv lists, check both raw argv items (keeps paths with spaces) and split tokens.
+    raw_tokens: list[str] = [tok for item in items for tok in item.split()]
+
+    def _check_token_sequence(seq: Sequence[str]) -> tuple[bool, str]:
+        for idx, raw_tok in enumerate(seq):
+            stripped = raw_tok.strip("\"'")
+            lower_tok = stripped.lower()
+            bin_name = _normalize_binary_name(raw_tok)
+
+            # Standalone dangerous flags (blocked even when binary name is omitted)
+            if lower_tok in _DANGEROUS_STANDALONE_EXACT_FLAGS or lower_tok.startswith(
+                _DANGEROUS_STANDALONE_PREFIX_FLAGS
+            ):
+                return False, f"Dangerous flag forbidden: {raw_tok!r}"
+
+            # Standalone git -c config injection (even without binary name)
+            if stripped == "-c" and idx + 1 < len(seq):
+                next_stripped = seq[idx + 1].strip("\"'")
+                if _GIT_DANGEROUS_CONFIG_RE.search(next_stripped):
+                    return False, f"Dangerous git -c config injection forbidden: {next_stripped!r}"
+            elif stripped.startswith("-c") and len(stripped) > 2:
+                cfg_part = stripped[2:].lstrip("=")
+                if _GIT_DANGEROUS_CONFIG_RE.search(cfg_part):
+                    return False, f"Dangerous git -c config injection forbidden: {raw_tok!r}"
+
+            # Binary-aware checks after normalizing path & Windows extensions
+            if bin_name == "git" and idx + 1 < len(seq):
+                for arg in seq[idx + 1 :]:
+                    arg_s = arg.strip("\"'")
+                    arg_l = arg_s.lower()
+                    if (
+                        arg_s == "-c"
+                        or arg_s.startswith("-c=")
+                        or (arg_s.startswith("-c") and len(arg_s) > 2)
+                        or arg_l.startswith(
+                            ("--upload-pack", "--receive-pack", "--ext-diff", "--config-env")
+                        )
+                    ):
+                        return False, f"Dangerous git flag forbidden: {arg!r}"
+            elif bin_name == "sed" and idx + 1 < len(seq):
+                rest_joined = " ".join(seq[idx + 1 :])
+                if _SED_EXEC_RE.search(rest_joined):
+                    return False, "Dangerous flag injection detected (sed_exec_injection)"
+            elif bin_name in ("awk", "gawk", "mawk", "nawk") and idx + 1 < len(seq):
+                rest_joined = " ".join(seq[idx + 1 :])
+                if _AWK_SYSTEM_RE.search(rest_joined):
+                    return False, "Dangerous flag injection detected (awk_system_injection)"
+
+            for dflag in deny_flags:
+                df = dflag.lower()
+                if lower_tok == df or lower_tok.startswith(f"{df}="):
+                    return False, f"Denied flag {dflag!r} present"
+        return True, "ok"
+
+    ok, reason = _check_token_sequence(raw_tokens)
+    if not ok:
+        return False, reason
+    if isinstance(value, (list, tuple)) and len(items) != len(raw_tokens):
+        ok, reason = _check_token_sequence(items)
+        if not ok:
+            return False, reason
+
+    for dflag in deny_flags:
+        if dflag and dflag.lower() in joined.lower():
+            return False, f"Denied flag {dflag!r} present"
+
+    return True, "ok"
+
+
+def _try_parse_any_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse standard, IPv4-mapped IPv6, decimal, hex, or octal/shorthand IP literals."""
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+
+    # Single integer IPv4 (decimal, 0x-hex, 0o-octal, or C-style leading-0 octal).
+    try:
+        if host.startswith(("0x", "0X")):
+            val = int(host, 16)
+        elif host.startswith("0") and len(host) > 1 and host.isdigit():
+            val = int(host, 8)
+        elif host.isdigit():
+            val = int(host, 10)
+        else:
+            val = -1
+        if 0 <= val <= 0xFFFFFFFF:
+            return ipaddress.IPv4Address(val)
+    except ValueError:
+        pass
+
+    # Dotted inet_aton forms (2 to 4 parts with decimal/hex/octal components).
+    parts = host.split(".")
+    if 2 <= len(parts) <= 4:
+        nums: list[int] = []
+        try:
+            for part in parts:
+                if not part:
+                    return None
+                if part.startswith(("0x", "0X")):
+                    num = int(part, 16)
+                elif part.startswith("0") and len(part) > 1 and all(c in "01234567" for c in part):
+                    num = int(part, 8)
+                elif part.isdigit():
+                    num = int(part, 10)
+                else:
+                    return None
+                nums.append(num)
+        except ValueError:
+            return None
+        if len(nums) == 4 and all(0 <= x <= 255 for x in nums):
+            packed = (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]
+            return ipaddress.IPv4Address(packed)
+        if len(nums) == 3 and nums[0] <= 255 and nums[1] <= 255 and 0 <= nums[2] <= 0xFFFF:
+            packed = (nums[0] << 24) | (nums[1] << 16) | nums[2]
+            return ipaddress.IPv4Address(packed)
+        if len(nums) == 2 and nums[0] <= 255 and 0 <= nums[1] <= 0xFFFFFF:
+            packed = (nums[0] << 24) | nums[1]
+            return ipaddress.IPv4Address(packed)
+    return None
+
+
+def _is_non_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_non_public_ip(ip.ipv4_mapped)
+        if ip.sixtofour is not None and _is_non_public_ip(ip.sixtofour):
+            return True
+        if ip.teredo is not None and (
+            _is_non_public_ip(ip.teredo[0]) or _is_non_public_ip(ip.teredo[1])
+        ):
+            return True
+    if ip in _CLOUD_IMDS_IPS:
+        return True
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
+        return True
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _normalize_idna_dots(raw_host: str) -> str:
+    return raw_host.replace("\u3002", ".").replace("\uff0e", ".").replace("\uff61", ".")
+
+
+def _domain_matches(host: str, pattern: str) -> bool:
+    pat = _normalize_idna_dots(pattern.strip()).rstrip(".").lower()
+    if not pat:
+        return False
+    wildcard = pat.startswith("*.")
+    core = pat[2:] if wildcard else pat.lstrip(".")
+    if not core:
+        return False
+    try:
+        core_ascii = core.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return False
+    if wildcard:
+        suffix = f".{core_ascii}"
+        return host.endswith(suffix) and len(host) > len(suffix)
+    return host == core_ascii or host.endswith(f".{core_ascii}")
+
+
+def validate_url_allow_domains(
+    raw_url: str,
+    allowed_domains: Sequence[str] = (),
+    *,
+    allow_http_localhost: bool = False,
+    allow_any_public_domain: bool = False,
+) -> tuple[bool, str]:
+    """Validate URL scheme, block SSRF IP/IMDS bypasses, and enforce domain allowlist."""
+    if not isinstance(raw_url, str) or not raw_url:
+        return False, "Empty or non-string URL"
+    if "\\" in raw_url:
+        return False, "Backslash in URL is forbidden"
+    if any(c in raw_url for c in ("\x00", "\r", "\n", " ", "\t")) or any(
+        ord(c) < 0x20 or ord(c) == 0x7F for c in raw_url
+    ):
+        return False, "Whitespace or control character in URL"
+
+    try:
+        parsed = urlsplit(raw_url)
+    except ValueError:
+        return False, "Malformed URL"
+
+    scheme = parsed.scheme.lower()
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False, "Embedded credentials in URL are forbidden"
+
+    raw_host = parsed.hostname or ""
+    if not raw_host:
+        return False, "Missing hostname in URL"
+    if "%" in raw_host:
+        return False, "Percent/zone encoding in URL hostname is forbidden"
+
+    host_norm = _normalize_idna_dots(raw_host).strip()
+    if host_norm.endswith("."):
+        host_norm = host_norm[:-1]
+    if not host_norm or host_norm.startswith(".") or host_norm.endswith(".") or ".." in host_norm:
+        return False, "Invalid empty label in URL hostname"
+
+    if ":" in host_norm:
+        try:
+            host = host_norm.encode("ascii").decode("ascii").lower()
+            ipaddress.IPv6Address(host)
+        except (UnicodeEncodeError, ValueError):
+            return False, "Invalid IPv6 hostname in URL"
+    else:
+        try:
+            host = host_norm.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            return False, "Invalid IDNA hostname in URL"
+        if any(c in host for c in "/\\@?# \t\r\n"):
+            return False, "Forbidden character in normalized URL hostname"
+
+    is_explicit_localhost = allow_http_localhost and host in {"localhost", "127.0.0.1", "::1"}
+    if scheme == "https":
+        pass
+    elif scheme == "http" and is_explicit_localhost:
+        return True, "ok_localhost"
+    else:
+        return False, f"URL scheme {scheme!r} forbidden (https required)"
+
+    if is_explicit_localhost:
+        return True, "ok_localhost"
+
+    parsed_ip = _try_parse_any_ip(host)
+    if parsed_ip is not None:
+        if _is_non_public_ip(parsed_ip):
+            return False, f"SSRF blocked: non-public IP literal {parsed_ip}"
+    elif host == "localhost" or host.endswith((".localhost", ".local", ".internal", ".home.arpa")):
+        return False, f"SSRF blocked: internal hostname {host!r}"
+
+    cleaned_domains = [d.strip() for d in allowed_domains if isinstance(d, str) and d.strip()]
+    if not cleaned_domains:
+        if not allow_any_public_domain:
+            return (
+                False,
+                "url_allow_domains requires non-empty allowed_domains "
+                "(set allow_any_public_domain: true to opt out)",
+            )
+    elif not any(_domain_matches(host, d) for d in cleaned_domains):
+        return False, f"Domain {host!r} not in allowed_domains"
+
+    return True, "ok"
+
+
+def redact_secrets_in_text(text: str) -> tuple[str, list[str]]:
+    """Redact known credential patterns in text, returning `(redacted, matched_kinds)`."""
+    kinds: list[str] = []
+    out = text
+    for kind, rx, repl in _SECRET_PATTERNS:
+        new_out, count = rx.subn(repl, out)
+        if count > 0:
+            kinds.append(kind)
+            out = new_out
+    return out, kinds
+
+
+def redact_secrets_in_obj(obj: Any) -> tuple[Any, list[str]]:
+    """Recursively redact secrets in JSON-serializable structures (both keys and values)."""
+    if isinstance(obj, str):
+        return redact_secrets_in_text(obj)
+    if isinstance(obj, list):
+        kinds: list[str] = []
+        new_list: list[Any] = []
+        for item in obj:
+            red, k = redact_secrets_in_obj(item)
+            new_list.append(red)
+            kinds.extend(k)
+        return new_list, kinds
+    if isinstance(obj, dict):
+        kinds = []
+        new_dict: dict[Any, Any] = {}
+        for key, val in obj.items():
+            if isinstance(key, str):
+                red_key, kk = redact_secrets_in_text(key)
+                kinds.extend(kk)
+            else:
+                red_key = key
+            red_val, vk = redact_secrets_in_obj(val)
+            new_dict[red_key] = red_val
+            kinds.extend(vk)
+        return new_dict, kinds
+    return obj, []
+
+
+def _verify_lockfile_sha256(data: Mapping[str, Any], lockfile_path: Path) -> None:
+    """Verify `lockfile_sha256` against canonical digest matching `mcpgov.lock`."""
+    schema_version = data.get("schema_version")
+    servers = data.get("servers")
+    client_profiles = data.get("client_profiles")
+    actual_sha = data.get("lockfile_sha256")
+    if not isinstance(schema_version, str) or not schema_version.strip():
+        raise ValueError(f"Lockfile {lockfile_path} missing valid 'schema_version'")
+    if not isinstance(servers, Mapping):
+        raise ValueError(f"Lockfile {lockfile_path} missing valid 'servers' mapping")
+    if not isinstance(client_profiles, list):
+        raise ValueError(f"Lockfile {lockfile_path} missing valid 'client_profiles' list")
+    if not isinstance(actual_sha, str) or not _SHA256_HEX_RE.match(actual_sha):
+        raise ValueError(f"Lockfile {lockfile_path} missing valid 64-hex 'lockfile_sha256'")
+    payload = {
+        "schema_version": schema_version,
+        "servers": servers,
+        "client_profiles": client_profiles,
+    }
+    expected_sha = hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+    if not hmac.compare_digest(actual_sha, expected_sha):
+        raise ValueError(
+            f"Lockfile {lockfile_path} failed lockfile_sha256 integrity check "
+            "(tampered or out-of-date)"
+        )
+
+
+def _load_pinned_tools(lockfile_path: Path | None, server_name: str) -> dict[str, str] | None:
+    """Load `tool_name -> tool_sha256` pins for `server_name` from `mcpgov.lock.json`."""
+    if lockfile_path is None or not lockfile_path.exists():
+        return None
+    data = json.loads(lockfile_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Lockfile {lockfile_path} must be a JSON object")
+    _verify_lockfile_sha256(data, lockfile_path)
+    servers = data.get("servers")
+    if not isinstance(servers, dict) or server_name not in servers:
+        return None
+    srv_entry = servers[server_name]
+    if not isinstance(srv_entry, dict):
+        return None
+    if srv_entry.get("tools_captured") is not True:
+        return None
+    raw_tools = srv_entry.get("tools")
+    if raw_tools is None:
+        return None
+    pinned: dict[str, str] = {}
+    if isinstance(raw_tools, dict):
+        for tname, tval in raw_tools.items():
+            if isinstance(tval, str):
+                pinned[str(tname)] = tval
+            elif isinstance(tval, dict) and isinstance(tval.get("tool_sha256"), str):
+                pinned[str(tname)] = tval["tool_sha256"]
+    elif isinstance(raw_tools, list):
+        for item in raw_tools:
+            if (
+                isinstance(item, dict)
+                and isinstance(item.get("name"), str)
+                and isinstance(item.get("tool_sha256"), str)
+            ):
+                pinned[item["name"]] = item["tool_sha256"]
+    return pinned
+
+
+class _AuditChainWriter:
+    """Append-only SHA-256 hash-chained JSONL audit logger."""
+
+    def __init__(self, log_path: Path | None, server_name: str) -> None:
+        self._path = log_path
+        self._server = server_name
+        self._lock = threading.Lock()
+        self._prev_sha256 = _GENESIS_SHA256
+        self._seq = 0
+        self._fh: Any = None
+        if log_path is not None:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            if log_path.exists() and log_path.stat().st_size > 0:
+                self._recover_tail(log_path)
+            self._fh = log_path.open("a", encoding="utf-8", newline="\n")
+
+    def _recover_tail(self, log_path: Path) -> None:
+        lines = [ln for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if not lines:
+            return
+        last = json.loads(lines[-1])
+        if isinstance(last, dict) and isinstance(last.get("entry_sha256"), str):
+            self._prev_sha256 = last["entry_sha256"]
+            seq = last.get("seq")
+            self._seq = int(seq) if isinstance(seq, int) else len(lines)
+
+    def log(
+        self,
+        *,
+        event: str,
+        decision: str,
+        method: str = "",
+        tool: str = "",
+        rule: str = "",
+        reason: str = "",
+        severity: str = "INFO",
+    ) -> None:
+        if self._fh is None:
+            return
+        safe_reason, _ = redact_secrets_in_text(reason)
+        with self._lock:
+            self._seq += 1
+            payload: dict[str, Any] = {
+                "seq": self._seq,
+                "ts": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                "server": self._server,
+                "event": event,
+                "decision": decision,
+                "method": method,
+                "tool": tool,
+                "rule": rule,
+                "reason": safe_reason,
+                "severity": severity,
+                "prev_sha256": self._prev_sha256,
+            }
+            canonical = json.dumps(
+                payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            )
+            entry_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            record = {**payload, "entry_sha256": entry_sha256}
+            line = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            self._fh.write(line + "\n")
+            self._fh.flush()
+            self._prev_sha256 = entry_sha256
+
+    def close(self) -> None:
+        with self._lock:
+            if self._fh is not None:
+                self._fh.close()
+                self._fh = None
+
+
+def _iter_nested_field_values(
+    obj: Any,
+    target_fields_lower: frozenset[str],
+    *,
+    collect_scalars: bool = False,
+    depth: int = 0,
+    max_depth: int = 64,
+) -> tuple[list[str], str | None]:
+    """Recursively collect scalar values under matching field names at any nesting depth."""
+    if depth > max_depth:
+        return [], f"Argument nesting depth exceeded limit ({max_depth})"
+    out: list[str] = []
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            if v is None:
+                continue
+            key_match = str(k).lower() in target_fields_lower
+            if key_match:
+                if isinstance(v, (Mapping, list, tuple)):
+                    nested, err = _iter_nested_field_values(
+                        v,
+                        target_fields_lower,
+                        collect_scalars=True,
+                        depth=depth + 1,
+                        max_depth=max_depth,
+                    )
+                    if err is not None:
+                        return [], err
+                    out.extend(nested)
+                else:
+                    out.append(str(v))
+            elif isinstance(v, (Mapping, list, tuple)):
+                nested, err = _iter_nested_field_values(
+                    v,
+                    target_fields_lower,
+                    collect_scalars=False,
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                )
+                if err is not None:
+                    return [], err
+                out.extend(nested)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            if item is None:
+                continue
+            if isinstance(item, (Mapping, list, tuple)):
+                nested, err = _iter_nested_field_values(
+                    item,
+                    target_fields_lower,
+                    collect_scalars=collect_scalars,
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                )
+                if err is not None:
+                    return [], err
+                out.extend(nested)
+            elif collect_scalars:
+                out.append(str(item))
+    elif collect_scalars and obj is not None:
+        out.append(str(obj))
+    return out, None
+
+
+def _id_key(req_id: Any) -> tuple[str, Any]:
+    return (type(req_id).__name__, req_id)
+
+
+class StdioEnforcer:
+    """Dual-thread MCP stdio firewall enforcing policy & lockfile gates."""
+
+    def __init__(
+        self,
+        policy: Mapping[str, Any],
+        server_name: str,
+        command: Sequence[str],
+        *,
+        workspace_root: Path | None = None,
+        lockfile_path: Path | None = None,
+        audit_log_path: Path | None = None,
+        client_in: BinaryIO | None = None,
+        client_out: BinaryIO | None = None,
+        stderr_out: BinaryIO | None = None,
+        policy_base_dir: Path | None = None,
+    ) -> None:
+        self._policy = dict(policy)
+        self._defaults: dict[str, Any] = dict(DEFAULT_POLICY_DEFAULTS)
+        self._defaults.update(policy.get("defaults") or {})
+        self._server_name = server_name
+        servers_map = policy.get("servers") or {}
+        raw_srv = servers_map.get(server_name) or {}
+        self._server_policy: dict[str, Any] = {
+            "read_only": bool(raw_srv.get("read_only", True)),
+            "default_allow_tools": bool(raw_srv.get("default_allow_tools", True)),
+            "allow_env": list(raw_srv.get("allow_env") or []),
+            "allow_tools": list(raw_srv.get("allow_tools") or []),
+            "deny_tools": list(raw_srv.get("deny_tools") or []),
+            "arg_rules": dict(raw_srv.get("arg_rules") or {}),
+        }
+        self._command = list(command)
+        if not self._command:
+            raise ValueError("Wrapped server command cannot be empty")
+
+        base_dir = (policy_base_dir or Path.cwd()).resolve()
+        if workspace_root is not None:
+            self._workspace_root = workspace_root.resolve()
+        else:
+            ws_cfg = Path(str(policy.get("workspace_root", ".")))
+            self._workspace_root = (ws_cfg if ws_cfg.is_absolute() else base_dir / ws_cfg).resolve()
+
+        resolved_lock = lockfile_path
+        if resolved_lock is None and policy.get("lockfile"):
+            lp = Path(str(policy["lockfile"]))
+            resolved_lock = lp if lp.is_absolute() else self._workspace_root / lp
+        self._pinned_tools = _load_pinned_tools(resolved_lock, server_name)
+
+        resolved_audit = audit_log_path
+        if resolved_audit is None and policy.get("audit_log"):
+            ap = Path(str(policy["audit_log"]))
+            resolved_audit = ap if ap.is_absolute() else self._workspace_root / ap
+        self._audit = _AuditChainWriter(resolved_audit, server_name)
+
+        self._client_in: BinaryIO = client_in if client_in is not None else sys.stdin.buffer
+        self._client_out: BinaryIO = client_out if client_out is not None else sys.stdout.buffer
+        self._stderr_out: BinaryIO | None = (
+            stderr_out if stderr_out is not None else getattr(sys.stderr, "buffer", None)
+        )
+
+        self._client_out_lock = threading.Lock()
+        self._server_in_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+
+        self._pending: dict[tuple[str, Any], tuple[str, str]] = {}
+        self._tool_annotations: dict[str, Mapping[str, Any] | None] = {}
+        self._drifted_tools: set[str] = set()
+        self._needs_reverify = False
+        self._aborted = False
+        self._call_times: collections.deque[float] = collections.deque()
+        self._proc: subprocess.Popen[bytes] | None = None
+
+        self._max_frame_bytes = int(self._defaults["max_frame_bytes"])
+        self._max_calls_per_minute = int(self._defaults["max_calls_per_minute"])
+        self._deny_globs: tuple[str, ...] = tuple(self._defaults["deny_globs"])
+        self._compiled_regex_cache: dict[str, re.Pattern[str]] = {}
+
+    def _resolve_command(self, scrubbed_env: Mapping[str, str]) -> list[str]:
+        exe = self._command[0]
+        if Path(exe).is_absolute() or os.sep in exe or (os.altsep and os.altsep in exe):
+            resolved = exe
+        else:
+            found = shutil.which(exe, path=scrubbed_env.get("PATH"))
+            if found is None:
+                raise FileNotFoundError(f"Executable {exe!r} not found in scrubbed PATH")
+            resolved = found
+        return [resolved, *self._command[1:]]
+
+    def _send_to_client(self, msg: Mapping[str, Any]) -> None:
+        raw = (json.dumps(msg, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+        with self._client_out_lock:
+            self._client_out.write(raw)
+            self._client_out.flush()
+
+    def _send_to_server(self, msg: Mapping[str, Any]) -> None:
+        proc = self._proc
+        if proc is None or proc.stdin is None:
+            return
+        raw = (json.dumps(msg, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+        with self._server_in_lock:
+            if not proc.stdin.closed:
+                proc.stdin.write(raw)
+                proc.stdin.flush()
+
+    def _deny_response(
+        self, req_id: Any, rule: str, reason: str, *, force_jsonrpc_error: bool = False
+    ) -> dict[str, Any]:
+        text = f"[mcpgov] Denied by policy ({rule}): {reason}"
+        if not force_jsonrpc_error and self._defaults["deny_mode"] == "tool_error":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": text}],
+                    "isError": True,
+                },
+            }
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32600, "message": text},
+        }
+
+    def _get_regex(self, pattern: str) -> re.Pattern[str]:
+        rx = self._compiled_regex_cache.get(pattern)
+        if rx is None:
+            rx = re.compile(pattern)
+            self._compiled_regex_cache[pattern] = rx
+        return rx
+
+    def _merged_arg_rules(self, tool_name: str) -> dict[str, Any]:
+        arg_rules = self._server_policy["arg_rules"]
+        merged: dict[str, Any] = {}
+        wildcard_rules = arg_rules.get("*")
+        if isinstance(wildcard_rules, Mapping):
+            merged.update(wildcard_rules)
+        tool_rules = arg_rules.get(tool_name)
+        if isinstance(tool_rules, Mapping):
+            merged.update(tool_rules)
+        return merged
+
+    def _validate_tool_arguments(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        cached_ann: Mapping[str, Any] | None = None,
+    ) -> tuple[bool, str, str]:
+        rules = self._merged_arg_rules(tool_name)
+
+        # 1. path_jail (recursive walk across configured + standard filesystem field names)
+        pj = rules.get("path_jail")
+        if isinstance(pj, Mapping):
+            configured_fields = {str(f).lower() for f in (pj.get("fields") or ())}
+            target_path_fields = _STANDARD_PATH_FIELDS | configured_fields
+            allowed_roots = [str(r) for r in (pj.get("allowed_roots") or (".",))]
+            write_tools = {str(t) for t in (pj.get("write_tools") or ())}
+            allow_write_roots_raw = pj.get("allow_write_roots")
+            allow_write_roots = (
+                [str(r) for r in allow_write_roots_raw]
+                if isinstance(allow_write_roots_raw, (list, tuple))
+                else None
+            )
+            is_write = tool_name in write_tools or is_destructive_tool(tool_name, cached_ann)
+            path_vals, depth_err = _iter_nested_field_values(arguments, target_path_fields)
+            if depth_err is not None:
+                return False, "path_jail", depth_err
+            for item in path_vals:
+                ok, reason = validate_path_jail(
+                    item,
+                    self._workspace_root,
+                    allowed_roots=allowed_roots,
+                    deny_globs=self._deny_globs,
+                    is_write=is_write,
+                    allow_write_roots=allow_write_roots,
+                )
+                if not ok:
+                    return False, "path_jail", reason
+
+        # 2. sql_read_only
+        sql_rule = rules.get("sql_read_only")
+        if isinstance(sql_rule, Mapping):
+            fields = [str(f) for f in (sql_rule.get("fields") or ("sql", "query"))]
+            for field in fields:
+                if field in arguments and arguments[field] is not None:
+                    ok, reason = validate_sql_read_only(str(arguments[field]))
+                    if not ok:
+                        return False, "sql_read_only", reason
+
+        # 3. no_shell_meta
+        shell_rule = rules.get("no_shell_meta")
+        if isinstance(shell_rule, Mapping):
+            fields = [str(f) for f in (shell_rule.get("fields") or ("command", "cmd", "args"))]
+            deny_flags = [str(f) for f in (shell_rule.get("deny_flags") or ())]
+            git_ref_fields = _GIT_REF_FIELDS | {
+                str(f) for f in (shell_rule.get("git_ref_fields") or ())
+            }
+            for field in fields:
+                if field in arguments and arguments[field] is not None:
+                    ok, reason = validate_no_shell_meta(
+                        arguments[field],
+                        deny_flags=deny_flags,
+                        is_git_ref=(field.lower() in git_ref_fields),
+                    )
+                    if not ok:
+                        return False, "no_shell_meta", reason
+
+        # 4. url_allow_domains (recursive walk across configured + standard URL field names)
+        url_rule = rules.get("url_allow_domains")
+        if isinstance(url_rule, Mapping):
+            configured_url_fields = {str(f).lower() for f in (url_rule.get("fields") or ())}
+            target_url_fields = _STANDARD_URL_FIELDS | configured_url_fields
+            allowed_domains = [str(d) for d in (url_rule.get("allowed_domains") or ())]
+            allow_http_localhost = bool(url_rule.get("allow_http_localhost", False))
+            allow_any_public_domain = bool(url_rule.get("allow_any_public_domain", False))
+            url_vals, depth_err = _iter_nested_field_values(arguments, target_url_fields)
+            if depth_err is not None:
+                return False, "url_allow_domains", depth_err
+            for item in url_vals:
+                ok, reason = validate_url_allow_domains(
+                    item,
+                    allowed_domains=allowed_domains,
+                    allow_http_localhost=allow_http_localhost,
+                    allow_any_public_domain=allow_any_public_domain,
+                )
+                if not ok:
+                    return False, "url_allow_domains", reason
+
+        # 5. regex_allow / regex_deny
+        regex_allow = rules.get("regex_allow")
+        if isinstance(regex_allow, Mapping):
+            for field, pattern in regex_allow.items():
+                if field in arguments and arguments[field] is not None:
+                    rx = self._get_regex(str(pattern))
+                    val = arguments[field]
+                    vals = val if isinstance(val, list) else [val]
+                    for item in vals:
+                        if not rx.search(str(item)):
+                            return (
+                                False,
+                                "regex_allow",
+                                f"Field {field!r} did not match required pattern",
+                            )
+
+        regex_deny = rules.get("regex_deny")
+        if isinstance(regex_deny, Mapping):
+            for field, pattern in regex_deny.items():
+                if field in arguments and arguments[field] is not None:
+                    rx = self._get_regex(str(pattern))
+                    val = arguments[field]
+                    vals = val if isinstance(val, list) else [val]
+                    for item in vals:
+                        if rx.search(str(item)):
+                            return (
+                                False,
+                                "regex_deny",
+                                f"Field {field!r} matched forbidden pattern",
+                            )
+
+        return True, "", "ok"
+
+    def _check_rate_limit(self) -> bool:
+        now = time.monotonic()
+        cutoff = now - 60.0
+        with self._state_lock:
+            while self._call_times and self._call_times[0] < cutoff:
+                self._call_times.popleft()
+            if len(self._call_times) >= self._max_calls_per_minute:
+                return False
+            self._call_times.append(now)
+            return True
+
+    def _redact_and_send_to_client(
+        self,
+        msg: Mapping[str, Any],
+        *,
+        method: str = "",
+        tool: str = "",
+    ) -> None:
+        if not self._defaults["redact_output_secrets"]:
+            self._send_to_client(msg)
+            return
+        out_msg = dict(msg)
+        all_kinds: list[str] = []
+        for field in ("result", "error", "params"):
+            if field in out_msg:
+                redacted, kinds = redact_secrets_in_obj(out_msg[field])
+                if kinds:
+                    out_msg[field] = redacted
+                    all_kinds.extend(kinds)
+        if all_kinds:
+            unique_kinds = sorted(set(all_kinds))
+            self._audit.log(
+                event="secret_redacted",
+                decision="redact",
+                method=method or str(msg.get("method") or ""),
+                tool=tool,
+                rule="redact_output_secrets",
+                reason=f"Redacted outbound secrets: {', '.join(unique_kinds)}",
+                severity="HIGH",
+            )
+        self._send_to_client(out_msg)
+
+    def _handle_client_message(self, msg: dict[str, Any]) -> None:
+        method = msg.get("method")
+        has_id = "id" in msg
+        req_id = msg.get("id")
+
+        if self._aborted:
+            if has_id:
+                self._send_to_client(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32001,
+                            "message": "[mcpgov] Session aborted",
+                        },
+                    }
+                )
+            return
+
+        if not isinstance(method, str):
+            # Client response to a forwarded server request.
+            self._send_to_server(msg)
+            return
+
+        # Gate 2: initialize capability downgrade
+        if method == "initialize":
+            out_msg = dict(msg)
+            params = dict(msg.get("params") or {}) if isinstance(msg.get("params"), dict) else {}
+            caps = params.get("capabilities")
+            if isinstance(caps, dict):
+                new_caps = dict(caps)
+                stripped: list[str] = []
+                if self._defaults["block_sampling"] and "sampling" in new_caps:
+                    del new_caps["sampling"]
+                    stripped.append("sampling")
+                if self._defaults["block_elicitation"] and "elicitation" in new_caps:
+                    del new_caps["elicitation"]
+                    stripped.append("elicitation")
+                if self._defaults["jail_roots"] and "roots" in new_caps:
+                    del new_caps["roots"]
+                    stripped.append("roots")
+                params["capabilities"] = new_caps
+                if stripped:
+                    self._audit.log(
+                        event="init_downgrade",
+                        decision="info",
+                        method="initialize",
+                        rule="capability_downgrade",
+                        reason=f"Stripped capabilities: {', '.join(stripped)}",
+                    )
+            out_msg["params"] = params
+            if has_id:
+                with self._state_lock:
+                    self._pending[_id_key(req_id)] = ("initialize", "")
+            self._send_to_server(out_msg)
+            return
+
+        # Gate 4 & 5: tools/call
+        if method == "tools/call":
+            params_raw = msg.get("params")
+            if not isinstance(params_raw, dict) or not isinstance(params_raw.get("name"), str):
+                self._audit.log(
+                    event="tool_call",
+                    decision="deny",
+                    method="tools/call",
+                    rule="invalid_params",
+                    reason="Missing or invalid tools/call params.name",
+                    severity="MEDIUM",
+                )
+                if has_id:
+                    self._send_to_client(
+                        self._deny_response(
+                            req_id, "invalid_params", "Missing or invalid tool name"
+                        )
+                    )
+                return
+
+            tool_name: str = params_raw["name"]
+            args_raw = params_raw.get("arguments")
+            arguments: Mapping[str, Any] = args_raw if isinstance(args_raw, Mapping) else {}
+
+            if not self._check_rate_limit():
+                reason = f"Rate limit exceeded ({self._max_calls_per_minute} calls/min)"
+                self._audit.log(
+                    event="tool_call",
+                    decision="deny",
+                    method="tools/call",
+                    tool=tool_name,
+                    rule="rate_limit",
+                    reason=reason,
+                    severity="HIGH",
+                )
+                if has_id:
+                    self._send_to_client(self._deny_response(req_id, "rate_limit", reason))
+                return
+
+            with self._state_lock:
+                needs_reverify = self._needs_reverify
+                is_drifted = tool_name in self._drifted_tools
+                has_cached_ann = tool_name in self._tool_annotations
+                cached_ann = self._tool_annotations.get(tool_name)
+
+            if self._pinned_tools is not None:
+                if needs_reverify:
+                    reason = "tools/list_changed received; re-verify tools/list before calling"
+                    self._audit.log(
+                        event="tool_call",
+                        decision="deny",
+                        method="tools/call",
+                        tool=tool_name,
+                        rule="tool_reverify_required",
+                        reason=reason,
+                        severity="CRITICAL",
+                    )
+                    if has_id:
+                        self._send_to_client(
+                            self._deny_response(req_id, "tool_reverify_required", reason)
+                        )
+                    return
+                if is_drifted or tool_name not in self._pinned_tools:
+                    reason = f"Tool {tool_name!r} failed lockfile hash verification"
+                    self._audit.log(
+                        event="tool_hash_drift",
+                        decision="deny",
+                        method="tools/call",
+                        tool=tool_name,
+                        rule="tool_hash_drift",
+                        reason=reason,
+                        severity="CRITICAL",
+                    )
+                    if has_id:
+                        self._send_to_client(self._deny_response(req_id, "tool_hash_drift", reason))
+                    return
+
+            allowed, access_reason = evaluate_tool_access(
+                tool_name,
+                self._server_policy["allow_tools"],
+                self._server_policy["deny_tools"],
+                default_allow_tools=self._server_policy["default_allow_tools"],
+            )
+            if not allowed:
+                self._audit.log(
+                    event="tool_call",
+                    decision="deny",
+                    method="tools/call",
+                    tool=tool_name,
+                    rule="tool_access",
+                    reason=access_reason,
+                    severity="MEDIUM",
+                )
+                if has_id:
+                    self._send_to_client(self._deny_response(req_id, "tool_access", access_reason))
+                return
+
+            if self._server_policy["read_only"]:
+                if is_destructive_tool(tool_name, cached_ann):
+                    reason = f"Tool {tool_name!r} blocked by read_only=true policy"
+                    self._audit.log(
+                        event="tool_call",
+                        decision="deny",
+                        method="tools/call",
+                        tool=tool_name,
+                        rule="read_only",
+                        reason=reason,
+                        severity="HIGH",
+                    )
+                    if has_id:
+                        self._send_to_client(self._deny_response(req_id, "read_only", reason))
+                    return
+                exact_allow_tools = {
+                    p for p in self._server_policy["allow_tools"] if not _has_glob_meta(p)
+                }
+                if tool_name not in exact_allow_tools and (not has_cached_ann or needs_reverify):
+                    reason = (
+                        f"Tool {tool_name!r} requires tools/list annotation verification "
+                        "under read_only=true policy"
+                    )
+                    self._audit.log(
+                        event="tool_call",
+                        decision="deny",
+                        method="tools/call",
+                        tool=tool_name,
+                        rule="unverified_read_only_tool",
+                        reason=reason,
+                        severity="HIGH",
+                    )
+                    if has_id:
+                        self._send_to_client(
+                            self._deny_response(req_id, "unverified_read_only_tool", reason)
+                        )
+                    return
+
+            arg_ok, arg_rule, arg_reason = self._validate_tool_arguments(
+                tool_name, arguments, cached_ann=cached_ann
+            )
+            if not arg_ok:
+                self._audit.log(
+                    event="tool_call",
+                    decision="deny",
+                    method="tools/call",
+                    tool=tool_name,
+                    rule=arg_rule,
+                    reason=arg_reason,
+                    severity="HIGH",
+                )
+                if has_id:
+                    self._send_to_client(self._deny_response(req_id, arg_rule, arg_reason))
+                return
+
+            self._audit.log(
+                event="tool_call",
+                decision="allow",
+                method="tools/call",
+                tool=tool_name,
+                rule="allow",
+                reason="ok",
+            )
+            if has_id:
+                with self._state_lock:
+                    self._pending[_id_key(req_id)] = ("tools/call", tool_name)
+            self._send_to_server(msg)
+            return
+
+        # Gate 5 (resources/read file:// path_jail & http(s):// url_allow_domains inspection)
+        if method == "resources/read":
+            params_raw = msg.get("params")
+            uri = params_raw.get("uri") if isinstance(params_raw, dict) else None
+            if isinstance(uri, str) and uri.strip().lower().startswith(("http://", "https://")):
+                url_cfg = self._merged_arg_rules("resources/read").get("url_allow_domains")
+                if isinstance(url_cfg, Mapping):
+                    allowed_domains = [str(d) for d in (url_cfg.get("allowed_domains") or ())]
+                    allow_http_localhost = bool(url_cfg.get("allow_http_localhost", False))
+                    allow_any_public_domain = bool(url_cfg.get("allow_any_public_domain", False))
+                else:
+                    allowed_domains = []
+                    allow_http_localhost = False
+                    allow_any_public_domain = False
+                ok, reason = validate_url_allow_domains(
+                    uri,
+                    allowed_domains=allowed_domains,
+                    allow_http_localhost=allow_http_localhost,
+                    allow_any_public_domain=allow_any_public_domain,
+                )
+                if not ok:
+                    self._audit.log(
+                        event="resource_read",
+                        decision="deny",
+                        method="resources/read",
+                        rule="url_allow_domains",
+                        reason=reason,
+                        severity="HIGH",
+                    )
+                    if has_id:
+                        self._send_to_client(
+                            self._deny_response(
+                                req_id, "url_allow_domains", reason, force_jsonrpc_error=True
+                            )
+                        )
+                    return
+            elif isinstance(uri, str) and (
+                uri.strip().lower().startswith("file://")
+                or not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", uri)
+            ):
+                pj_cfg = self._merged_arg_rules("resources/read").get("path_jail")
+                allowed_roots = (
+                    [str(r) for r in pj_cfg.get("allowed_roots", (".",))]
+                    if isinstance(pj_cfg, Mapping)
+                    else ["."]
+                )
+                ok, reason = validate_path_jail(
+                    uri,
+                    self._workspace_root,
+                    allowed_roots=allowed_roots,
+                    deny_globs=self._deny_globs,
+                    is_write=False,
+                )
+                if not ok:
+                    self._audit.log(
+                        event="resource_read",
+                        decision="deny",
+                        method="resources/read",
+                        rule="path_jail",
+                        reason=reason,
+                        severity="HIGH",
+                    )
+                    if has_id:
+                        self._send_to_client(
+                            self._deny_response(
+                                req_id, "path_jail", reason, force_jsonrpc_error=True
+                            )
+                        )
+                    return
+            self._audit.log(
+                event="resource_read",
+                decision="allow",
+                method="resources/read",
+                rule="allow",
+                reason="ok",
+            )
+            if has_id:
+                with self._state_lock:
+                    self._pending[_id_key(req_id)] = ("resources/read", "")
+            self._send_to_server(msg)
+            return
+
+        # Track other client requests (including tools/list)
+        if has_id:
+            with self._state_lock:
+                self._pending[_id_key(req_id)] = (method, "")
+        self._send_to_server(msg)
+
+    def _handle_server_message(self, msg: dict[str, Any]) -> None:
+        method = msg.get("method")
+        has_id = "id" in msg
+
+        # Gate 7: Reverse server -> client JSON-RPC requests
+        if isinstance(method, str) and has_id:
+            req_id = msg["id"]
+            if method == "sampling/createMessage" and self._defaults["block_sampling"]:
+                self._audit.log(
+                    event="reverse_request",
+                    decision="deny",
+                    method=method,
+                    rule="block_sampling",
+                    reason="Server-initiated sampling/createMessage blocked",
+                    severity="HIGH",
+                )
+                self._send_to_server(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32601,
+                            "message": "[mcpgov] sampling/createMessage blocked by policy",
+                        },
+                    }
+                )
+                return
+
+            if method == "elicitation/create" and self._defaults["block_elicitation"]:
+                self._audit.log(
+                    event="reverse_request",
+                    decision="deny",
+                    method=method,
+                    rule="block_elicitation",
+                    reason="Server-initiated elicitation/create blocked",
+                    severity="HIGH",
+                )
+                self._send_to_server(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32601,
+                            "message": "[mcpgov] elicitation/create blocked by policy",
+                        },
+                    }
+                )
+                return
+
+            if method == "roots/list" and self._defaults["jail_roots"]:
+                self._audit.log(
+                    event="reverse_request",
+                    decision="jail",
+                    method=method,
+                    rule="jail_roots",
+                    reason="Replied with jailed workspace root",
+                )
+                self._send_to_server(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "roots": [
+                                {
+                                    "uri": self._workspace_root.resolve().as_uri(),
+                                    "name": "workspace",
+                                }
+                            ]
+                        },
+                    }
+                )
+                return
+
+            self._redact_and_send_to_client(msg, method=method)
+            return
+
+        # Gate 3: notifications/tools/list_changed guard
+        if method == "notifications/tools/list_changed" and not has_id:
+            with self._state_lock:
+                self._needs_reverify = True
+            strict_abort = self._defaults["on_tool_hash_drift"] == "abort_session"
+            self._audit.log(
+                event="tools_list_changed",
+                decision="deny" if strict_abort else "warn",
+                method=method,
+                rule="tool_list_changed",
+                reason="Server emitted notifications/tools/list_changed; re-verification required",
+                severity="CRITICAL" if strict_abort else "HIGH",
+            )
+            if strict_abort:
+                with self._state_lock:
+                    self._aborted = True
+                    pending_ids = [req_key[1] for req_key in self._pending]
+                    self._pending.clear()
+                self._terminate_server()
+                for pending_id in pending_ids:
+                    self._send_to_client(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": pending_id,
+                            "error": {
+                                "code": -32001,
+                                "message": (
+                                    "[mcpgov] Session aborted: "
+                                    "server emitted notifications/tools/list_changed"
+                                ),
+                            },
+                        }
+                    )
+                return
+            self._redact_and_send_to_client(msg, method=method)
+            return
+
+        # Server response to client request
+        if has_id and method is None:
+            req_id = msg["id"]
+            with self._state_lock:
+                req_info = self._pending.pop(_id_key(req_id), ("", ""))
+            req_method, req_tool = req_info
+
+            # Gate 3: tools/list projection & live SHA-256 verification
+            if (
+                req_method == "tools/list"
+                and isinstance(msg.get("result"), dict)
+                and isinstance(msg["result"].get("tools"), list)
+            ):
+                drift_mode = str(self._defaults["on_tool_hash_drift"])
+                filtered_tools: list[Any] = []
+                new_drifted: set[str] = set()
+                new_annotations: dict[str, Mapping[str, Any] | None] = {}
+
+                for tool in msg["result"]["tools"]:
+                    if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+                        continue
+                    tname = tool["name"]
+                    ann = tool.get("annotations")
+                    ann_map = ann if isinstance(ann, Mapping) else None
+                    new_annotations[tname] = ann_map
+
+                    # Lockfile verification
+                    if self._pinned_tools is not None:
+                        digests = compute_tool_digests(tool)
+                        expected_sha = self._pinned_tools.get(tname)
+                        if expected_sha is None or digests["tool_sha256"] != expected_sha:
+                            reason = (
+                                f"Unpinned tool {tname!r}"
+                                if expected_sha is None
+                                else f"Hash drift for {tname!r}: "
+                                f"expected {expected_sha[:12]}, got {digests['tool_sha256'][:12]}"
+                            )
+                            self._audit.log(
+                                event="tool_hash_drift",
+                                decision="warn" if drift_mode == "warn" else "deny",
+                                method="tools/list",
+                                tool=tname,
+                                rule="tool_hash_drift",
+                                reason=reason,
+                                severity="CRITICAL",
+                            )
+                            if drift_mode == "abort_session":
+                                with self._state_lock:
+                                    self._aborted = True
+                                self._terminate_server()
+                                self._send_to_client(
+                                    {
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "error": {
+                                            "code": -32001,
+                                            "message": f"[mcpgov] Session aborted: {reason}",
+                                        },
+                                    }
+                                )
+                                return
+                            if drift_mode == "block_tool":
+                                new_drifted.add(tname)
+                                continue
+
+                    # Tool visibility projection (allow/deny + read_only)
+                    allowed, _ = evaluate_tool_access(
+                        tname,
+                        self._server_policy["allow_tools"],
+                        self._server_policy["deny_tools"],
+                        default_allow_tools=self._server_policy["default_allow_tools"],
+                    )
+                    if not allowed:
+                        continue
+                    if self._server_policy["read_only"] and is_destructive_tool(tname, ann_map):
+                        continue
+                    filtered_tools.append(tool)
+
+                with self._state_lock:
+                    self._tool_annotations.update(new_annotations)
+                    self._drifted_tools = new_drifted
+                    self._needs_reverify = False
+
+                out_msg = dict(msg)
+                out_result = dict(msg["result"])
+                out_result["tools"] = filtered_tools
+                out_msg["result"] = out_result
+                self._redact_and_send_to_client(out_msg, method="tools/list")
+                return
+
+            # Gate 8: Outbound secret redaction on ALL server responses (result & error)
+            self._redact_and_send_to_client(msg, method=req_method, tool=req_tool)
+            return
+
+        # Gate 8: Outbound secret redaction on ALL other server->client notifications/messages
+        self._redact_and_send_to_client(msg, method=str(method or ""))
+
+    def _drain_oversized_line(self, stream: IO[bytes]) -> None:
+        while True:
+            chunk = stream.readline(65_536)
+            if not chunk or chunk.endswith(b"\n"):
+                break
+
+    def _client_reader_loop(self) -> None:
+        limit = self._max_frame_bytes
+        while not self._aborted:
+            raw = self._client_in.readline(limit + 1)
+            if not raw:
+                break
+            if len(raw) > limit and not raw.endswith(b"\n"):
+                self._drain_oversized_line(self._client_in)
+            if len(raw) > limit:
+                self._audit.log(
+                    event="frame_error",
+                    decision="deny",
+                    rule="max_frame_bytes",
+                    reason=f"Client frame exceeded {limit} bytes",
+                    severity="HIGH",
+                )
+                self._send_to_client(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": -32600,
+                            "message": f"[mcpgov] Frame exceeds max_frame_bytes ({limit})",
+                        },
+                    }
+                )
+                continue
+
+            stripped = raw.strip()
+            if not stripped:
+                continue
+
+            try:
+                parsed = json.loads(stripped.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._audit.log(
+                    event="frame_error",
+                    decision="deny",
+                    rule="parse_error",
+                    reason=f"Invalid JSON from client: {exc}",
+                    severity="MEDIUM",
+                )
+                self._send_to_client(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": "[mcpgov] Parse error"},
+                    }
+                )
+                continue
+
+            if isinstance(parsed, list):
+                if not self._defaults["allow_jsonrpc_batches"]:
+                    self._audit.log(
+                        event="frame_error",
+                        decision="deny",
+                        rule="jsonrpc_batch",
+                        reason="JSON-RPC batch requests are disabled by policy",
+                        severity="HIGH",
+                    )
+                    self._send_to_client(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {
+                                "code": -32600,
+                                "message": "[mcpgov] JSON-RPC batch requests are disabled",
+                            },
+                        }
+                    )
+                    continue
+                for item in parsed:
+                    if isinstance(item, dict):
+                        self._handle_client_message(item)
+                continue
+
+            if not isinstance(parsed, dict):
+                self._send_to_client(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32600, "message": "[mcpgov] Invalid Request"},
+                    }
+                )
+                continue
+
+            self._handle_client_message(parsed)
+
+        # Client EOF -> close server stdin cleanly
+        proc = self._proc
+        if proc is not None and proc.stdin is not None:
+            with self._server_in_lock:
+                if not proc.stdin.closed:
+                    with contextlib.suppress(OSError):
+                        proc.stdin.close()
+
+    def _server_reader_loop(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return
+        limit = self._max_frame_bytes
+        while not self._aborted:
+            raw = proc.stdout.readline(limit + 1)
+            if not raw:
+                break
+            if len(raw) > limit and not raw.endswith(b"\n"):
+                self._drain_oversized_line(proc.stdout)
+            if len(raw) > limit:
+                self._audit.log(
+                    event="frame_error",
+                    decision="deny",
+                    rule="max_frame_bytes",
+                    reason=f"Server frame exceeded {limit} bytes",
+                    severity="HIGH",
+                )
+                continue
+
+            stripped = raw.strip()
+            if not stripped:
+                continue
+
+            try:
+                parsed = json.loads(stripped.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                # Non-JSON noise from misbehaving server -> redact & divert to stderr, never crash.
+                out_raw = raw
+                if self._defaults["redact_output_secrets"]:
+                    decoded_line = raw.decode("utf-8", errors="replace")
+                    redacted_line, kinds = redact_secrets_in_text(decoded_line)
+                    if kinds:
+                        out_raw = redacted_line.encode("utf-8")
+                        unique_kinds = sorted(set(kinds))
+                        self._audit.log(
+                            event="secret_redacted",
+                            decision="redact",
+                            rule="redact_output_secrets",
+                            reason=(
+                                "Redacted secrets in non-JSON server stdout: "
+                                f"{', '.join(unique_kinds)}"
+                            ),
+                            severity="HIGH",
+                        )
+                if self._stderr_out is not None:
+                    try:
+                        self._stderr_out.write(b"[mcpgov:server-stdout] " + out_raw)
+                        self._stderr_out.flush()
+                    except OSError:
+                        pass
+                self._audit.log(
+                    event="non_json_stdout",
+                    decision="info",
+                    rule="stdout_hygiene",
+                    reason="Diverted non-JSON server stdout line to stderr",
+                )
+                continue
+
+            if isinstance(parsed, dict):
+                self._handle_server_message(parsed)
+
+    def _terminate_server(self) -> None:
+        proc = self._proc
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except (OSError, subprocess.TimeoutExpired):
+                with contextlib.suppress(OSError):
+                    proc.kill()
+
+    def run(self) -> int:
+        """Spawn the scrubbed server process and proxy until EOF or session abort."""
+        env = scrub_env(self._server_policy["allow_env"])
+        resolved_cmd = self._resolve_command(env)
+        self._proc = subprocess.Popen(
+            resolved_cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=sys.stderr,
+            env=env,
+            cwd=str(self._workspace_root),
+            shell=False,
+        )
+
+        client_thread = threading.Thread(
+            target=self._client_reader_loop, name="mcpgov-client-in", daemon=True
+        )
+        server_thread = threading.Thread(
+            target=self._server_reader_loop, name="mcpgov-server-out", daemon=True
+        )
+        client_thread.start()
+        server_thread.start()
+
+        try:
+            server_thread.join()
+            client_thread.join(timeout=2.0)
+        finally:
+            self._terminate_server()
+            self._audit.close()
+
+        if self._aborted:
+            return 2
+        rc = self._proc.wait()
+        return int(rc)
+
+
+def run_wrap(
+    policy_path: Path,
+    server_name: str,
+    command: Sequence[str],
+    lockfile_path: Path | None = None,
+    workspace_root: Path | None = None,
+) -> int:
+    """CLI entrypoint for `mcpgov wrap`."""
+    policy = load_policy_dict(policy_path)
+    enforcer = StdioEnforcer(
+        policy=policy,
+        server_name=server_name,
+        command=command,
+        workspace_root=workspace_root,
+        lockfile_path=lockfile_path,
+        policy_base_dir=policy_path.resolve().parent,
+    )
+    return enforcer.run()
