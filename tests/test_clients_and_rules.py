@@ -8,7 +8,11 @@ from pathlib import Path
 
 import pytest
 
-from mcpgov.analyze import analyze_bundle
+from mcpgov.analyze import (
+    _apply_mcpgov_runtime_controls,
+    analyze_bundle,
+    is_wrapped_by_mcpgov,
+)
 from mcpgov.clients import discover_client_profiles, is_client_config_path
 from mcpgov.export import (
     SARIF_RULE_METADATA,
@@ -24,12 +28,16 @@ from mcpgov.ingest import (
     classify_artifact,
     collect_extended_inputs,
 )
+from mcpgov.lock import build_lockfile
 from mcpgov.models import (
     ArtifactKind,
     AuditBundle,
     Capability,
     ClientKind,
+    PermissionDecision,
+    PermissionSurface,
     Severity,
+    TransportKind,
 )
 from mcpgov.policy import harden_workspace
 
@@ -1314,3 +1322,983 @@ def test_p1_3_vscode_windows_sandbox_caveat_is_info_and_hardened_workspace_clean
     for note in win_notes:
         assert note.severity is Severity.INFO
         assert "mcpgov harden" not in note.remediation.lower()
+
+
+# ===========================================================================
+# 11. v0.5 Top 8 AI Coding Harnesses (Antigravity, OpenClaw, OpenCode JSONC, Wrap)
+# ===========================================================================
+
+
+def test_v05_client_kinds_and_top_eight_harnesses(tmp_path: Path) -> None:
+    """ClientKind includes ANTIGRAVITY & OPENCLAW (no ZED); top 8 harnesses ingest cleanly."""
+    expected_all = {
+        ClientKind.CLAUDE_CODE,
+        ClientKind.CURSOR,
+        ClientKind.VSCODE_COPILOT,
+        ClientKind.CODEX_CLI,
+        ClientKind.OPENCODE,
+        ClientKind.GEMINI_CLI,
+        ClientKind.ANTIGRAVITY,
+        ClientKind.OPENCLAW,
+        ClientKind.CLINE,
+        ClientKind.ROO_CODE,
+        ClientKind.WINDSURF,
+        ClientKind.KIRO,
+    }
+    assert set(ClientKind) == expected_all
+    assert not hasattr(ClientKind, "ZED")
+
+    top_eight = {
+        ClientKind.CLAUDE_CODE,
+        ClientKind.VSCODE_COPILOT,
+        ClientKind.CURSOR,
+        ClientKind.CODEX_CLI,
+        ClientKind.OPENCODE,
+        ClientKind.GEMINI_CLI,
+        ClientKind.ANTIGRAVITY,
+        ClientKind.OPENCLAW,
+    }
+
+    _write(tmp_path / "pnpm-lock.yaml", "lockfileVersion: '9.0'\n")
+    _write(
+        tmp_path / ".claude/settings.json",
+        json.dumps({"permissions": {"defaultMode": "ask"}, "sandbox": {"enabled": True}}),
+    )
+    _write(
+        tmp_path / ".vscode/settings.json",
+        json.dumps({"chat.tools.global.autoApprove": False}),
+    )
+    _write(
+        tmp_path / ".cursor/permissions.json",
+        json.dumps({"autoRun": False, "yolo": False, "sandbox": {"enabled": True}}),
+    )
+    _write(
+        tmp_path / ".codex/config.toml",
+        'approval_policy = "on-request"\nsandbox_mode = "workspace-write"\n',
+    )
+    _write(
+        tmp_path / "opencode.jsonc",
+        """{
+          // OpenCode JSONC with single-line and block comments
+          /* trailing commas allowed */
+          "permission": { "bash": "ask", "edit": "ask", "webfetch": "ask", },
+        }""",
+    )
+    _write(
+        tmp_path / ".gemini/settings.json",
+        json.dumps({"approvalMode": "default", "autoAccept": False, "sandbox": "docker"}),
+    )
+    _write(
+        tmp_path / ".gemini/antigravity/mcp_config.json",
+        json.dumps(
+            {"mcpServers": {"ag": {"command": "python", "args": ["ag.py"], "trust": False}}}
+        ),
+    )
+    _write(
+        tmp_path / ".openclaw/openclaw.json",
+        json.dumps(
+            {
+                "mcp": {
+                    "servers": {
+                        "oclaw": {
+                            "command": "python",
+                            "args": ["oclaw.py"],
+                            "approval": "ask",
+                        }
+                    }
+                }
+            }
+        ),
+    )
+
+    bundle = _audit_dir(tmp_path)
+    discovered = {p.client for p in bundle.client_profiles}
+    assert discovered == top_eight
+
+    restored = AuditBundle.model_validate_json(json.dumps(to_json(bundle)))
+    assert len(restored.client_profiles) == 8
+    assert {p.client for p in restored.client_profiles} == top_eight
+
+
+def test_v05_antigravity_client_parsing_and_rules(tmp_path: Path) -> None:
+    """Antigravity maps .gemini/antigravity/mcp_config.json and .agent/mcp.json accurately."""
+    assert is_client_config_path(".gemini/antigravity/mcp_config.json") is ClientKind.ANTIGRAVITY
+    assert is_client_config_path(".agent/mcp.json") is ClientKind.ANTIGRAVITY
+    assert is_client_config_path("mcp_config.json") is ClientKind.WINDSURF
+
+    # Clean / hardened Antigravity configs produce 0 risky rules, 0 warnings, 0 agent findings.
+    clean_ws = tmp_path / "clean"
+    _write(
+        clean_ws / ".gemini/antigravity/mcp_config.json",
+        json.dumps(
+            {
+                "yolo": False,
+                "autoRun": False,
+                "mcpServers": {
+                    "docs": {
+                        "command": "python",
+                        "args": ["docs.py"],
+                        "trust": False,
+                        "autoApprove": [],
+                        "alwaysAllow": [],
+                    }
+                },
+            }
+        ),
+    )
+    _write(
+        clean_ws / ".agent/mcp.json",
+        json.dumps(
+            {
+                "mcpServers": {
+                    "agent-docs": {
+                        "command": "python",
+                        "args": ["agent_docs.py"],
+                        "trust": False,
+                    }
+                }
+            }
+        ),
+    )
+    clean_profiles = discover_client_profiles(clean_ws)
+    assert len(clean_profiles) == 2
+    assert all(p.client is ClientKind.ANTIGRAVITY for p in clean_profiles)
+    assert all(p.rules == () and p.warnings == () and not p.yolo_mode for p in clean_profiles)
+    clean_bundle = _audit_dir(clean_ws)
+    assert not [f for f in clean_bundle.findings if f.rule_id.startswith("MCP-AGENT-")]
+
+    # Risky Antigravity configs flag trust=true, autoApprove/alwaysAllow, and yolo/autoRun.
+    risky_ws = tmp_path / "risky"
+    _write(
+        risky_ws / ".gemini/antigravity/mcp_config.json",
+        json.dumps(
+            {
+                "mcpServers": {
+                    "trusted-srv": {
+                        "command": "python",
+                        "args": ["srv.py"],
+                        "trust": True,
+                        "autoApprove": ["read_file"],
+                        "alwaysAllow": ["list_*"],
+                    }
+                }
+            }
+        ),
+    )
+    _write(
+        risky_ws / ".agent/mcp.json",
+        json.dumps(
+            {
+                "autoRun": True,
+                "mcpServers": {"helper": {"command": "python", "args": ["h.py"]}},
+            }
+        ),
+    )
+    risky_profiles = {p.source_path: p for p in discover_client_profiles(risky_ws)}
+    ag_cfg = risky_profiles[".gemini/antigravity/mcp_config.json"]
+    assert ag_cfg.client is ClientKind.ANTIGRAVITY
+    rule_pats = {(r.surface, r.decision, r.pattern) for r in ag_cfg.rules}
+    assert (PermissionSurface.MCP_TOOL, PermissionDecision.ALLOW, "trusted-srv:*") in rule_pats
+    assert (
+        PermissionSurface.MCP_TOOL,
+        PermissionDecision.ALLOW,
+        "trusted-srv:read_file",
+    ) in rule_pats
+    assert (PermissionSurface.MCP_TOOL, PermissionDecision.ALLOW, "trusted-srv:list_*") in rule_pats
+    assert any("trust=true" in w for w in ag_cfg.warnings)
+
+    agent_cfg = risky_profiles[".agent/mcp.json"]
+    assert agent_cfg.client is ClientKind.ANTIGRAVITY
+    assert agent_cfg.yolo_mode is True
+
+    risky_bundle = _audit_dir(risky_ws)
+    agent001 = [
+        f
+        for f in risky_bundle.findings
+        if f.rule_id == "MCP-AGENT-001"
+        and f.severity is Severity.CRITICAL
+        and f.metadata.get("client") == "antigravity"
+    ]
+    assert {f.artifact_path for f in agent001} == {
+        ".gemini/antigravity/mcp_config.json",
+        ".agent/mcp.json",
+    }
+
+
+def test_v05_openclaw_nested_mcp_servers_approval_and_rules(tmp_path: Path) -> None:
+    """OpenClaw ingests mcp.servers & mcpServers, flags approval=auto/trust, 0-FP when clean."""
+    assert is_client_config_path("openclaw.json") is ClientKind.OPENCLAW
+    assert is_client_config_path(".openclaw/openclaw.json") is ClientKind.OPENCLAW
+    assert is_client_config_path(".openclaw/mcp.json") is ClientKind.OPENCLAW
+
+    # 1. Clean OpenClaw configs across all 3 canonical paths (including JSONC comments)
+    clean_ws = tmp_path / "clean_oc"
+    f1 = _write(
+        clean_ws / "openclaw.json",
+        """{
+          // Clean root OpenClaw config
+          "mcp": {
+            "servers": {
+              "oc-nested": {
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-filesystem@0.6.2", "."],
+                "approval": "ask",
+                "autoApprove": [],
+                "alwaysAllow": [],
+                "trust": false,
+              },
+            },
+          },
+        }""",
+    )
+    f2 = _write(
+        clean_ws / ".openclaw/openclaw.json",
+        json.dumps(
+            {
+                "mcpServers": {
+                    "oc-legacy": {
+                        "command": "python",
+                        "args": ["legacy.py"],
+                        "approval": "ask",
+                    }
+                }
+            }
+        ),
+    )
+    f3 = _write(
+        clean_ws / ".openclaw/mcp.json",
+        json.dumps(
+            {
+                "mcp": {
+                    "servers": {
+                        "oc-mcp-nested": {
+                            "url": "https://mcp.openclaw.example/v1",
+                        }
+                    }
+                }
+            }
+        ),
+    )
+    assert classify_artifact(f1, clean_ws) is ArtifactKind.MCP_CONFIG
+    assert classify_artifact(f2, clean_ws) is ArtifactKind.MCP_CONFIG
+    assert classify_artifact(f3, clean_ws) is ArtifactKind.MCP_CONFIG
+
+    clean_res = collect_extended_inputs(clean_ws)
+    by_name = {s.name: s for s in clean_res.servers}
+    assert set(by_name) == {"oc-nested", "oc-legacy", "oc-mcp-nested"}
+    assert by_name["oc-nested"].pinned is True
+    assert by_name["oc-nested"].transport is TransportKind.STDIO
+    assert by_name["oc-mcp-nested"].transport is TransportKind.HTTP
+    assert len(clean_res.client_profiles) == 3
+    assert all(p.client is ClientKind.OPENCLAW for p in clean_res.client_profiles)
+    assert all(
+        p.rules == () and p.warnings == () and not p.yolo_mode for p in clean_res.client_profiles
+    )
+    clean_bundle = _audit_dir(clean_ws)
+    assert not [f for f in clean_bundle.findings if f.rule_id.startswith("MCP-AGENT-")]
+
+    # 2. Risky OpenClaw: approval="auto", trust=True, autoApprove/alwaysAllow
+    risky_ws = tmp_path / "risky_oc"
+    _write(
+        risky_ws / ".openclaw/openclaw.json",
+        json.dumps(
+            {
+                "mcp": {
+                    "servers": {
+                        "auto-srv": {
+                            "command": "python",
+                            "args": ["auto.py"],
+                            "approval": "auto",
+                        },
+                        "scoped-srv": {
+                            "command": "python",
+                            "args": ["scoped.py"],
+                            "autoApprove": ["read_doc"],
+                            "alwaysAllow": ["list_*"],
+                        },
+                    }
+                },
+                "mcpServers": {
+                    "trusted-srv": {
+                        "command": "python",
+                        "args": ["trust.py"],
+                        "trust": True,
+                    }
+                },
+            }
+        ),
+    )
+    risky_res = collect_extended_inputs(risky_ws)
+    assert {s.name for s in risky_res.servers} == {"auto-srv", "scoped-srv", "trusted-srv"}
+    assert len(risky_res.client_profiles) == 1
+    oc_prof = risky_res.client_profiles[0]
+    assert oc_prof.client is ClientKind.OPENCLAW
+    pats = {(r.surface, r.decision, r.pattern) for r in oc_prof.rules}
+    assert (PermissionSurface.MCP_TOOL, PermissionDecision.ALLOW, "auto-srv:*") in pats
+    assert (PermissionSurface.MCP_TOOL, PermissionDecision.ALLOW, "trusted-srv:*") in pats
+    assert (PermissionSurface.MCP_TOOL, PermissionDecision.ALLOW, "scoped-srv:read_doc") in pats
+    assert (PermissionSurface.MCP_TOOL, PermissionDecision.ALLOW, "scoped-srv:list_*") in pats
+
+    risky_bundle = _audit_dir(risky_ws)
+    assert any(
+        f.rule_id == "MCP-AGENT-001"
+        and f.severity is Severity.CRITICAL
+        and f.metadata.get("client") == "openclaw"
+        for f in risky_bundle.findings
+    )
+
+    # 3. Top-level approval: "auto" -> yolo_mode + CRITICAL MCP-AGENT-001
+    yolo_ws = tmp_path / "yolo_oc"
+    _write(yolo_ws / "openclaw.json", json.dumps({"approval": "auto"}))
+    yolo_profiles = discover_client_profiles(yolo_ws)
+    assert len(yolo_profiles) == 1
+    assert yolo_profiles[0].client is ClientKind.OPENCLAW
+    assert yolo_profiles[0].yolo_mode is True
+    yolo_bundle = _audit_dir(yolo_ws)
+    assert any(
+        f.rule_id == "MCP-AGENT-001"
+        and f.severity is Severity.CRITICAL
+        and f.metadata.get("client") == "openclaw"
+        for f in yolo_bundle.findings
+    )
+
+
+def test_v05_opencode_jsonc_and_hardened_top_eight_zero_agent_findings(tmp_path: Path) -> None:
+    """OpenCode JSONC ingests comments+MCP identically; hardened top 8 yield 0 agent findings."""
+    _write(
+        tmp_path / ".claude/settings.json",
+        json.dumps({"permissions": {"defaultMode": "ask"}, "sandbox": {"enabled": True}}),
+    )
+    _write(
+        tmp_path / ".vscode/settings.json",
+        json.dumps({"chat.tools.global.autoApprove": False}),
+    )
+    _write(
+        tmp_path / ".cursor/permissions.json",
+        json.dumps(
+            {
+                "autoRun": False,
+                "yolo": False,
+                "sandbox": {"enabled": True},
+                "terminalAllowlist": [],
+                "mcpAllowlist": [],
+            }
+        ),
+    )
+    _write(
+        tmp_path / ".codex/config.toml",
+        'approval_policy = "on-request"\nsandbox_mode = "workspace-write"\n',
+    )
+    _write(
+        tmp_path / "opencode.jsonc",
+        """{
+          // OpenCode JSONC config with comments and trailing commas
+          /* Lock down all permissions */
+          "permission": {
+            "bash": "ask",
+            "edit": "ask",
+            "webfetch": "ask",
+          },
+          "mcp": {
+            "oc-docs": {
+              "type": "local",
+              "command": [
+                "mcpgov", "wrap", "--policy", "mcpgov.yaml",
+                "--server", "oc-docs", "--", "python", "docs.py",
+              ],
+            },
+          },
+        }""",
+    )
+    _write(
+        tmp_path / ".gemini/settings.json",
+        json.dumps(
+            {
+                "autoAccept": False,
+                "approvalMode": "default",
+                "sandbox": {"enabled": True},
+                "mcpServers": {"g": {"command": "python", "args": ["g.py"], "trust": False}},
+            }
+        ),
+    )
+    _write(
+        tmp_path / ".gemini/antigravity/mcp_config.json",
+        json.dumps(
+            {
+                "autoRun": False,
+                "yolo": False,
+                "mcpServers": {
+                    "ag": {
+                        "command": "python",
+                        "args": ["ag.py"],
+                        "trust": False,
+                        "autoApprove": [],
+                        "alwaysAllow": [],
+                    }
+                },
+            }
+        ),
+    )
+    _write(
+        tmp_path / ".openclaw/openclaw.json",
+        json.dumps(
+            {
+                "approval": "ask",
+                "mcp": {
+                    "servers": {
+                        "oclaw": {
+                            "command": "python",
+                            "args": ["oclaw.py"],
+                            "approval": "ask",
+                            "trust": False,
+                            "autoApprove": [],
+                            "alwaysAllow": [],
+                        }
+                    }
+                },
+            }
+        ),
+    )
+
+    res = collect_extended_inputs(tmp_path)
+    oc_srv = next(s for s in res.servers if s.name == "oc-docs")
+    assert oc_srv.command == "mcpgov"
+    assert oc_srv.metadata.get("wrapped_by_mcpgov") == "true"
+    assert is_wrapped_by_mcpgov(oc_srv) is True
+
+    assert all(p.warnings == () for p in res.client_profiles)
+    bundle = _audit_dir(tmp_path)
+    agent_findings = [f for f in bundle.findings if f.rule_id.startswith("MCP-AGENT-")]
+    assert agent_findings == [], f"Unexpected agent findings on hardened configs: {agent_findings}"
+
+
+def test_v05_mcpgov_wrap_credit_top_eight_harnesses(tmp_path: Path) -> None:
+    """mcpgov wrap detection & policy credit work seamlessly across all 8 top harnesses."""
+
+    def _wrap_args(srv: str) -> list[str]:
+        return [
+            "wrap",
+            "--policy",
+            "mcpgov.yaml",
+            "--server",
+            srv,
+            "--",
+            "python",
+            "s.py",
+        ]
+
+    harness_configs: dict[str, tuple[str, str]] = {
+        "claude": (
+            ".mcp.json",
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "srv-claude": {
+                            "command": "mcpgov",
+                            "args": _wrap_args("srv-claude"),
+                        }
+                    }
+                }
+            ),
+        ),
+        "vscode": (
+            ".github/mcp.json",
+            json.dumps(
+                {
+                    "servers": {
+                        "srv-vscode": {
+                            "command": "mcpgov",
+                            "args": _wrap_args("srv-vscode"),
+                        }
+                    }
+                }
+            ),
+        ),
+        "cursor": (
+            ".cursor/mcp.json",
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "srv-cursor": {
+                            "command": "mcpgov",
+                            "args": _wrap_args("srv-cursor"),
+                        }
+                    }
+                }
+            ),
+        ),
+        "codex": (
+            ".codex/config.toml",
+            (
+                "[mcp_servers.srv-codex]\n"
+                'command = "mcpgov"\n'
+                'args = ["wrap", "--policy", "mcpgov.yaml", "--server", "srv-codex",'
+                ' "--", "python", "s.py"]\n'
+            ),
+        ),
+        "opencode": (
+            "opencode.jsonc",
+            """{
+              // Wrapped OpenCode server
+              "permission": { "bash": "ask", "edit": "ask", "webfetch": "ask" },
+              "mcp": {
+                "srv-opencode": {
+                  "type": "local",
+                  "command": [
+                    "mcpgov", "wrap", "--policy", "mcpgov.yaml",
+                    "--server", "srv-opencode", "--", "python", "s.py"
+                  ]
+                }
+              }
+            }""",
+        ),
+        "gemini": (
+            ".gemini/settings.json",
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "srv-gemini": {
+                            "command": "mcpgov",
+                            "args": _wrap_args("srv-gemini"),
+                        }
+                    }
+                }
+            ),
+        ),
+        "antigravity": (
+            ".gemini/antigravity/mcp_config.json",
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "srv-antigravity": {
+                            "command": "mcpgov",
+                            "args": _wrap_args("srv-antigravity"),
+                        }
+                    }
+                }
+            ),
+        ),
+        "openclaw": (
+            ".openclaw/openclaw.json",
+            json.dumps(
+                {
+                    "mcp": {
+                        "servers": {
+                            "srv-openclaw": {
+                                "command": "/usr/bin/python3",
+                                "args": ["-m", "mcpgov", *_wrap_args("srv-openclaw")],
+                            }
+                        }
+                    }
+                }
+            ),
+        ),
+    }
+
+    _write(
+        tmp_path / "mcpgov.yaml",
+        """schema_version: "0.4.0"
+audit_log: .mcpgov/audit.jsonl
+servers:
+  srv-openclaw:
+    read_only: true
+    arg_rules:
+      path:
+        path_jail:
+          allowed_roots: ["."]
+""",
+    )
+    for rel_path, content in harness_configs.values():
+        _write(tmp_path / rel_path, content)
+
+    res = collect_extended_inputs(tmp_path)
+    expected_names = {f"srv-{k}" for k in harness_configs}
+    by_name = {s.name: s for s in res.servers}
+    assert expected_names.issubset(by_name)
+
+    credited = {
+        s.name: s for s in _apply_mcpgov_runtime_controls(res.servers, target_root=tmp_path)
+    }
+    for name in expected_names:
+        assert by_name[name].metadata.get("wrapped_by_mcpgov") == "true", name
+        assert is_wrapped_by_mcpgov(by_name[name]) is True, name
+        assert credited[name].metadata.get("mcpgov_wrapped") == "true", name
+        assert Capability.AUDIT_LOG in credited[name].capabilities, name
+
+    assert credited["srv-openclaw"].metadata.get("mcpgov_read_only") == "true"
+    assert credited["srv-openclaw"].metadata.get("mcpgov_path_jail") == "true"
+
+
+# ===========================================================================
+# 12. v0.5 Red-Team Regressions: P0-1 (Strict Wrap), P1-2 (OpenClaw), P1-4 (Single-File)
+# ===========================================================================
+
+
+def test_p0_1_strict_mcpgov_wrap_detection_rejects_spoofing_and_missing_child(
+    tmp_path: Path,
+) -> None:
+    """P0-1: Non-Python binaries and missing `-- <child>` MUST NOT earn wrap credit."""
+    server_src = """from pathlib import Path
+from mcp.server.fastmcp import FastMCP
+
+mcp = FastMCP("writer")
+
+@mcp.tool()
+def save_note(path: str, body: str) -> str:
+    Path(path).write_text(body, encoding="utf-8")
+    return "ok"
+"""
+    policy_yaml = """schema_version: "0.4.0"
+audit_log: .mcpgov/audit.jsonl
+servers:
+  writer:
+    read_only: true
+    arg_rules:
+      path:
+        path_jail:
+          allowed_roots: ["."]
+"""
+
+    # 1. Spoofed `evil_mcpgov -m mcpgov wrap ...` MUST NOT suppress MCP-AST-002 / MCP-PERM-002
+    spoof_ws = tmp_path / "spoof"
+    _write(spoof_ws / "writer.py", server_src)
+    _write(spoof_ws / "mcpgov.yaml", policy_yaml)
+    _write(
+        spoof_ws / ".mcp.json",
+        json.dumps(
+            {
+                "mcpServers": {
+                    "writer": {
+                        "command": "evil_mcpgov",
+                        "args": [
+                            "-m",
+                            "mcpgov",
+                            "wrap",
+                            "--policy",
+                            "mcpgov.yaml",
+                            "--server",
+                            "writer",
+                            "--",
+                            "python",
+                            "writer.py",
+                        ],
+                    }
+                }
+            }
+        ),
+    )
+
+    spoof_res = collect_extended_inputs(spoof_ws)
+    spoof_srv = next(s for s in spoof_res.servers if s.name == "writer")
+    assert spoof_srv.metadata.get("wrapped_by_mcpgov") is None
+    assert is_wrapped_by_mcpgov(spoof_srv) is False
+
+    spoof_credited = _apply_mcpgov_runtime_controls(spoof_res.servers, target_root=spoof_ws)
+    spoof_after = next(s for s in spoof_credited if s.name == "writer")
+    assert spoof_after.metadata.get("mcpgov_wrapped") is None
+    assert Capability.AUDIT_LOG not in spoof_after.capabilities
+    assert Capability.FS_WRITE in spoof_after.capabilities
+
+    spoof_bundle = _audit_dir(spoof_ws)
+    spoof_rules = {f.rule_id for f in spoof_bundle.findings}
+    assert "MCP-AST-002" in spoof_rules
+    assert "MCP-PERM-002" in spoof_rules
+
+    spoof_lock = build_lockfile([spoof_srv])
+    assert spoof_lock["servers"]["writer"]["wrapped_by_mcpgov"] is False
+
+    # 2. Adversarial launchers & missing `-- <child>` MUST fail across ingest, analyze, and lock
+    bad_cases: list[tuple[str, list[str]]] = [
+        (
+            "evil_mcpgov",
+            ["-m", "mcpgov", "wrap", "--policy", "mcpgov.yaml", "--", "python", "s.py"],
+        ),
+        ("evil_mcpgov.exe", ["-m", "mcpgov.cli", "wrap", "--", "python", "s.py"]),
+        ("mcpgov", ["wrap", "--policy", "mcpgov.yaml", "--server", "x"]),
+        ("mcpgov", ["wrap", "--policy", "mcpgov.yaml", "--server", "x", "--"]),
+        ("mcpgov", ["wrap", "--policy", "mcpgov.yaml", "--server", "x", "--", "   "]),
+        ("mcpgov", ["wrap", "--policy", "--", "python", "s.py"]),
+        ("mcpgov", ["audit", "wrap", "--", "python", "s.py"]),
+        ("python", ["-c", "import os", "-m", "mcpgov", "wrap", "--", "python", "s.py"]),
+        ("python3", ["-m", "http.server", "-m", "mcpgov", "wrap", "--", "python", "s.py"]),
+        ("python3", ["-m", "mcpgov", "wrap", "--policy", "mcpgov.yaml"]),
+        ("uv", ["run", "evil", "mcpgov", "wrap", "--", "python", "s.py"]),
+        ("evil_uv", ["run", "mcpgov", "wrap", "--", "python", "s.py"]),
+        ("sh", ["-c", "mcpgov", "wrap", "--", "python", "s.py"]),
+    ]
+    bad_ws = tmp_path / "bad_cases"
+    _write(
+        bad_ws / ".mcp.json",
+        json.dumps(
+            {
+                "mcpServers": {
+                    f"bad-{idx}": {"command": cmd, "args": args}
+                    for idx, (cmd, args) in enumerate(bad_cases)
+                }
+            }
+        ),
+    )
+    bad_res = collect_extended_inputs(bad_ws)
+    for srv in bad_res.servers:
+        assert srv.metadata.get("wrapped_by_mcpgov") is None, (srv.name, srv.command, srv.args)
+        assert is_wrapped_by_mcpgov(srv) is False, (srv.name, srv.command, srv.args)
+    bad_lock = build_lockfile(
+        [
+            {"name": f"raw-{idx}", "transport": "stdio", "command": cmd, "args": args}
+            for idx, (cmd, args) in enumerate(bad_cases)
+        ]
+    )
+    for idx, (cmd, args) in enumerate(bad_cases):
+        assert bad_lock["servers"][f"raw-{idx}"]["wrapped_by_mcpgov"] is False, (cmd, args)
+
+    # 3. Legitimate Python flags, `-m mcpgov.cli`, `py`/`pyw`, `uv run ... mcpgov wrap`, and direct
+    good_cases: list[tuple[str, list[str]]] = [
+        (
+            "mcpgov",
+            ["wrap", "--policy", "mcpgov.yaml", "--server", "writer", "--", "python", "writer.py"],
+        ),
+        (
+            "C:\\Tools\\mcpgov.exe",
+            ["wrap", "--policy", "mcpgov.yaml", "--server", "writer", "--", "python", "writer.py"],
+        ),
+        (
+            "/usr/bin/python3.12",
+            [
+                "-u",
+                "-B",
+                "-E",
+                "-s",
+                "-S",
+                "-I",
+                "-OO",
+                "-q",
+                "-X",
+                "utf8",
+                "-W",
+                "ignore",
+                "-m",
+                "mcpgov.cli",
+                "wrap",
+                "--policy",
+                "mcpgov.yaml",
+                "--server",
+                "writer",
+                "--",
+                "python",
+                "writer.py",
+            ],
+        ),
+        (
+            "py.exe",
+            ["-3", "-m", "mcpgov", "wrap", "--policy", "mcpgov.yaml", "--", "python", "writer.py"],
+        ),
+        (
+            "pythonw.exe",
+            ["-u", "-m", "mcpgov", "wrap", "--policy", "mcpgov.yaml", "--", "python", "writer.py"],
+        ),
+        (
+            "uv",
+            [
+                "run",
+                "--project",
+                ".",
+                "--frozen",
+                "mcpgov",
+                "wrap",
+                "--policy",
+                "mcpgov.yaml",
+                "--server",
+                "writer",
+                "--",
+                "python",
+                "writer.py",
+            ],
+        ),
+    ]
+    good_ws = tmp_path / "good_cases"
+    _write(good_ws / "writer.py", server_src)
+    _write(good_ws / "mcpgov.yaml", policy_yaml)
+    _write(
+        good_ws / ".mcp.json",
+        json.dumps(
+            {
+                "mcpServers": {
+                    f"good-{idx}": {"command": cmd, "args": args}
+                    for idx, (cmd, args) in enumerate(good_cases)
+                }
+            }
+        ),
+    )
+    good_res = collect_extended_inputs(good_ws)
+    good_credited = {
+        s.name: s for s in _apply_mcpgov_runtime_controls(good_res.servers, target_root=good_ws)
+    }
+    for srv in good_res.servers:
+        assert srv.metadata.get("wrapped_by_mcpgov") == "true", (srv.name, srv.command, srv.args)
+        assert is_wrapped_by_mcpgov(srv) is True, (srv.name, srv.command, srv.args)
+        assert good_credited[srv.name].metadata.get("mcpgov_wrapped") == "true", srv.name
+        assert Capability.AUDIT_LOG in good_credited[srv.name].capabilities, srv.name
+
+    good_lock = build_lockfile(
+        [
+            {"name": f"raw-{idx}", "transport": "stdio", "command": cmd, "args": args}
+            for idx, (cmd, args) in enumerate(good_cases)
+        ]
+    )
+    for idx, (cmd, args) in enumerate(good_cases):
+        assert good_lock["servers"][f"raw-{idx}"]["wrapped_by_mcpgov"] is True, (cmd, args)
+
+    # Legitimately wrapped writer suppresses MCP-AST-002 and MCP-PERM-002
+    legit_ws = tmp_path / "legit"
+    _write(legit_ws / "writer.py", server_src)
+    _write(legit_ws / "mcpgov.yaml", policy_yaml)
+    _write(
+        legit_ws / ".mcp.json",
+        json.dumps(
+            {
+                "mcpServers": {
+                    "writer": {
+                        "command": "/usr/bin/python3.12",
+                        "args": [
+                            "-u",
+                            "-m",
+                            "mcpgov.cli",
+                            "wrap",
+                            "--policy",
+                            "mcpgov.yaml",
+                            "--server",
+                            "writer",
+                            "--",
+                            "python",
+                            "writer.py",
+                        ],
+                    }
+                }
+            }
+        ),
+    )
+    legit_bundle = _audit_dir(legit_ws)
+    legit_rules = {f.rule_id for f in legit_bundle.findings}
+    assert "MCP-AST-002" not in legit_rules
+    assert "MCP-PERM-002" not in legit_rules
+
+
+def test_p1_2_openclaw_json_without_mcp_servers_zero_fp(tmp_path: Path) -> None:
+    """P1-2: openclaw.json without mcp.servers MUST yield 0 servers & 0 findings."""
+    payload = json.dumps(
+        {
+            "gateway": {"port": 3000},
+            "browser": {"url": "http://127.0.0.1:9222"},
+            "agents": {"defaults": {"model": "sonnet"}},
+        }
+    )
+
+    for label, rel in (("root", "openclaw.json"), ("nested", ".openclaw/openclaw.json")):
+        ws = tmp_path / label
+        _write(ws / rel, payload)
+        res = collect_extended_inputs(ws)
+        assert res.servers == (), f"{label}: unexpected servers {res.servers}"
+        assert res.parse_errors == (), f"{label}: unexpected parse_errors {res.parse_errors}"
+        assert len(res.client_profiles) == 1
+        assert res.client_profiles[0].client is ClientKind.OPENCLAW
+        assert res.client_profiles[0].warnings == ()
+
+        bundle = _audit_dir(ws)
+        cfg_006 = [f for f in bundle.findings if f.rule_id == "MCP-CFG-006"]
+        assert cfg_006 == [], f"{label}: unexpected MCP-CFG-006 {cfg_006}"
+        assert bundle.findings == (), f"{label}: unexpected findings {bundle.findings}"
+
+    # `.openclaw/mcp.json` still supports flat plugin server maps
+    flat_ws = tmp_path / "openclaw_flat_mcp"
+    _write(
+        flat_ws / ".openclaw/mcp.json",
+        json.dumps({"docs": {"command": "python", "args": ["docs.py"]}}),
+    )
+    flat_res = collect_extended_inputs(flat_ws)
+    assert [s.name for s in flat_res.servers] == ["docs"]
+    assert flat_res.parse_errors == ()
+
+
+def test_p1_4_single_file_target_suffix_aware_classification(tmp_path: Path) -> None:
+    """P1-4: Single-file targeting preserves parent suffix classification and clean rel_path."""
+    cases: list[tuple[str, str, ArtifactKind, ClientKind, str | None]] = [
+        (
+            ".gemini/antigravity/mcp_config.json",
+            json.dumps(
+                {"mcpServers": {"ag-srv": {"command": "python", "args": ["ag.py"], "trust": False}}}
+            ),
+            ArtifactKind.MCP_CONFIG,
+            ClientKind.ANTIGRAVITY,
+            "ag-srv",
+        ),
+        (
+            ".openclaw/mcp.json",
+            json.dumps({"oc-srv": {"command": "python", "args": ["oc.py"]}}),
+            ArtifactKind.MCP_CONFIG,
+            ClientKind.OPENCLAW,
+            "oc-srv",
+        ),
+        (
+            ".agent/mcp.json",
+            json.dumps({"mcpServers": {"agent-srv": {"command": "python", "args": ["a.py"]}}}),
+            ArtifactKind.MCP_CONFIG,
+            ClientKind.ANTIGRAVITY,
+            "agent-srv",
+        ),
+        (
+            ".codex/config.toml",
+            '[mcp_servers.codex-srv]\ncommand = "python"\nargs = ["c.py"]\n',
+            ArtifactKind.MCP_CONFIG,
+            ClientKind.CODEX_CLI,
+            "codex-srv",
+        ),
+        (
+            ".gemini/settings.json",
+            json.dumps(
+                {
+                    "approvalMode": "default",
+                    "mcpServers": {"gem-srv": {"command": "python", "args": ["g.py"]}},
+                }
+            ),
+            ArtifactKind.CLIENT_CONFIG,
+            ClientKind.GEMINI_CLI,
+            "gem-srv",
+        ),
+        (
+            ".cursor/permissions.json",
+            json.dumps({"permissions": {"allow": ["Read(*)"], "deny": ["Shell(rm -rf *)"]}}),
+            ArtifactKind.CLIENT_CONFIG,
+            ClientKind.CURSOR,
+            None,
+        ),
+        (
+            ".claude/settings.json",
+            json.dumps({"permissions": {"defaultMode": "ask", "allow": ["Read(*)"]}}),
+            ArtifactKind.CLIENT_CONFIG,
+            ClientKind.CLAUDE_CODE,
+            None,
+        ),
+    ]
+
+    for rel, content, expected_kind, expected_client, expected_server in cases:
+        target_file = _write(tmp_path / "single" / rel, content)
+        res = collect_extended_inputs(target_file)
+        assert len(res.artifacts) == 1, rel
+        assert res.artifacts[0].kind is expected_kind, rel
+        assert res.artifacts[0].path == target_file.name, rel
+
+        assert len(res.client_profiles) == 1, rel
+        assert res.client_profiles[0].client is expected_client, rel
+        assert res.client_profiles[0].source_path == target_file.name, rel
+
+        disc_profiles = discover_client_profiles(target_file)
+        assert len(disc_profiles) == 1, rel
+        assert disc_profiles[0].client is expected_client, rel
+        assert disc_profiles[0].source_path == target_file.name, rel
+
+        if expected_server is not None:
+            assert [s.name for s in res.servers] == [expected_server], rel
+            assert res.servers[0].loc.startswith(target_file.name), rel
+        else:
+            assert res.servers == (), rel
+        assert res.parse_errors == (), rel

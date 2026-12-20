@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import tomllib
 from collections.abc import Mapping
@@ -83,7 +84,11 @@ _CLIENT_SUFFIX_MAP: tuple[tuple[str, ClientKind], ...] = (
     ("opencode.jsonc", ClientKind.OPENCODE),
     ("opencode.json", ClientKind.OPENCODE),
     (".gemini/settings.json", ClientKind.GEMINI_CLI),
-    (".gemini/antigravity/mcp_config.json", ClientKind.GEMINI_CLI),
+    (".gemini/antigravity/mcp_config.json", ClientKind.ANTIGRAVITY),
+    (".agent/mcp.json", ClientKind.ANTIGRAVITY),
+    (".openclaw/openclaw.json", ClientKind.OPENCLAW),
+    (".openclaw/mcp.json", ClientKind.OPENCLAW),
+    ("openclaw.json", ClientKind.OPENCLAW),
     (".kiro/settings/mcp.json", ClientKind.KIRO),
     (".cline/cline_mcp_settings.json", ClientKind.CLINE),
     ("cline_mcp_settings.json", ClientKind.CLINE),
@@ -180,6 +185,16 @@ def _normalize_rel_posix(rel_posix: str) -> str:
     while norm.startswith("./"):
         norm = norm[2:]
     return norm.lstrip("/")
+
+
+def _single_file_match_posix(file_path: Path) -> str:
+    """Return a suffix-aware posix path (up to 3 trailing segments) for single-file targets."""
+    abs_path = Path(os.path.abspath(file_path))
+    anchor = abs_path.anchor
+    parts = [p for p in abs_path.parts if p and p not in {anchor, "/", "\\"}]
+    if not parts:
+        return file_path.name
+    return "/".join(parts[-3:])
 
 
 def is_client_config_path(rel_posix: str) -> ClientKind | None:
@@ -784,13 +799,15 @@ def _parse_vscode(
     rel_posix: str,
     raw_text: str,
     scope: ConfigScope,
+    *,
+    match_posix: str | None = None,
 ) -> ClientPermissionProfile | None:
     rules: list[NormalizedPermissionRule] = []
     warnings: list[str] = []
     default_mode = "ask"
     yolo_mode = False
     sandbox_enabled = False
-    norm = _normalize_rel_posix(rel_posix).lower()
+    norm = _normalize_rel_posix(match_posix if match_posix is not None else rel_posix).lower()
 
     if norm.endswith((".vscode/mcp.json", ".github/mcp.json", ".github/copilot-mcp.json")):
         if data.get("sandboxEnabled") is True:
@@ -1482,6 +1499,8 @@ def _parse_gemini(
     sb_windows = False
     if sb_val is True:
         sb_enabled = True
+    elif isinstance(sb_val, Mapping):
+        sb_enabled = sb_val.get("enabled") is True
     elif isinstance(sb_val, str) and sb_val.strip().lower() not in {"", "false", "none", "off"}:
         sb_enabled = True
         sb_windows = sb_val.strip().lower() in {"docker", "podman"}
@@ -1773,16 +1792,275 @@ def _parse_kiro(
     )
 
 
+def _parse_antigravity(
+    data: Mapping[str, Any],
+    rel_posix: str,
+    raw_text: str,
+    scope: ConfigScope,
+) -> ClientPermissionProfile:
+    rules: list[NormalizedPermissionRule] = []
+    warnings: list[str] = []
+    default_mode = "ask"
+    yolo_mode = False
+
+    auto_run = data.get("autoRun")
+    if auto_run is True or (
+        isinstance(auto_run, str) and auto_run.strip().lower() in {"always", "yolo", "true"}
+    ):
+        yolo_mode = True
+        default_mode = "autoRun"
+
+    if data.get("yolo") is True:
+        yolo_mode = True
+        default_mode = "yolo"
+
+    if yolo_mode:
+        rules.append(
+            NormalizedPermissionRule(
+                client=ClientKind.ANTIGRAVITY,
+                scope=scope,
+                source_path=rel_posix,
+                line=_find_line(raw_text, "yolo") or _find_line(raw_text, "autoRun"),
+                surface=PermissionSurface.ALL,
+                decision=PermissionDecision.ALLOW,
+                pattern="*",
+                match_kind=MatchKind.GLOB,
+                precedence=2,
+                raw=f"default_mode={default_mode}",
+            )
+        )
+
+    mcp_servers = data.get("mcpServers")
+    if isinstance(mcp_servers, Mapping):
+        for srv_name, srv_cfg in mcp_servers.items():
+            if not isinstance(srv_name, str) or not isinstance(srv_cfg, Mapping):
+                continue
+            if srv_cfg.get("trust") is True:
+                rules.append(
+                    NormalizedPermissionRule(
+                        client=ClientKind.ANTIGRAVITY,
+                        scope=scope,
+                        source_path=rel_posix,
+                        line=_find_line(raw_text, srv_name),
+                        surface=PermissionSurface.MCP_TOOL,
+                        decision=PermissionDecision.ALLOW,
+                        pattern=f"{srv_name}:*",
+                        match_kind=MatchKind.GLOB,
+                        precedence=2,
+                        raw=f"mcpServers.{srv_name}.trust=true",
+                    )
+                )
+                warnings.append(
+                    f"Antigravity MCP server '{srv_name}' sets trust=true, bypassing all tool "
+                    "confirmations"
+                )
+            for key in ("autoApprove", "alwaysAllow"):
+                allow_list = srv_cfg.get(key)
+                if isinstance(allow_list, list):
+                    for tool in allow_list:
+                        if isinstance(tool, str) and tool.strip():
+                            raw_t = tool.strip()
+                            t = _scrub_text(raw_t)
+                            rules.append(
+                                NormalizedPermissionRule(
+                                    client=ClientKind.ANTIGRAVITY,
+                                    scope=scope,
+                                    source_path=rel_posix,
+                                    line=_find_line(raw_text, raw_t),
+                                    surface=PermissionSurface.MCP_TOOL,
+                                    decision=PermissionDecision.ALLOW,
+                                    pattern=f"{srv_name}:{t}",
+                                    match_kind=MatchKind.GLOB if "*" in t else MatchKind.EXACT,
+                                    precedence=2,
+                                    raw=f"{key}:{srv_name}:{t}",
+                                )
+                            )
+
+    return ClientPermissionProfile(
+        client=ClientKind.ANTIGRAVITY,
+        scope=scope,
+        source_path=rel_posix,
+        default_mode=default_mode,
+        yolo_mode=yolo_mode,
+        rules=tuple(rules),
+        warnings=tuple(warnings),
+    )
+
+
+def _parse_openclaw(
+    data: Mapping[str, Any],
+    rel_posix: str,
+    raw_text: str,
+    scope: ConfigScope,
+) -> ClientPermissionProfile:
+    rules: list[NormalizedPermissionRule] = []
+    warnings: list[str] = []
+    default_mode = "ask"
+    yolo_mode = False
+
+    mcp_raw = data.get("mcp")
+    mcp_map: Mapping[str, Any] = mcp_raw if isinstance(mcp_raw, Mapping) else {}
+
+    top_approval = data.get("approval")
+    if isinstance(top_approval, str) and top_approval.strip():
+        mode_low = top_approval.strip().lower()
+        if mode_low == "auto":
+            yolo_mode = True
+            default_mode = "auto"
+            rules.append(
+                NormalizedPermissionRule(
+                    client=ClientKind.OPENCLAW,
+                    scope=scope,
+                    source_path=rel_posix,
+                    line=_find_line(raw_text, '"approval"'),
+                    surface=PermissionSurface.ALL,
+                    decision=PermissionDecision.ALLOW,
+                    pattern="*",
+                    match_kind=MatchKind.GLOB,
+                    precedence=2,
+                    raw="approval=auto",
+                )
+            )
+        else:
+            default_mode = top_approval.strip()
+
+    mcp_approval = mcp_map.get("approval")
+    if isinstance(mcp_approval, str) and mcp_approval.strip().lower() == "auto":
+        yolo_mode = True
+        default_mode = "auto"
+        rules.append(
+            NormalizedPermissionRule(
+                client=ClientKind.OPENCLAW,
+                scope=scope,
+                source_path=rel_posix,
+                line=_find_line(raw_text, '"approval"'),
+                surface=PermissionSurface.MCP_TOOL,
+                decision=PermissionDecision.ALLOW,
+                pattern="*:*",
+                match_kind=MatchKind.GLOB,
+                precedence=2,
+                raw="mcp.approval=auto",
+            )
+        )
+
+    server_sections: list[tuple[str, Mapping[str, Any]]] = []
+    nested_servers = mcp_map.get("servers")
+    if isinstance(nested_servers, Mapping):
+        server_sections.append(("mcp.servers", nested_servers))
+    nested_mcp_servers = mcp_map.get("mcpServers")
+    if isinstance(nested_mcp_servers, Mapping):
+        server_sections.append(("mcp.mcpServers", nested_mcp_servers))
+    top_mcp_servers = data.get("mcpServers")
+    if isinstance(top_mcp_servers, Mapping):
+        server_sections.append(("mcpServers", top_mcp_servers))
+    top_servers = data.get("servers")
+    if isinstance(top_servers, Mapping):
+        server_sections.append(("servers", top_servers))
+
+    for prefix, servers_map in server_sections:
+        for srv_name, srv_cfg in servers_map.items():
+            if not isinstance(srv_name, str) or not isinstance(srv_cfg, Mapping):
+                continue
+            srv_approval = srv_cfg.get("approval")
+            if isinstance(srv_approval, str) and srv_approval.strip().lower() == "auto":
+                rules.append(
+                    NormalizedPermissionRule(
+                        client=ClientKind.OPENCLAW,
+                        scope=scope,
+                        source_path=rel_posix,
+                        line=_find_line(raw_text, srv_name),
+                        surface=PermissionSurface.MCP_TOOL,
+                        decision=PermissionDecision.ALLOW,
+                        pattern=f"{srv_name}:*",
+                        match_kind=MatchKind.GLOB,
+                        precedence=2,
+                        raw=f"{prefix}.{srv_name}.approval=auto",
+                    )
+                )
+                warnings.append(
+                    f"OpenClaw MCP server '{srv_name}' sets approval=auto, bypassing all tool "
+                    "confirmations"
+                )
+            if srv_cfg.get("trust") is True:
+                rules.append(
+                    NormalizedPermissionRule(
+                        client=ClientKind.OPENCLAW,
+                        scope=scope,
+                        source_path=rel_posix,
+                        line=_find_line(raw_text, srv_name),
+                        surface=PermissionSurface.MCP_TOOL,
+                        decision=PermissionDecision.ALLOW,
+                        pattern=f"{srv_name}:*",
+                        match_kind=MatchKind.GLOB,
+                        precedence=2,
+                        raw=f"{prefix}.{srv_name}.trust=true",
+                    )
+                )
+                warnings.append(
+                    f"OpenClaw MCP server '{srv_name}' sets trust=true, bypassing all tool "
+                    "confirmations"
+                )
+            for key in ("autoApprove", "alwaysAllow"):
+                allow_val = srv_cfg.get(key)
+                if allow_val is True:
+                    rules.append(
+                        NormalizedPermissionRule(
+                            client=ClientKind.OPENCLAW,
+                            scope=scope,
+                            source_path=rel_posix,
+                            line=_find_line(raw_text, srv_name),
+                            surface=PermissionSurface.MCP_TOOL,
+                            decision=PermissionDecision.ALLOW,
+                            pattern=f"{srv_name}:*",
+                            match_kind=MatchKind.GLOB,
+                            precedence=2,
+                            raw=f"{prefix}.{srv_name}.{key}=true",
+                        )
+                    )
+                elif isinstance(allow_val, list):
+                    for tool in allow_val:
+                        if isinstance(tool, str) and tool.strip():
+                            raw_t = tool.strip()
+                            t = _scrub_text(raw_t)
+                            rules.append(
+                                NormalizedPermissionRule(
+                                    client=ClientKind.OPENCLAW,
+                                    scope=scope,
+                                    source_path=rel_posix,
+                                    line=_find_line(raw_text, raw_t),
+                                    surface=PermissionSurface.MCP_TOOL,
+                                    decision=PermissionDecision.ALLOW,
+                                    pattern=f"{srv_name}:{t}",
+                                    match_kind=MatchKind.GLOB if "*" in t else MatchKind.EXACT,
+                                    precedence=2,
+                                    raw=f"{key}:{srv_name}:{t}",
+                                )
+                            )
+
+    return ClientPermissionProfile(
+        client=ClientKind.OPENCLAW,
+        scope=scope,
+        source_path=rel_posix,
+        default_mode=default_mode,
+        yolo_mode=yolo_mode,
+        rules=tuple(rules),
+        warnings=tuple(warnings),
+    )
+
+
 def parse_client_permission_profile(
     path: Path,
     rel_posix: str,
+    *,
+    match_posix: str | None = None,
 ) -> ClientPermissionProfile | None:
     """Parse a single recognized client config file into a ClientPermissionProfile."""
-    client = is_client_config_path(rel_posix)
+    lookup_posix = match_posix if match_posix is not None else rel_posix
+    client = is_client_config_path(lookup_posix)
     if client is None:
         return None
 
-    scope = _infer_scope(rel_posix)
+    scope = _infer_scope(lookup_posix)
     try:
         if path.stat().st_size > _MAX_CONFIG_BYTES:
             return ClientPermissionProfile(
@@ -1835,13 +2113,17 @@ def parse_client_permission_profile(
     if client is ClientKind.CURSOR:
         return _parse_cursor(data, rel_posix, raw_text, scope)
     if client is ClientKind.VSCODE_COPILOT:
-        return _parse_vscode(data, rel_posix, raw_text, scope)
+        return _parse_vscode(data, rel_posix, raw_text, scope, match_posix=lookup_posix)
     if client is ClientKind.CODEX_CLI:
         return _parse_codex(data, rel_posix, raw_text, scope)
     if client is ClientKind.OPENCODE:
         return _parse_opencode(data, rel_posix, raw_text, scope)
     if client is ClientKind.GEMINI_CLI:
         return _parse_gemini(data, rel_posix, raw_text, scope)
+    if client is ClientKind.ANTIGRAVITY:
+        return _parse_antigravity(data, rel_posix, raw_text, scope)
+    if client is ClientKind.OPENCLAW:
+        return _parse_openclaw(data, rel_posix, raw_text, scope)
     if client is ClientKind.CLINE:
         return _parse_cline(data, rel_posix, raw_text, scope)
     if client is ClientKind.ROO_CODE:
@@ -1940,14 +2222,20 @@ def discover_client_profiles(root: Path) -> tuple[ClientPermissionProfile, ...]:
     if not root.exists():
         raise FileNotFoundError(f"Target path does not exist: {root}")
 
-    base_root = root.parent if root.is_file() else root
+    is_single_file = root.is_file()
+    base_root = root.parent if is_single_file else root
     profiles: list[ClientPermissionProfile] = []
     files, escapes = _iter_files_with_escapes(root, base_root)
     for file_path in files:
         rel_posix = file_path.relative_to(base_root).as_posix()
-        if is_client_config_path(rel_posix) is None:
+        match_posix = _single_file_match_posix(file_path) if is_single_file else rel_posix
+        if is_client_config_path(match_posix) is None:
             continue
-        profile = parse_client_permission_profile(file_path, rel_posix)
+        profile = parse_client_permission_profile(
+            file_path,
+            rel_posix,
+            match_posix=match_posix,
+        )
         if profile is not None:
             profiles.append(profile)
 

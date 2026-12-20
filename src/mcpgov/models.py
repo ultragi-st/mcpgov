@@ -161,6 +161,8 @@ class ClientKind(StrEnum):
     CODEX_CLI = "codex_cli"
     OPENCODE = "opencode"
     GEMINI_CLI = "gemini_cli"
+    ANTIGRAVITY = "antigravity"
+    OPENCLAW = "openclaw"
     CLINE = "cline"
     ROO_CODE = "roo_code"
     WINDSURF = "windsurf"

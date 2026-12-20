@@ -12,7 +12,11 @@ from types import MappingProxyType
 from typing import Any
 from urllib.parse import urlparse
 
-from mcpgov.ingest import IngestParseError, discover_skill_bundles
+from mcpgov.ingest import (
+    IngestParseError,
+    _parse_mcpgov_wrap_command,
+    discover_skill_bundles,
+)
 from mcpgov.models import (
     ArtifactDigest,
     ArtifactKind,
@@ -71,7 +75,7 @@ _POWERSHELL_EXEC_FLAGS: frozenset[str] = frozenset(
     {"-c", "-command", "-encodedcommand", "-enc", "-e", "-file"}
 )
 _POSIX_SHELL_C_FLAG_RE = re.compile(r"^-[a-z]*c[a-z]*$")
-_PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)?)?$")
+_PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?w?$")
 
 _SHELL_META_RE = re.compile(r"(?:&&|\|\||[;|`]|\$\(|>>?|<<?)")
 
@@ -581,7 +585,7 @@ def _detect_shell_or_interpreter_exec(cmd: str, args: Sequence[str]) -> str | No
     if cmd in _POWERSHELL_BINARIES and any(a in _POWERSHELL_EXEC_FLAGS for a in lower_args):
         return f"PowerShell '{cmd}' with inline/script execution flag"
 
-    if (_PYTHON_BIN_RE.match(cmd) or cmd == "py") and any(
+    if (_PYTHON_BIN_RE.match(cmd) or cmd in {"py", "pyw"}) and any(
         a == "-c" or (a.startswith("-c") and not a.startswith("--") and len(a) > 2)
         for a in lower_args
     ):
@@ -1256,38 +1260,24 @@ def _evaluate_parse_errors(
 def _parse_mcpgov_wrap_argv(server: McpServerSpec) -> tuple[str, str] | None:
     """Return ``(policy_path, server_name)`` when ``server`` launches through ``mcpgov wrap``.
 
-    Recognizes ``mcpgov wrap ...``, ``/abs/mcpgov(.exe) wrap ...`` and
-    ``<python> -m mcpgov wrap ...``. Returns ``None`` for any other launcher.
+    Recognizes strictly:
+      - ``mcpgov wrap ... -- <child>`` (and ``/abs/mcpgov(.exe|.cmd|.bat) wrap ...``)
+      - ``<python> [valid flags] -m mcpgov[.cli] wrap ... -- <child>``
+      - ``uv run [valid uv run flags] mcpgov wrap ... -- <child>``
+
+    Always requires a non-empty child command token after ``--``.
+    Returns ``None`` for any other launcher.
     """
-    if not server.command:
-        return None
-    argv = [server.command, *server.args]
-    wrap_idx: int | None = None
-    cmd_base = _command_basename(server.command)
-    if cmd_base == "mcpgov" and len(argv) > 1 and argv[1] == "wrap":
-        wrap_idx = 1
-    elif len(argv) > 3 and argv[1] == "-m" and argv[2] == "mcpgov" and argv[3] == "wrap":
-        wrap_idx = 3
-    if wrap_idx is None:
-        return None
-    policy_path = "mcpgov.yaml"
-    srv_name = server.name
-    idx = wrap_idx + 1
-    while idx < len(argv) and argv[idx] != "--":
-        tok = argv[idx]
-        if tok in {"--policy", "--server"} and idx + 1 < len(argv):
-            if tok == "--policy":
-                policy_path = argv[idx + 1]
-            else:
-                srv_name = argv[idx + 1]
-            idx += 2
-            continue
-        if tok.startswith("--policy="):
-            policy_path = tok.split("=", 1)[1]
-        elif tok.startswith("--server="):
-            srv_name = tok.split("=", 1)[1]
-        idx += 1
-    return policy_path, srv_name
+    return _parse_mcpgov_wrap_command(
+        server.command,
+        server.args,
+        default_server_name=server.name,
+    )
+
+
+def is_wrapped_by_mcpgov(server: McpServerSpec) -> bool:
+    """Return True when ``server`` launches through ``mcpgov wrap``."""
+    return _parse_mcpgov_wrap_argv(server) is not None
 
 
 def _apply_mcpgov_runtime_controls(
@@ -1714,6 +1704,7 @@ def _warning_severity(warning: str) -> Severity:
             "legacy_conflict",
             "danger-full-access",
             "trust=true",
+            "approval=auto",
             "chat.tools.autoapprove",
             "implicitly default",
             "${file:",
@@ -1776,18 +1767,34 @@ def _evaluate_client_profiles(
                 "OpenCode implicit allow-all on bash and edit without sandbox isolation"
             )
 
-        gemini_trust_rules = [
+        trust_rules = [
             r
             for r in profile.rules
-            if profile.client is ClientKind.GEMINI_CLI
+            if profile.client
+            in {ClientKind.GEMINI_CLI, ClientKind.ANTIGRAVITY, ClientKind.OPENCLAW}
             and r.decision == PermissionDecision.ALLOW
             and r.raw is not None
-            and ".trust=true" in r.raw
+            and (".trust=true" in r.raw or ".approval=auto" in r.raw)
         ]
-        if gemini_trust_rules:
+        if trust_rules:
+            trust_label = {
+                ClientKind.GEMINI_CLI: "Gemini CLI",
+                ClientKind.ANTIGRAVITY: "Antigravity",
+                ClientKind.OPENCLAW: "OpenClaw",
+            }[profile.client]
+            has_auto_approval = any(
+                r.raw is not None and ".approval=auto" in r.raw for r in trust_rules
+            )
+            has_trust = any(r.raw is not None and ".trust=true" in r.raw for r in trust_rules)
+            if has_trust and has_auto_approval:
+                flag_desc = "trust=true / approval=auto"
+            elif has_auto_approval:
+                flag_desc = "approval=auto"
+            else:
+                flag_desc = "trust=true"
             yolo_reasons.append(
-                "Gemini CLI MCP server sets trust=true ("
-                + ", ".join(sorted(r.pattern for r in gemini_trust_rules))
+                f"{trust_label} MCP server sets {flag_desc} ("
+                + ", ".join(sorted(r.pattern for r in trust_rules))
                 + ")"
             )
 
@@ -1803,8 +1810,14 @@ def _evaluate_client_profiles(
             yolo_reasons.append("Cursor mcpAllowlist grants wildcard '*' auto-approval")
 
         if yolo_reasons:
+            all_allow_rules = [
+                r
+                for r in profile.rules
+                if r.surface == PermissionSurface.ALL and r.decision == PermissionDecision.ALLOW
+            ]
             first_line = next(
-                (r.line for r in (*gemini_trust_rules, *cursor_wildcard_mcp) if r.line), None
+                (r.line for r in (*trust_rules, *cursor_wildcard_mcp, *all_allow_rules) if r.line),
+                None,
             )
             findings.append(
                 Finding(

@@ -18,7 +18,11 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 import yaml  # type: ignore[import-untyped]
 
-from mcpgov.clients import is_client_config_path, parse_client_permission_profile
+from mcpgov.clients import (
+    _single_file_match_posix,
+    is_client_config_path,
+    parse_client_permission_profile,
+)
 from mcpgov.jsonc import loads_jsonc
 from mcpgov.models import (
     ArtifactDigest,
@@ -87,6 +91,7 @@ _MCP_CONFIG_NAMES: frozenset[str] = frozenset(
         "codex.toml",
         "opencode.json",
         "opencode.jsonc",
+        "openclaw.json",
         "mcp_config.json",
         "cline_mcp_settings.json",
     }
@@ -104,6 +109,8 @@ _MCP_CONFIG_REL_SUFFIXES: tuple[str, ...] = (
     ".kiro/settings/mcp.json",
     ".gemini/antigravity/mcp_config.json",
     ".agent/mcp.json",
+    ".openclaw/openclaw.json",
+    ".openclaw/mcp.json",
 )
 
 _CLIENT_CONFIG_NAMES: frozenset[str] = frozenset({"managed-settings.json"})
@@ -620,10 +627,17 @@ def _is_claude_command_path(rel_posix_lower: str) -> bool:
     return False
 
 
-def classify_artifact(file_path: Path, root: Path) -> ArtifactKind | None:
+def classify_artifact(
+    file_path: Path,
+    root: Path,
+    *,
+    match_posix: str | None = None,
+) -> ArtifactKind | None:
     """Classify a repository file into an ArtifactKind, or None if not relevant."""
     name_lower = file_path.name.lower()
-    rel_posix_lower = file_path.relative_to(root).as_posix().lower()
+    rel_posix_lower = (
+        match_posix if match_posix is not None else file_path.relative_to(root).as_posix()
+    ).lower()
 
     if (
         name_lower in _MCP_CONFIG_NAMES
@@ -962,6 +976,205 @@ def _command_basename_lower(command: str | None) -> str:
     if base.endswith(".exe"):
         base = base[:-4]
     return base
+
+
+_PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?w?$")
+_PYTHON_PY_VERSION_FLAG_RE = re.compile(r"^-\d+(?:\.\d+)*(?:-(?:32|64))?$")
+_PYTHON_SHORT_FLAG_CHARS: frozenset[str] = frozenset("uBEsSIOqPvb")
+_UV_RUN_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--project",
+        "--directory",
+        "--python",
+        "-p",
+        "--with",
+        "-w",
+        "--with-editable",
+        "--with-requirements",
+        "--env-file",
+        "--extra",
+        "--group",
+        "--only-group",
+        "--no-group",
+        "--package",
+        "--cache-dir",
+        "--color",
+        "--config-file",
+    }
+)
+_UV_RUN_BOOL_FLAGS: frozenset[str] = frozenset(
+    {
+        "--quiet",
+        "-q",
+        "--verbose",
+        "-v",
+        "--frozen",
+        "--locked",
+        "--offline",
+        "--no-sync",
+        "--no-project",
+        "--isolated",
+        "--no-dev",
+        "--all-extras",
+        "--no-config",
+        "--no-cache",
+        "--refresh",
+        "--managed-python",
+        "--no-managed-python",
+        "--no-python-downloads",
+    }
+)
+_WRAP_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--policy",
+        "--server",
+        "--lockfile",
+        "--workspace",
+        "--vault",
+        "--taint-state",
+        "--signing-key",
+    }
+)
+
+
+def _wrap_command_basename(command: str | None) -> str:
+    if not command:
+        return ""
+    base = command.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for suffix in (".exe", ".cmd", ".bat"):
+        if base.endswith(suffix):
+            return base[: -len(suffix)]
+    return base
+
+
+def _is_python_interpreter_base(cmd_base: str) -> bool:
+    return bool(_PYTHON_BIN_RE.match(cmd_base)) or cmd_base in {"py", "pyw"}
+
+
+def _match_python_m_mcpgov_wrap(cmd_base: str, args: Sequence[str]) -> int | None:
+    if not _is_python_interpreter_base(cmd_base):
+        return None
+    idx = 0
+    n = len(args)
+    while idx < n:
+        tok = args[idx]
+        if tok == "-m":
+            if (
+                idx + 2 < n
+                and args[idx + 1] in {"mcpgov", "mcpgov.cli"}
+                and args[idx + 2] == "wrap"
+            ):
+                return idx + 2
+            return None
+        if tok in {"-X", "-W"}:
+            if idx + 1 >= n:
+                return None
+            idx += 2
+            continue
+        if len(tok) > 2 and tok[:2] in {"-X", "-W"}:
+            idx += 1
+            continue
+        if idx == 0 and cmd_base in {"py", "pyw"} and _PYTHON_PY_VERSION_FLAG_RE.match(tok):
+            idx += 1
+            continue
+        if (
+            len(tok) >= 2
+            and tok.startswith("-")
+            and not tok.startswith("--")
+            and all(ch in _PYTHON_SHORT_FLAG_CHARS for ch in tok[1:])
+        ):
+            idx += 1
+            continue
+        return None
+    return None
+
+
+def _parse_mcpgov_wrap_command(
+    command: str | None,
+    args: Sequence[str],
+    default_server_name: str = "",
+) -> tuple[str, str] | None:
+    """Parse strict ``mcpgov wrap`` launcher argv into ``(policy_path, server_name)``.
+
+    Recognizes only:
+      - ``mcpgov wrap ... -- <child>`` (and ``/abs/mcpgov(.exe|.cmd|.bat)``)
+      - ``<python> [valid flags] -m mcpgov[.cli] wrap ... -- <child>``
+      - ``uv run [valid uv run flags] mcpgov wrap ... -- <child>`` (or ``uv run ... python -m ...``)
+
+    Always requires an explicit ``--`` followed by a non-empty child command token.
+    """
+    if not command:
+        return None
+    cmd_base = _wrap_command_basename(command)
+    wrap_idx: int | None = None
+    if cmd_base == "mcpgov":
+        if args and args[0] == "wrap":
+            wrap_idx = 0
+    elif _is_python_interpreter_base(cmd_base):
+        wrap_idx = _match_python_m_mcpgov_wrap(cmd_base, args)
+    elif cmd_base == "uv" and len(args) >= 3 and args[0] == "run":
+        idx = 1
+        n = len(args)
+        while idx < n:
+            tok = args[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok in _UV_RUN_VALUE_FLAGS:
+                if idx + 1 >= n:
+                    return None
+                idx += 2
+                continue
+            if tok in _UV_RUN_BOOL_FLAGS:
+                idx += 1
+                continue
+            if tok.startswith("--") and "=" in tok and tok.split("=", 1)[0] in _UV_RUN_VALUE_FLAGS:
+                idx += 1
+                continue
+            break
+        if idx < n:
+            sub_cmd = args[idx]
+            if "/" not in sub_cmd and "\\" not in sub_cmd:
+                sub_base = _wrap_command_basename(sub_cmd)
+                if sub_base == "mcpgov" and idx + 1 < n and args[idx + 1] == "wrap":
+                    wrap_idx = idx + 1
+                elif _is_python_interpreter_base(sub_base):
+                    rel_idx = _match_python_m_mcpgov_wrap(sub_base, args[idx + 1 :])
+                    if rel_idx is not None:
+                        wrap_idx = idx + 1 + rel_idx
+
+    if wrap_idx is None:
+        return None
+
+    policy_path = "mcpgov.yaml"
+    srv_name = default_server_name
+    idx = wrap_idx + 1
+    found_sep = False
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--":
+            found_sep = True
+            idx += 1
+            break
+        if tok in _WRAP_VALUE_FLAGS and idx + 1 < len(args):
+            if tok == "--policy":
+                policy_path = args[idx + 1]
+            elif tok == "--server":
+                srv_name = args[idx + 1]
+            idx += 2
+            continue
+        if tok.startswith("--policy="):
+            policy_path = tok.split("=", 1)[1]
+        elif tok.startswith("--server="):
+            srv_name = tok.split("=", 1)[1]
+        idx += 1
+    if not found_sep or idx >= len(args) or not args[idx].strip():
+        return None
+    return policy_path, srv_name
+
+
+def _is_wrapped_mcpgov_invocation(command: str | None, args: Sequence[str]) -> bool:
+    return _parse_mcpgov_wrap_command(command, args) is not None
 
 
 def _split_env_string(raw_split: str) -> list[str]:
@@ -1933,6 +2146,8 @@ def _parse_server_entry(
     loc = f"{rel_path}:{line_no}" if line_no is not None else rel_path
 
     metadata: dict[str, str] = {"config_file": rel_path}
+    if _is_wrapped_mcpgov_invocation(command, sanitized_args):
+        metadata["wrapped_by_mcpgov"] = "true"
     if config_env_keys:
         metadata["config_env_keys"] = ",".join(sorted(config_env_keys))
     if has_explicit_allowlist:
@@ -1975,6 +2190,8 @@ def _parse_server_entry(
 def _parse_mcp_config_isolated(
     file_path: Path,
     root: Path,
+    *,
+    match_posix: str | None = None,
 ) -> tuple[list[McpServerSpec], list[IngestParseError]]:
     """Parse an MCP config file with per-server error isolation."""
     rel_path = file_path.relative_to(root).as_posix()
@@ -2010,11 +2227,13 @@ def _parse_mcp_config_isolated(
         return [], [IngestParseError(path=rel_path, error=f"Expected mapping root in {rel_path}")]
 
     name_lower = file_path.name.lower()
-    rel_lower = rel_path.lower()
+    rel_lower = (match_posix if match_posix is not None else rel_path).lower()
     is_opencode = name_lower in {"opencode.json", "opencode.jsonc"}
-    is_devcontainer = rel_lower == ".devcontainer/devcontainer.json" or rel_lower.endswith(
-        "/.devcontainer/devcontainer.json"
+    is_openclaw = name_lower == "openclaw.json" or _matches_rel_suffix(
+        rel_lower, (".openclaw/openclaw.json", ".openclaw/mcp.json")
     )
+    is_devcontainer = _matches_rel_suffix(rel_lower, (".devcontainer/devcontainer.json",))
+    sections: list[tuple[Mapping[str, Any], str | None]] = []
     section: Any = None
     section_key: str | None = None
     errors: list[IngestParseError] = []
@@ -2044,6 +2263,42 @@ def _parse_mcp_config_isolated(
         section, section_key = _pick(data, "mcp_servers", "mcpServers")
     elif is_opencode:
         section, section_key = _pick(data, "mcp", "mcpServers")
+    elif is_openclaw:
+        mcp_cfg = data.get("mcp")
+        if isinstance(mcp_cfg, Mapping):
+            nested_sec, nested_key = _pick(mcp_cfg, "servers", "mcpServers")
+            if isinstance(nested_sec, Mapping):
+                sections.append((nested_sec, nested_key))
+            elif nested_sec is None and nested_key is None and _looks_like_flat_server_map(mcp_cfg):
+                flat_mcp = {
+                    k: v
+                    for k, v in mcp_cfg.items()
+                    if k not in _FLAT_WRAPPER_METADATA_KEYS and k != "approval"
+                }
+                sections.append((flat_mcp, "mcp"))
+        elif mcp_cfg is not None:
+            errors.append(
+                IngestParseError(
+                    path=rel_path,
+                    error=f"Expected object for 'mcp' in {rel_path}, got {type(mcp_cfg).__name__}",
+                )
+            )
+        top_sec, top_key = _pick(data, "mcpServers", "servers")
+        if isinstance(top_sec, Mapping):
+            sections.append((top_sec, top_key))
+        elif (
+            not sections
+            and not errors
+            and name_lower != "openclaw.json"
+            and _matches_rel_suffix(rel_lower, (".openclaw/mcp.json",))
+            and _looks_like_flat_server_map(data)
+        ):
+            flat_root = {
+                k: v
+                for k, v in data.items()
+                if k not in _FLAT_WRAPPER_METADATA_KEYS and k != "approval"
+            }
+            sections.append((flat_root, None))
     elif is_devcontainer:
         customizations = data.get("customizations")
         vscode_cfg = customizations.get("vscode") if isinstance(customizations, Mapping) else None
@@ -2053,62 +2308,81 @@ def _parse_mcp_config_isolated(
             if section is None and section_key is None and _looks_like_flat_server_map(mcp_cfg):
                 section = {k: v for k, v in mcp_cfg.items() if k not in _FLAT_WRAPPER_METADATA_KEYS}
                 section_key = "mcp"
-    elif rel_lower.endswith(".zed/settings.json"):
+    elif _matches_rel_suffix(rel_lower, (".zed/settings.json",)):
         section, section_key = _pick(data, "context_servers", "mcpServers")
-    elif rel_lower.endswith((".vscode/mcp.json", ".github/mcp.json", ".github/copilot-mcp.json")):
+    elif _matches_rel_suffix(
+        rel_lower, (".vscode/mcp.json", ".github/mcp.json", ".github/copilot-mcp.json")
+    ):
         section, section_key = _pick(data, "servers", "mcpServers")
         if section is None and section_key is None and _looks_like_flat_server_map(data):
             section = {k: v for k, v in data.items() if k not in _FLAT_WRAPPER_METADATA_KEYS}
-    elif rel_lower.endswith(".gemini/settings.json") or _is_kiro_agent_path(rel_lower):
+    elif _matches_rel_suffix(rel_lower, (".gemini/settings.json",)) or _is_kiro_agent_path(
+        rel_lower
+    ):
         section, section_key = _pick(data, "mcpServers", "servers")
     else:
         section, section_key = _pick(data, "mcpServers", "servers", "context_servers")
+        if section is None and section_key is None:
+            mcp_cfg = data.get("mcp")
+            if isinstance(mcp_cfg, Mapping):
+                section, section_key = _pick(mcp_cfg, "servers", "mcpServers")
+                if section is None and section_key is None and _looks_like_flat_server_map(mcp_cfg):
+                    section = {
+                        k: v
+                        for k, v in mcp_cfg.items()
+                        if k not in _FLAT_WRAPPER_METADATA_KEYS and k != "approval"
+                    }
+                    section_key = "mcp"
         if section is None and section_key is None and _looks_like_flat_server_map(data):
             section = {k: v for k, v in data.items() if k not in _FLAT_WRAPPER_METADATA_KEYS}
 
-    if not isinstance(section, Mapping):
+    if isinstance(section, Mapping):
+        sections.append((section, section_key))
+
+    if not sections:
         return [], errors
 
     specs: list[McpServerSpec] = []
-    for srv_name, srv_cfg in section.items():
-        if not isinstance(srv_name, str) or not srv_name.strip():
-            errors.append(
-                IngestParseError(
-                    path=rel_path,
-                    error=f"Malformed MCP server entry with empty name in {rel_path}",
+    for sec_map, sec_key in sections:
+        for srv_name, srv_cfg in sec_map.items():
+            if not isinstance(srv_name, str) or not srv_name.strip():
+                errors.append(
+                    IngestParseError(
+                        path=rel_path,
+                        error=f"Malformed MCP server entry with empty name in {rel_path}",
+                    )
                 )
-            )
-            continue
-        clean_name = srv_name.strip()
-        if not isinstance(srv_cfg, Mapping):
-            errors.append(
-                IngestParseError(
-                    path=rel_path,
-                    error=(
-                        f"Malformed MCP server entry '{clean_name}' in {rel_path}: "
-                        f"expected object, got {type(srv_cfg).__name__}"
-                    ),
+                continue
+            clean_name = srv_name.strip()
+            if not isinstance(srv_cfg, Mapping):
+                errors.append(
+                    IngestParseError(
+                        path=rel_path,
+                        error=(
+                            f"Malformed MCP server entry '{clean_name}' in {rel_path}: "
+                            f"expected object, got {type(srv_cfg).__name__}"
+                        ),
+                    )
                 )
-            )
-            continue
-        try:
-            specs.append(
-                _parse_server_entry(
-                    name=clean_name,
-                    raw=srv_cfg,
-                    rel_path=rel_path,
-                    raw_text=raw_text,
-                    is_opencode=is_opencode,
-                    section_key=section_key,
+                continue
+            try:
+                specs.append(
+                    _parse_server_entry(
+                        name=clean_name,
+                        raw=srv_cfg,
+                        rel_path=rel_path,
+                        raw_text=raw_text,
+                        is_opencode=is_opencode,
+                        section_key=sec_key,
+                    )
                 )
-            )
-        except (ValueError, TypeError) as exc:
-            errors.append(
-                IngestParseError(
-                    path=rel_path,
-                    error=f"Malformed MCP server entry '{clean_name}' in {rel_path}: {exc}",
+            except (ValueError, TypeError) as exc:
+                errors.append(
+                    IngestParseError(
+                        path=rel_path,
+                        error=f"Malformed MCP server entry '{clean_name}' in {rel_path}: {exc}",
+                    )
                 )
-            )
     return specs, errors
 
 
@@ -4627,7 +4901,8 @@ def collect_extended_inputs(root: Path) -> ExtendedIngestResult:
     if not root.exists():
         raise FileNotFoundError(f"Target path does not exist: {root}")
 
-    base_root = root.parent if root.is_file() else root
+    is_single_file = root.is_file()
+    base_root = root.parent if is_single_file else root
     artifacts: list[ArtifactDigest] = []
     artifact_paths: set[str] = set()
     config_servers: list[McpServerSpec] = []
@@ -4647,7 +4922,9 @@ def collect_extended_inputs(root: Path) -> ExtendedIngestResult:
         if rel_posix in skill_escape_paths:
             continue
 
-        kind = classify_artifact(file_path, base_root)
+        match_posix = _single_file_match_posix(file_path) if is_single_file else rel_posix
+
+        kind = classify_artifact(file_path, base_root, match_posix=match_posix)
         if kind is None:
             continue
 
@@ -4657,14 +4934,22 @@ def collect_extended_inputs(root: Path) -> ExtendedIngestResult:
 
         if kind is ArtifactKind.MCP_CONFIG or (
             kind is ArtifactKind.CLIENT_CONFIG
-            and _matches_rel_suffix(rel_posix.lower(), _MCP_CAPABLE_CLIENT_SUFFIXES)
+            and _matches_rel_suffix(match_posix.lower(), _MCP_CAPABLE_CLIENT_SUFFIXES)
         ):
-            parsed_srvs, cfg_errs = _parse_mcp_config_isolated(file_path, base_root)
+            parsed_srvs, cfg_errs = _parse_mcp_config_isolated(
+                file_path,
+                base_root,
+                match_posix=match_posix,
+            )
             config_servers.extend(parsed_srvs)
             parse_errors.extend(cfg_errs)
 
-        if is_client_config_path(rel_posix) is not None:
-            profile = parse_client_permission_profile(file_path, rel_posix)
+        if is_client_config_path(match_posix) is not None:
+            profile = parse_client_permission_profile(
+                file_path,
+                rel_posix,
+                match_posix=match_posix,
+            )
             if profile is not None:
                 client_profiles.append(profile)
 

@@ -648,7 +648,7 @@ def test_new_workspace_config_paths_remote_urls_local_type_and_flat_map(tmp_path
         ),
     )
 
-    assert is_client_config_path(".gemini/antigravity/mcp_config.json") is ClientKind.GEMINI_CLI
+    assert is_client_config_path(".gemini/antigravity/mcp_config.json") is ClientKind.ANTIGRAVITY
     assert is_client_config_path(".kiro/settings/mcp.json") is ClientKind.KIRO
     assert is_client_config_path(".github/mcp.json") is ClientKind.VSCODE_COPILOT
     assert classify_artifact(tmp_path / ".github/mcp.json", tmp_path) is ArtifactKind.MCP_CONFIG
@@ -674,7 +674,7 @@ def test_new_workspace_config_paths_remote_urls_local_type_and_flat_map(tmp_path
     profiles = discover_client_profiles(tmp_path)
     ag_profiles = [p for p in profiles if p.source_path == ".gemini/antigravity/mcp_config.json"]
     assert len(ag_profiles) == 1
-    assert ag_profiles[0].client is ClientKind.GEMINI_CLI
+    assert ag_profiles[0].client is ClientKind.ANTIGRAVITY
     assert any(p.client is ClientKind.KIRO for p in profiles)
 
 

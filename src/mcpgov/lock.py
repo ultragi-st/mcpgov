@@ -1244,13 +1244,122 @@ def _sanitize_env_keys(raw_keys: Iterable[str]) -> list[str]:
     return sorted(keys)
 
 
+_LOCK_PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?w?$")
+_LOCK_PY_VERSION_FLAG_RE = re.compile(r"^-\d+(?:\.\d+)*(?:-(?:32|64))?$")
+_LOCK_PYTHON_SHORT_FLAG_CHARS: frozenset[str] = frozenset("uBEsSIOqPvb")
+_LOCK_UV_RUN_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--project",
+        "--directory",
+        "--python",
+        "-p",
+        "--with",
+        "-w",
+        "--with-editable",
+        "--with-requirements",
+        "--env-file",
+        "--extra",
+        "--group",
+        "--only-group",
+        "--no-group",
+        "--package",
+        "--cache-dir",
+        "--color",
+        "--config-file",
+    }
+)
+_LOCK_UV_RUN_BOOL_FLAGS: frozenset[str] = frozenset(
+    {
+        "--quiet",
+        "-q",
+        "--verbose",
+        "-v",
+        "--frozen",
+        "--locked",
+        "--offline",
+        "--no-sync",
+        "--no-project",
+        "--isolated",
+        "--no-dev",
+        "--all-extras",
+        "--no-config",
+        "--no-cache",
+        "--refresh",
+        "--managed-python",
+        "--no-managed-python",
+        "--no-python-downloads",
+    }
+)
+_LOCK_WRAP_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--policy",
+        "--server",
+        "--lockfile",
+        "--workspace",
+        "--vault",
+        "--taint-state",
+        "--signing-key",
+    }
+)
+
+
+def _lock_cmd_basename(command: str) -> str:
+    base = command.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for suffix in (".exe", ".cmd", ".bat"):
+        if base.endswith(suffix):
+            return base[: -len(suffix)]
+    return base
+
+
+def _lock_is_python_interpreter(cmd_base: str) -> bool:
+    return bool(_LOCK_PYTHON_BIN_RE.match(cmd_base)) or cmd_base in {"py", "pyw"}
+
+
+def _lock_match_python_m_mcpgov_wrap(cmd_base: str, args: Sequence[str]) -> int | None:
+    if not _lock_is_python_interpreter(cmd_base):
+        return None
+    idx = 0
+    n = len(args)
+    while idx < n:
+        tok = args[idx]
+        if tok == "-m":
+            if (
+                idx + 2 < n
+                and args[idx + 1] in {"mcpgov", "mcpgov.cli"}
+                and args[idx + 2] == "wrap"
+            ):
+                return idx + 2
+            return None
+        if tok in {"-X", "-W"}:
+            if idx + 1 >= n:
+                return None
+            idx += 2
+            continue
+        if len(tok) > 2 and tok[:2] in {"-X", "-W"}:
+            idx += 1
+            continue
+        if idx == 0 and cmd_base in {"py", "pyw"} and _LOCK_PY_VERSION_FLAG_RE.match(tok):
+            idx += 1
+            continue
+        if (
+            len(tok) >= 2
+            and tok.startswith("-")
+            and not tok.startswith("--")
+            and all(ch in _LOCK_PYTHON_SHORT_FLAG_CHARS for ch in tok[1:])
+        ):
+            idx += 1
+            continue
+        return None
+    return None
+
+
 def _detect_wrapped_by_mcpgov(
     command: str | None,
     args: Sequence[str],
     explicit: bool | None = None,
     metadata: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Determine whether a server command is wrapped by ``mcpgov wrap``."""
+    """Determine whether a server command is strictly wrapped by ``mcpgov wrap``."""
     if explicit is not None:
         return bool(explicit)
     if metadata is not None:
@@ -1261,17 +1370,64 @@ def _detect_wrapped_by_mcpgov(
             return True
     if not command:
         return False
-    cmd_base = Path(command.replace("\\", "/")).name.lower()
-    if cmd_base.endswith(".exe") or cmd_base.endswith(".cmd") or cmd_base.endswith(".bat"):
-        cmd_base = cmd_base.rsplit(".", 1)[0]
-    lower_args = [str(a).lower() for a in args]
-    if cmd_base == "mcpgov" and "wrap" in lower_args:
-        return True
-    # e.g. `uv run mcpgov wrap -- ...` or `python -m mcpgov wrap -- ...`
-    for idx, token in enumerate(lower_args[:-1]):
-        if token == "mcpgov" and lower_args[idx + 1] == "wrap":
-            return True
-    return False
+    cmd_base = _lock_cmd_basename(command)
+    str_args = [str(a) for a in args]
+    wrap_idx: int | None = None
+    if cmd_base == "mcpgov":
+        if str_args and str_args[0] == "wrap":
+            wrap_idx = 0
+    elif _lock_is_python_interpreter(cmd_base):
+        wrap_idx = _lock_match_python_m_mcpgov_wrap(cmd_base, str_args)
+    elif cmd_base == "uv" and len(str_args) >= 3 and str_args[0] == "run":
+        idx = 1
+        n = len(str_args)
+        while idx < n:
+            tok = str_args[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok in _LOCK_UV_RUN_VALUE_FLAGS:
+                if idx + 1 >= n:
+                    return False
+                idx += 2
+                continue
+            if tok in _LOCK_UV_RUN_BOOL_FLAGS:
+                idx += 1
+                continue
+            if (
+                tok.startswith("--")
+                and "=" in tok
+                and tok.split("=", 1)[0] in _LOCK_UV_RUN_VALUE_FLAGS
+            ):
+                idx += 1
+                continue
+            break
+        if idx < n:
+            sub_cmd = str_args[idx]
+            if "/" not in sub_cmd and "\\" not in sub_cmd:
+                sub_base = _lock_cmd_basename(sub_cmd)
+                if sub_base == "mcpgov" and idx + 1 < n and str_args[idx + 1] == "wrap":
+                    wrap_idx = idx + 1
+                elif _lock_is_python_interpreter(sub_base):
+                    rel_idx = _lock_match_python_m_mcpgov_wrap(sub_base, str_args[idx + 1 :])
+                    if rel_idx is not None:
+                        wrap_idx = idx + 1 + rel_idx
+    if wrap_idx is None:
+        return False
+
+    idx = wrap_idx + 1
+    found_sep = False
+    while idx < len(str_args):
+        tok = str_args[idx]
+        if tok == "--":
+            found_sep = True
+            idx += 1
+            break
+        if tok in _LOCK_WRAP_VALUE_FLAGS and idx + 1 < len(str_args):
+            idx += 2
+            continue
+        idx += 1
+    return found_sep and idx < len(str_args) and bool(str_args[idx].strip())
 
 
 def _get_field(obj: Any, name: str, default: Any = None) -> Any:
