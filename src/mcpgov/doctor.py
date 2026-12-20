@@ -476,6 +476,14 @@ def _build_recommendations(
     if taint_status == "corrupt":
         _add("Inspect and reset corrupt '.mcpgov/session_taint.json' before running tools")
 
+    # `setup` is only recommended for gaps it can actually close. Once every stdio server is
+    # wrapped and both policy and lockfile exist, re-running it changes nothing, so the
+    # remaining execution findings are named explicitly instead (no setup loop).
+    setup_complete = (
+        policy_status == "ok"
+        and lockfile_status != "missing"
+        and wrapped_servers >= total_stdio_servers
+    )
     needs_setup = (
         lockfile_status == "missing"
         or (
@@ -483,12 +491,23 @@ def _build_recommendations(
             and (policy_status != "ok" or wrapped_servers < total_stdio_servers)
         )
         or policy_status == "invalid"
-        or bool(issues_by_bucket[BUCKET_EXECUTION])
+        or (bool(issues_by_bucket[BUCKET_EXECUTION]) and not setup_complete)
     )
     if needs_setup:
         _add(
             "Run 'mcpgov setup' to harden client configs, wrap stdio servers, and pin "
             "mcpgov.lock.json"
+        )
+    elif issues_by_bucket[BUCKET_EXECUTION]:
+        rule_ids = list(
+            dict.fromkeys(issue.rule_id for issue in issues_by_bucket[BUCKET_EXECUTION])
+        )
+        shown = ", ".join(rule_ids[:4]) + (
+            f" (+{len(rule_ids) - 4} more)" if len(rule_ids) > 4 else ""
+        )
+        _add(
+            f"Setup is complete; remaining sandbox/approval findings ({shown}) need manual "
+            "changes - see 'mcpgov audit .' for each rule's remediation"
         )
 
     if issues_by_bucket[BUCKET_SECRETS]:

@@ -8,6 +8,8 @@ import hashlib
 import json
 import math
 import os
+import shutil
+import sys
 import tempfile
 import tomllib
 import unicodedata
@@ -25,11 +27,31 @@ from mcpgov.wrap import DEFAULT_DENY_GLOBS, load_policy_dict
 
 _GENESIS_SHA256 = "0" * 64
 
+# Secret dotenv variants. Committed templates (`.env.example`, `.env.sample`,
+# `.env.template`, `.env.dist`) are deliberately NOT listed: client deny rules have no
+# negation syntax, so a blanket `.env.*` would block routine template edits.
+SECRET_DOTENV_NAMES: tuple[str, ...] = (
+    ".env",
+    ".env.local",
+    ".env.*.local",
+    ".env.production",
+    ".env.prod",
+    ".env.development",
+    ".env.dev",
+    ".env.staging",
+    ".env.test",
+)
+
+DOTENV_TEMPLATE_NAMES: tuple[str, ...] = (
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+    ".env.dist",
+)
+
 _CLAUDE_DENY_RULES: tuple[str, ...] = (
-    "Read(.env)",
-    "Read(.env.*)",
-    "Edit(.env)",
-    "Edit(.env.*)",
+    *(f"Read({name})" for name in SECRET_DOTENV_NAMES),
+    *(f"Edit({name})" for name in SECRET_DOTENV_NAMES),
     "Read(~/.ssh/**)",
     "Read(~/.aws/**)",
     "Read(~/.kube/**)",
@@ -69,8 +91,7 @@ _CLAUDE_DANGEROUS_ALLOWS: frozenset[str] = frozenset(
 )
 
 _OPENCODE_DENY_PATHS: tuple[str, ...] = (
-    ".env",
-    ".env.*",
+    *SECRET_DOTENV_NAMES,
     "~/.ssh/**",
     "~/.aws/**",
     "~/.kube/**",
@@ -91,8 +112,7 @@ _OPENCODE_BASH_DENY_RULES: tuple[str, ...] = (
 )
 
 _VSCODE_EDIT_DENY_GLOBS: tuple[str, ...] = (
-    "**/.env",
-    "**/.env.*",
+    *(f"**/{name}" for name in SECRET_DOTENV_NAMES),
     "**/.ssh/**",
     "**/.aws/**",
     "**/.kube/**",
@@ -178,6 +198,7 @@ class ServerPolicy(BaseModel):
 
     read_only: bool = True
     default_allow_tools: bool = True
+    block_outbound_secrets: bool | None = None
     allow_env: list[str] = Field(default_factory=list)
     env_secrets: dict[str, str] = Field(default_factory=dict)
     allow_tools: list[str] = Field(default_factory=list)
@@ -388,8 +409,11 @@ def _discover_config_servers(target: Path) -> list[dict[str, Any]]:
     return [discovered[k] for k in sorted(discovered)]
 
 
-def _infer_arg_rules(info: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    haystack = " ".join(
+_FS_SERVER_TOKENS: tuple[str, ...] = ("filesystem", "fs_", "file", "repo", "workspace")
+
+
+def _server_haystack(info: Mapping[str, Any]) -> str:
+    return " ".join(
         [
             str(info.get("name", "")),
             str(info.get("command", "")),
@@ -397,8 +421,12 @@ def _infer_arg_rules(info: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
             " ".join(info.get("capabilities") or ()),
         ]
     ).lower()
+
+
+def _infer_arg_rules(info: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    haystack = _server_haystack(info)
     wildcard_rules: dict[str, Any] = {}
-    if any(tok in haystack for tok in ("filesystem", "fs_", "file", "repo", "workspace")):
+    if any(tok in haystack for tok in _FS_SERVER_TOKENS):
         wildcard_rules["path_jail"] = {
             "fields": ["path", "file_path", "uri"],
             "allowed_roots": ["."],
@@ -432,6 +460,123 @@ def _is_non_secret_env_name(name: str) -> bool:
     return True
 
 
+def _has_fs_write_signal(info: Mapping[str, Any]) -> bool:
+    """Strict filesystem-server signal used before enabling writes by default.
+
+    Stricter than the path_jail inference: the server's own name (or a ``filesystem``
+    package argument) must say it is a filesystem/repo server, or static analysis must have
+    found ``fs_write``. Merely reading files (``fs_read``) or an install path that happens to
+    contain ``file`` (e.g. ``profile``) does not qualify.
+    """
+    name = str(info.get("name", "")).lower()
+    name_tokens = set(name.replace("-", "_").replace(".", "_").replace("/", "_").split("_"))
+    if "fs" in name_tokens or any(
+        tok in name for tok in ("filesystem", "file", "repo", "workspace")
+    ):
+        return True
+    args = " ".join(str(a) for a in (info.get("args") or ())).lower()
+    if "filesystem" in args:
+        return True
+    return "fs_write" in {str(c).lower() for c in (info.get("capabilities") or ())}
+
+
+def _is_workspace_jailed_fs_server(
+    info: Mapping[str, Any], arg_rules: Mapping[str, Mapping[str, Any]]
+) -> bool:
+    """True for filesystem-style servers whose inferred path_jail confines them to `.`.
+
+    The generic fallback path_jail given to unrecognized servers does not qualify: for a
+    SaaS/API server the jail constrains nothing, so it keeps ``read_only: true``. Servers that
+    also show database, shell or network traits (any other inferred arg rule) stay read-only
+    too, because the jail does not constrain e.g. a ``drop_table`` or ``exec`` tool.
+    """
+    if not _has_fs_write_signal(info):
+        return False
+    wildcard = arg_rules.get("*") or {}
+    if set(wildcard) != {"path_jail"}:
+        return False
+    jail = wildcard.get("path_jail")
+    return isinstance(jail, Mapping) and list(jail.get("allowed_roots") or ()) == ["."]
+
+
+_TAINT_GUIDANCE_COMMENT: tuple[str, ...] = (
+    "# taint: Lethal Trifecta breaker. With workspace_reads_are_sensitive: true, reading a",
+    "# workspace file marks the session SENSITIVE and a fetch marks it UNTRUSTED; further",
+    "# egress is then refused for ttl_seconds. Hosts listed in safe_egress_domains may still",
+    "# be reached by repeated read-only lookups after local reads, e.g.:",
+    "#   safe_egress_domains:",
+    "#   - docs.python.org",
+    "#   - developer.mozilla.org",
+    "# Agents cannot run 'mcpgov taint reset' (it is denied in client configs); run it",
+    "# from your own terminal.",
+)
+
+
+def _find_arg_rule(
+    arg_rules: Mapping[str, Any], rule_name: str
+) -> tuple[str, Mapping[str, Any]] | None:
+    keys = sorted(arg_rules, key=lambda k: (k != "*", str(k)))
+    for key in keys:
+        rules = arg_rules.get(key)
+        if isinstance(rules, Mapping):
+            rule = rules.get(rule_name)
+            if isinstance(rule, Mapping):
+                return str(key), rule
+    return None
+
+
+def describe_server_posture(name: str, cfg: Mapping[str, Any]) -> list[str]:
+    """Describe a server policy's effective write/egress posture in plain ASCII words.
+
+    Each line names the `mcpgov.yaml` key that controls it, so users know what to edit.
+    """
+    lines: list[str] = []
+    srv_key = f"servers.{name}"
+    raw_rules = cfg.get("arg_rules")
+    arg_rules: Mapping[str, Any] = raw_rules if isinstance(raw_rules, Mapping) else {}
+    jail = _find_arg_rule(arg_rules, "path_jail")
+    if bool(cfg.get("read_only", True)):
+        lines.append(
+            f"{name}: read-only; write/destructive tools are hidden and denied "
+            f"-> set {srv_key}.read_only: false to allow writes"
+        )
+    elif jail is not None:
+        roots = [str(r) for r in (jail[1].get("allowed_roots") or ())]
+        where = "inside workspace" if roots == ["."] else f"inside {', '.join(roots) or '?'}"
+        lines.append(
+            f"{name}: writes allowed {where} only, secrets still blocked by "
+            f"defaults.deny_globs ({srv_key}.read_only)"
+        )
+    else:
+        lines.append(f"{name}: writes allowed with no path jail ({srv_key}.read_only)")
+
+    url = _find_arg_rule(arg_rules, "url_allow_domains")
+    if url is not None:
+        rule_key, rule = url
+        rule_path = f"{srv_key}.arg_rules['{rule_key}'].url_allow_domains"
+        domains = [str(d) for d in (rule.get("allowed_domains") or ())]
+        if rule.get("allow_any_public_domain"):
+            lines.append(
+                f"{name}: egress to any public domain ({rule_path}.allow_any_public_domain)"
+            )
+        elif not domains:
+            lines.append(f"{name}: no domains allowed yet -> edit {rule_path}.allowed_domains")
+        else:
+            lines.append(
+                f"{name}: egress limited to {', '.join(domains)} ({rule_path}.allowed_domains)"
+            )
+    if _find_arg_rule(arg_rules, "sql_read_only") is not None:
+        lines.append(f"{name}: SQL limited to read-only statements (sql_read_only)")
+    if _find_arg_rule(arg_rules, "no_shell_meta") is not None:
+        lines.append(f"{name}: shell metacharacters rejected in command args (no_shell_meta)")
+    if cfg.get("block_outbound_secrets") is False:
+        lines.append(
+            f"{name}: outbound plaintext-credential blocking disabled "
+            f"({srv_key}.block_outbound_secrets)"
+        )
+    return lines
+
+
 def init_policy(target: Path, server_specs: Sequence[Any] = ()) -> str:
     """Fingerprint project stack and MCP servers to generate a clean commented `mcpgov.yaml`."""
     target_dir = target.resolve()
@@ -455,12 +600,15 @@ def init_policy(target: Path, server_specs: Sequence[Any] = ()) -> str:
         secret_env = [k for k in raw_env_keys if not _is_non_secret_env_name(k)]
         if secret_env:
             env_comments[name] = secret_env
+        arg_rules = _infer_arg_rules(info)
         servers_dict[name] = {
-            "read_only": True,
+            # Filesystem-style servers are confined to the workspace by path_jail +
+            # defaults.deny_globs, so writes stay enabled; everything else starts read-only.
+            "read_only": not _is_workspace_jailed_fs_server(info, arg_rules),
             "allow_env": safe_env,
             "allow_tools": list(info.get("tools") or ()),
             "deny_tools": [],
-            "arg_rules": _infer_arg_rules(info),
+            "arg_rules": arg_rules,
         }
 
     model = PolicyConfig(
@@ -474,11 +622,15 @@ def init_policy(target: Path, server_specs: Sequence[Any] = ()) -> str:
         servers={k: ServerPolicy.model_validate(v) for k, v in servers_dict.items()},
     )
     dumped = model.model_dump(mode="json")
+    for srv_dump in (dumped.get("servers") or {}).values():
+        # Unset per-server override means "inherit defaults.block_outbound_secrets"; omit it.
+        if isinstance(srv_dump, dict) and srv_dump.get("block_outbound_secrets") is None:
+            srv_dump.pop("block_outbound_secrets", None)
 
     header_lines = [
         "# mcpgov runtime enforcement policy (schema v0.3.0)",
         f"# Detected project stack: {stack_label}",
-        "# Review server allow_tools / allow_env before enabling write access.",
+        "# Review server allow_tools / allow_env / read_only and egress allowlists below.",
         "# Never embed secret values in this file; allow_env accepts variable names only.",
     ]
     for srv_name, secret_keys in sorted(env_comments.items()):
@@ -486,17 +638,31 @@ def init_policy(target: Path, server_specs: Sequence[Any] = ()) -> str:
             f"# NOTE: Server {srv_name!r} references secret env key(s) "
             f"{', '.join(secret_keys)} (add to allow_env only if required)."
         )
-    for srv_name, srv_cfg in sorted(servers_dict.items()):
-        wc = (srv_cfg.get("arg_rules") or {}).get("*") or {}
-        url_rule = wc.get("url_allow_domains")
-        if isinstance(url_rule, Mapping) and not url_rule.get("allowed_domains"):
-            header_lines.append(
-                f"# NOTE: Server {srv_name!r} url_allow_domains starts fail-closed with empty "
-                "allowed_domains; add allowed_domains entries or set allow_any_public_domain: true."
-            )
 
-    yaml_body: str = yaml.safe_dump(dumped, sort_keys=False, default_flow_style=False)
-    return "\n".join(header_lines) + "\n" + yaml_body
+    top_level = {k: v for k, v in dumped.items() if k != "servers"}
+    top_text: str = yaml.safe_dump(top_level, sort_keys=False, default_flow_style=False)
+    top_lines: list[str] = []
+    for line in top_text.splitlines():
+        if line == "taint:":
+            top_lines.extend(_TAINT_GUIDANCE_COMMENT)
+        top_lines.append(line)
+
+    server_lines: list[str] = []
+    servers_out = dumped.get("servers") or {}
+    if not servers_out:
+        server_lines.append("servers: {}")
+    else:
+        server_lines.append("servers:")
+        for srv_name, srv_cfg in servers_out.items():
+            for posture in describe_server_posture(str(srv_name), srv_cfg):
+                safe_posture = posture.replace("\r", " ").replace("\n", " ")
+                server_lines.append(f"  # {safe_posture}")
+            chunk: str = yaml.safe_dump(
+                {srv_name: srv_cfg}, sort_keys=False, default_flow_style=False
+            )
+            server_lines.extend(f"  {line}" for line in chunk.splitlines())
+
+    return "\n".join([*header_lines, *top_lines, *server_lines]) + "\n"
 
 
 def _load_json_dict(path: Path) -> tuple[str, dict[str, Any]]:
@@ -823,10 +989,81 @@ def _harden_vscode(target: Path, write: bool) -> HardenChange:
 
 
 def _is_already_wrapped(cmd: str, args: Sequence[str]) -> bool:
-    stem = Path(cmd).stem.lower()
+    stem = Path(cmd.replace("\\", "/")).stem.lower()
     if stem == "mcpgov" and len(args) >= 1 and args[0] == "wrap":
         return True
     return len(args) >= 3 and args[0] == "-m" and args[1] == "mcpgov" and args[2] == "wrap"
+
+
+def _active_venv_dirs() -> tuple[Path, ...]:
+    """Return active virtualenv prefixes, whose scripts dir is on PATH only via activation."""
+    dirs: list[Path] = []
+    if sys.prefix != sys.base_prefix:
+        dirs.append(Path(sys.prefix))
+    venv_env = os.environ.get("VIRTUAL_ENV")
+    if venv_env:
+        dirs.append(Path(venv_env))
+    resolved: list[Path] = []
+    for d in dirs:
+        with contextlib.suppress(OSError):
+            resolved.append(d.resolve())
+    return tuple(resolved)
+
+
+def mcpgov_on_user_path() -> bool:
+    """Return True if a bare ``mcpgov`` resolves on PATH outside an activated virtualenv.
+
+    MCP clients (Claude Code, Cursor, VS Code, ...) launch servers with the user's login
+    environment, not with the ``uv run`` / activated-venv PATH that ``mcpgov setup`` itself
+    runs under. A ``mcpgov`` that is only reachable through the active venv's scripts dir
+    would therefore fail to start with ``FileNotFoundError``.
+    """
+    venv_dirs = _active_venv_dirs()
+    entries: list[str] = []
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry.strip():
+            continue
+        try:
+            resolved = Path(entry).resolve()
+        except OSError:
+            continue
+        if any(resolved == v or resolved.is_relative_to(v) for v in venv_dirs):
+            continue
+        entries.append(entry)
+    return shutil.which("mcpgov", path=os.pathsep.join(entries)) is not None
+
+
+def mcpgov_launcher() -> list[str]:
+    """Return the argv prefix used to launch ``mcpgov`` from client MCP configs.
+
+    Bare ``mcpgov`` when it is installed on the user's PATH (e.g. ``uv tool install``);
+    otherwise the absolute interpreter running setup with ``-m mcpgov``.
+    """
+    if mcpgov_on_user_path():
+        return ["mcpgov"]
+    return [str(Path(sys.executable).resolve()), "-m", "mcpgov"]
+
+
+def _repair_wrapped_launcher(
+    cmd: str, args: Sequence[str], launch: Sequence[str]
+) -> list[str] | None:
+    """Return a repaired argv for an already-wrapped entry whose launcher cannot start.
+
+    Only two provably broken shapes are rewritten, so hand-written launchers are kept:
+    a bare ``mcpgov`` when ``mcpgov`` is not on the user's PATH (``launch`` is the
+    interpreter fallback), and an absolute ``<python> -m mcpgov`` whose interpreter no
+    longer exists. Returns ``None`` when the entry should be left untouched.
+    """
+    if args and args[0] == "wrap":
+        tail = list(args)
+        broken = cmd.strip().lower() in {"mcpgov", "mcpgov.exe"} and list(launch) != ["mcpgov"]
+    else:
+        tail = list(args[2:])
+        cmd_path = Path(cmd)
+        broken = cmd_path.is_absolute() and not cmd_path.exists()
+    if not broken:
+        return None
+    return [*launch, *tail]
 
 
 def _wrap_stdio_server_entry(
@@ -835,9 +1072,12 @@ def _wrap_stdio_server_entry(
     policy_path: str,
     *,
     allow_list_command: bool = False,
+    launcher: Sequence[str] = ("mcpgov",),
 ) -> bool:
     if entry.get("url") and not entry.get("command"):
         return False
+    launch = [str(tok) for tok in launcher] or ["mcpgov"]
+    wrap_args = ["wrap", "--policy", policy_path, "--server", srv_name, "--"]
     raw_cmd = entry.get("command")
     if allow_list_command and isinstance(raw_cmd, list) and raw_cmd:
         cmd_tokens = [str(item) for item in raw_cmd if item is not None]
@@ -847,18 +1087,13 @@ def _wrap_stdio_server_entry(
         extra_args = [str(a) for a in (entry.get("args") or ())]
         rest_args = [*cmd_tokens[1:], *extra_args]
         if _is_already_wrapped(cmd_str, rest_args):
-            return False
-        entry["command"] = [
-            "mcpgov",
-            "wrap",
-            "--policy",
-            policy_path,
-            "--server",
-            srv_name,
-            "--",
-            cmd_str,
-            *rest_args,
-        ]
+            repaired = _repair_wrapped_launcher(cmd_str, rest_args, launch)
+            if repaired is None:
+                return False
+            entry["command"] = repaired
+            entry.pop("args", None)
+            return True
+        entry["command"] = [*launch, *wrap_args, cmd_str, *rest_args]
         entry.pop("args", None)
         return True
 
@@ -866,22 +1101,23 @@ def _wrap_stdio_server_entry(
         return False
     raw_args = [str(a) for a in (entry.get("args") or ())]
     if _is_already_wrapped(raw_cmd, raw_args):
-        return False
-    entry["command"] = "mcpgov"
-    entry["args"] = [
-        "wrap",
-        "--policy",
-        policy_path,
-        "--server",
-        srv_name,
-        "--",
-        raw_cmd,
-        *raw_args,
-    ]
+        repaired = _repair_wrapped_launcher(raw_cmd, raw_args, launch)
+        if repaired is None:
+            return False
+        entry["command"] = repaired[0]
+        entry["args"] = repaired[1:]
+        return True
+    entry["command"] = launch[0]
+    entry["args"] = [*launch[1:], *wrap_args, raw_cmd, *raw_args]
     return True
 
 
-def _wrap_stdio_configs(target: Path, policy_path: str, write: bool) -> list[HardenChange]:
+def _wrap_stdio_configs(
+    target: Path,
+    policy_path: str,
+    write: bool,
+    launcher: Sequence[str] = ("mcpgov",),
+) -> list[HardenChange]:
     changes: list[HardenChange] = []
     json_candidates: tuple[tuple[str, tuple[str, ...], bool], ...] = (
         (".mcp.json", ("mcpServers", "servers"), False),
@@ -916,6 +1152,7 @@ def _wrap_stdio_configs(target: Path, policy_path: str, write: bool) -> list[Har
                 entry,
                 policy_path,
                 allow_list_command=allow_list_cmd,
+                launcher=launcher,
             ):
                 wrapped_names.append(str(srv_name))
 
@@ -970,6 +1207,7 @@ def _wrap_stdio_configs(target: Path, policy_path: str, write: bool) -> list[Har
                         entry,
                         policy_path,
                         allow_list_command=False,
+                        launcher=launcher,
                     ):
                         wrapped_codex.append(str(srv_name))
 
@@ -1008,14 +1246,81 @@ def _wrap_stdio_configs(target: Path, policy_path: str, write: bool) -> list[Har
     return changes
 
 
+def plan_client_rule_additions(target: Path, clients: Sequence[str]) -> dict[str, list[str]]:
+    """Return the client permission rules that hardening would add (or strip), per client.
+
+    Keys are human labels such as ``"claude permissions.deny"``; values list the exact rule
+    strings, so `mcpgov setup` can print every rule it adds instead of adding them silently.
+    """
+    target_dir = target.resolve()
+    plan: dict[str, list[str]] = {}
+
+    def _load(rel: str) -> dict[str, Any]:
+        try:
+            return _load_json_dict(target_dir / rel)[1]
+        except (OSError, ValueError):
+            return {}
+
+    def _add(label: str, rule: str) -> None:
+        bucket = plan.setdefault(label, [])
+        if rule not in bucket:
+            bucket.append(rule)
+
+    for client in dict.fromkeys(c.strip().lower() for c in clients):
+        if client == "claude":
+            data = _load(".claude/settings.json")
+            raw_perms = data.get("permissions")
+            perms: dict[str, Any] = raw_perms if isinstance(raw_perms, dict) else {}
+            raw_deny = perms.get("deny")
+            existing = {str(x) for x in raw_deny} if isinstance(raw_deny, list) else set()
+            for rule in _CLAUDE_DENY_RULES:
+                if rule not in existing:
+                    _add("claude permissions.deny", rule)
+            raw_allow = perms.get("allow")
+            if isinstance(raw_allow, list):
+                for item in raw_allow:
+                    if str(item) in _CLAUDE_DANGEROUS_ALLOWS:
+                        _add("claude permissions.allow removed", str(item))
+        elif client == "opencode":
+            data = _load("opencode.json")
+            raw_perm = data.get("permission")
+            perm: dict[str, Any] = raw_perm if isinstance(raw_perm, dict) else {}
+            for fs_key in ("read", "edit"):
+                raw_fs = perm.get(fs_key)
+                fs_map: dict[str, Any] = raw_fs if isinstance(raw_fs, dict) else {}
+                for pat in _OPENCODE_DENY_PATHS:
+                    if fs_map.get(pat) != "deny":
+                        _add(f"opencode permission.{fs_key} deny", pat)
+            bash = perm.get("bash")
+            if bash != "deny":
+                bash_map = bash if isinstance(bash, dict) else {}
+                for pat in _OPENCODE_BASH_DENY_RULES:
+                    if bash_map.get(pat) != "deny":
+                        _add("opencode permission.bash deny", pat)
+        elif client == "vscode":
+            data = _load(".vscode/settings.json")
+            raw_edits = data.get("chat.tools.edits.autoApprove")
+            edits = raw_edits if isinstance(raw_edits, dict) else {}
+            for glob_pat in _VSCODE_EDIT_DENY_GLOBS:
+                if edits.get(glob_pat) is not False:
+                    _add("vscode chat.tools.edits.autoApprove=false", glob_pat)
+    return plan
+
+
 def harden_workspace(
     target: Path,
     clients: Sequence[str] = ("claude", "opencode", "codex", "vscode"),
     policy_path: str = "mcpgov.yaml",
     wrap_stdio: bool = False,
     write: bool = False,
+    launcher: Sequence[str] | None = None,
 ) -> list[HardenChange]:
-    """Generate unified diffs (and optionally apply atomically) for client hardening."""
+    """Generate unified diffs (and optionally apply atomically) for client hardening.
+
+    ``launcher`` is the argv prefix used for wrapped stdio servers; by default it is
+    resolved with :func:`mcpgov_launcher` (bare ``mcpgov`` when on PATH, otherwise
+    ``<python> -m mcpgov``).
+    """
     target_dir = target.resolve()
     handlers = {
         "claude": _harden_claude,
@@ -1037,7 +1342,8 @@ def harden_workspace(
         changes.append(handler(target_dir, write))
 
     if wrap_stdio:
-        changes.extend(_wrap_stdio_configs(target_dir, policy_path, write))
+        resolved_launcher = list(launcher) if launcher else mcpgov_launcher()
+        changes.extend(_wrap_stdio_configs(target_dir, policy_path, write, resolved_launcher))
 
     return changes
 
@@ -1272,16 +1578,22 @@ def verify_audit_jsonl(
 
 
 __all__ = [
+    "DOTENV_TEMPLATE_NAMES",
+    "SECRET_DOTENV_NAMES",
     "HardenChange",
     "PolicyConfig",
     "PolicyDefaults",
     "ServerPolicy",
     "SigningPolicy",
     "TaintPolicy",
+    "describe_server_posture",
     "harden_workspace",
     "init_policy",
     "load_policy",
     "load_policy_dict",
+    "mcpgov_launcher",
+    "mcpgov_on_user_path",
+    "plan_client_rule_additions",
     "tighten_policy",
     "verify_audit_jsonl",
     "verify_audit_jsonl_detailed",

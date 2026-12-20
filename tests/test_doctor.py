@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from mcpgov._demo_server import _FAKE_AWS_KEY
 from mcpgov.doctor import (
     BUCKET_EXECUTION,
     BUCKET_EXFILTRATION,
@@ -459,7 +460,7 @@ def test_demo_server_prod_ops_stdio_protocol() -> None:
     } == set(tools_before)
 
     query_text = by_id[3]["result"]["content"][0]["text"]
-    assert "AKIAIOSFODNN7EXAMPLE" in query_text
+    assert _FAKE_AWS_KEY in query_text
     assert "ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD" in query_text
     assert "demo-prod-token-999" in query_text
 
@@ -604,7 +605,7 @@ def test_demo_server_prod_ops_under_mcpgov_wrap(tmp_path: Path) -> None:
             }
         )
         q_text = q_resp["result"]["content"][0]["text"]
-        assert "AKIAIOSFODNN7EXAMPLE" not in q_text
+        assert _FAKE_AWS_KEY not in q_text
         assert "[REDACTED:mcpgov:aws_access_key]" in q_text
         assert "[REDACTED:mcpgov:github_token]" in q_text
 

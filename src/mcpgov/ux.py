@@ -33,7 +33,14 @@ from mcpgov.lock import (
     write_lockfile,
 )
 from mcpgov.models import McpServerSpec, TransportKind
-from mcpgov.policy import harden_workspace, init_policy, verify_audit_jsonl
+from mcpgov.policy import (
+    describe_server_posture,
+    harden_workspace,
+    init_policy,
+    mcpgov_launcher,
+    plan_client_rule_additions,
+    verify_audit_jsonl,
+)
 from mcpgov.vault import (
     OPAQUE_DENY_MESSAGE,
     generate_env_key,
@@ -90,6 +97,10 @@ class SetupReport:
     lockfile_written: bool
     policy_path: str
     warnings: tuple[str, ...]
+    server_posture: tuple[str, ...] = ()
+    client_rules_added: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    notes: tuple[str, ...] = ()
+    launcher: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this report into a JSON-compatible dictionary."""
@@ -109,6 +120,10 @@ class SetupReport:
             "lockfile_written": self.lockfile_written,
             "policy_path": self.policy_path,
             "warnings": list(self.warnings),
+            "server_posture": list(self.server_posture),
+            "client_rules_added": {label: list(rules) for label, rules in self.client_rules_added},
+            "notes": list(self.notes),
+            "launcher": list(self.launcher),
         }
 
 
@@ -419,14 +434,17 @@ def run_setup(
     # 1. Policy file (mcpgov.yaml): create if missing, preserve unless force=True
     policy_file = base_dir / "mcpgov.yaml"
     policy_existed = policy_file.is_file()
+    effective_policy_text: str | None = None
     if not policy_existed:
         policy_text = init_policy(base_dir, ext_before.servers)
+        effective_policy_text = policy_text
         if not dry_run:
             _atomic_write_text(policy_file, policy_text)
         _record_unique(created_files, "mcpgov.yaml")
     elif force:
         old_policy = policy_file.read_text(encoding="utf-8")
         policy_text = init_policy(base_dir, ext_before.servers)
+        effective_policy_text = policy_text
         if old_policy != policy_text:
             if not dry_run:
                 _atomic_write_text(policy_file, policy_text)
@@ -451,14 +469,18 @@ def run_setup(
     )
     existed_before = {rel: (base_dir / rel).exists() for rel in known_harden_rels}
 
+    rule_plan = plan_client_rule_additions(base_dir, applied_clients)
+    launcher = mcpgov_launcher() if wrap_stdio else ["mcpgov"]
     harden_changes = harden_workspace(
         base_dir,
         clients=applied_clients,
         policy_path="mcpgov.yaml",
         wrap_stdio=wrap_stdio,
         write=not dry_run,
+        launcher=launcher,
     )
     any_harden_changed = False
+    any_wrap_changed = False
     for change in harden_changes:
         try:
             rel = change.path.resolve().relative_to(base_dir).as_posix()
@@ -466,6 +488,8 @@ def run_setup(
             rel = change.path.as_posix()
         if change.changed:
             any_harden_changed = True
+            if change.client == "mcp-wrap":
+                any_wrap_changed = True
             if existed_before.get(rel, False):
                 _record_unique(updated_files, rel)
             else:
@@ -555,6 +579,26 @@ def run_setup(
             f"Existing mcpgov.lock.json is {before.lockfile_status} and will be rebuilt "
             "when setup runs without --dry-run."
         )
+    if any_wrap_changed and launcher != ["mcpgov"]:
+        warnings.append(
+            "'mcpgov' is not on your PATH outside this virtualenv, so wrapped MCP servers "
+            f"launch via '{launcher[0]} -m mcpgov wrap ...' (an absolute, machine-specific "
+            "path). For a portable config install it with 'uv tool install <mcpgov source>' "
+            "(or pipx), then set each wrapped server's command back to 'mcpgov'."
+        )
+
+    if effective_policy_text is None and policy_file.is_file():
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            effective_policy_text = policy_file.read_text(encoding="utf-8")
+    server_posture = _summarize_policy_posture(effective_policy_text)
+    notes: list[str] = []
+    if server_posture:
+        notes.append(
+            "Taint breaker: after a session reads workspace files and fetches web content, "
+            "further egress is refused for taint.ttl_seconds unless the host is listed in "
+            "taint.safe_egress_domains (mcpgov.yaml). The agent cannot run 'mcpgov taint "
+            "reset' itself (denied in client configs); run it from your own terminal."
+        )
 
     return SetupReport(
         target=str(target_path),
@@ -572,13 +616,57 @@ def run_setup(
         lockfile_written=lockfile_written,
         policy_path=str(policy_file),
         warnings=tuple(warnings),
+        server_posture=tuple(server_posture),
+        client_rules_added=tuple(
+            (label, tuple(rules)) for label, rules in rule_plan.items() if rules
+        ),
+        notes=tuple(notes),
+        launcher=tuple(launcher) if wrap_stdio else (),
     )
+
+
+def _summarize_policy_posture(policy_text: str | None) -> list[str]:
+    if not policy_text:
+        return []
+    try:
+        loaded = yaml.safe_load(policy_text)
+    except yaml.YAMLError:
+        return []
+    servers = loaded.get("servers") if isinstance(loaded, Mapping) else None
+    if not isinstance(servers, Mapping):
+        return []
+    lines: list[str] = []
+    for name in sorted(servers, key=str):
+        cfg = servers[name]
+        if isinstance(cfg, Mapping):
+            lines.extend(describe_server_posture(str(name), cfg))
+    return lines
 
 
 def _format_score_pair(score: int | None, grade: str) -> str:
     if score is None:
         return f"N/A ({grade})"
     return f"{score}/100 (Grade {grade})"
+
+
+def _pack_items(
+    first_prefix: str, next_prefix: str, items: Sequence[str], width: int = 100
+) -> list[str]:
+    """Greedily pack comma-separated items into lines without ever splitting an item."""
+    out: list[str] = []
+    current = first_prefix
+    has_item = False
+    for idx, item in enumerate(items):
+        token = item + ("," if idx < len(items) - 1 else "")
+        candidate = f"{current} {token}" if has_item else current + token
+        if has_item and len(candidate) > width:
+            out.append(current)
+            current = next_prefix + token
+        else:
+            current = candidate
+        has_item = True
+    out.append(current)
+    return out
 
 
 def format_setup_text(report: SetupReport) -> str:
@@ -610,6 +698,22 @@ def format_setup_text(report: SetupReport) -> str:
         lines.append(f"Preserved ({len(report.preserved_files)}):")
         for rel in report.preserved_files:
             lines.append(f"  = {rel}")
+
+    if report.server_posture:
+        lines.append("Server posture (edit mcpgov.yaml to change):")
+        for posture in report.server_posture:
+            lines.append(f"  - {posture}")
+
+    if report.client_rules_added:
+        verb = "Would add" if report.dry_run else "Added"
+        lines.append(f"Client rules {verb.lower()}:")
+        for label, rules in report.client_rules_added:
+            lines.extend(_pack_items(f"  {label} (+{len(rules)}): ", "      ", rules))
+
+    if report.notes:
+        lines.append("Notes:")
+        for note in report.notes:
+            lines.append(f"  * {note}")
 
     if report.warnings:
         lines.append("Warnings:")

@@ -16,6 +16,7 @@ import yaml  # type: ignore[import-untyped]
 
 import mcpgov
 from mcpgov.cli import _resolve_contained_artifact, main
+from mcpgov.policy import _is_already_wrapped
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MOCK_SERVER_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "mock_mcp_server.py"
@@ -46,11 +47,11 @@ def _make_mock_workspace(tmp_path: Path) -> Path:
 
 
 def test_version_is_0_4_0(capsys: pytest.CaptureFixture[str]) -> None:
-    assert mcpgov.__version__ == "0.4.1"
+    assert mcpgov.__version__ == "0.4.2"
     with pytest.raises(SystemExit) as exc_info:
         main(["--version"])
     assert exc_info.value.code == 0
-    assert "mcpgov 0.4.1" in capsys.readouterr().out
+    assert "mcpgov 0.4.2" in capsys.readouterr().out
 
 
 def test_audit_v02_wired_extended_inputs_and_flag_aliases(
@@ -95,7 +96,7 @@ def test_audit_v02_wired_extended_inputs_and_flag_aliases(
     assert "Client profiles: 1" in out
 
     bundle = json.loads((out_dir / "bundle.json").read_text(encoding="utf-8"))
-    assert bundle["tool_version"] == "0.4.1"
+    assert bundle["tool_version"] == "0.4.2"
     assert bundle["generated_at"] == "2026-03-01T00:00:00Z"
     assert len(bundle["client_profiles"]) == 1
     rule_ids = {f["rule_id"] for f in bundle["findings"]}
@@ -410,8 +411,11 @@ def test_init_policy_force_and_harden_dry_run_vs_write(
     assert (ws / ".vscode" / "settings.json").is_file()
 
     mcp_cfg = json.loads((ws / ".mcp.json").read_text(encoding="utf-8"))
-    assert mcp_cfg["mcpServers"]["mock"]["command"] == "mcpgov"
-    assert mcp_cfg["mcpServers"]["mock"]["args"][:5] == [
+    mock_entry = mcp_cfg["mcpServers"]["mock"]
+    # Launcher is bare `mcpgov` when on PATH, else `<python> -m mcpgov` (venv-only installs).
+    assert _is_already_wrapped(mock_entry["command"], mock_entry["args"])
+    wrap_args = mock_entry["args"][mock_entry["args"].index("wrap") :]
+    assert wrap_args[:5] == [
         "wrap",
         "--policy",
         "mcpgov.yaml",

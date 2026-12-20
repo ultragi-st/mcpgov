@@ -191,7 +191,11 @@ def test_harden_workspace_dry_run_then_write_all_clients(tmp_path: Path) -> None
     assert all(not c.changed and c.diff == "" for c in second_run)
 
 
-def test_harden_workspace_wrap_stdio_is_idempotent(tmp_path: Path) -> None:
+def test_harden_workspace_wrap_stdio_is_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Pin the bare `mcpgov` launcher (as when installed via `uv tool install`).
+    monkeypatch.setattr("mcpgov.policy.mcpgov_on_user_path", lambda: True)
     (tmp_path / ".mcp.json").write_text(
         json.dumps(
             {
@@ -574,8 +578,11 @@ def test_harden_codex_full_auto_and_modern_permissions_no_legacy_conflict(tmp_pa
     assert all(not c.changed for c in second)
 
 
-def test_wrap_stdio_configs_covers_all_client_config_formats(tmp_path: Path) -> None:
+def test_wrap_stdio_configs_covers_all_client_config_formats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """B[P2-1]: Wrap stdio servers in mcp.json, .roo, .gemini, opencode.json, and .codex."""
+    monkeypatch.setattr("mcpgov.policy.mcpgov_on_user_path", lambda: True)
     (tmp_path / "mcp.json").write_text(
         json.dumps({"mcpServers": {"root_srv": {"command": "python", "args": ["a.py"]}}}),
         encoding="utf-8",

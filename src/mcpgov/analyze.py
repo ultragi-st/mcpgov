@@ -8,6 +8,8 @@ import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from types import MappingProxyType
+from typing import Any
 from urllib.parse import urlparse
 
 from mcpgov.ingest import IngestParseError, discover_skill_bundles
@@ -813,11 +815,15 @@ def _evaluate_supply_chain_and_config(
             Finding(
                 finding_id=_make_finding_id("MCP-SC-002", art_path),
                 rule_id="MCP-SC-002",
-                title="Missing dependency lockfile for MCP server provenance",
+                title=(
+                    "Missing dependency lockfile (uv.lock, poetry.lock, package-lock.json, "
+                    "pnpm-lock.yaml or hashed requirements.txt) for MCP server provenance"
+                ),
                 description=(
-                    f"Discovered {len(active_servers)} active MCP server(s) without any lockfile "
-                    "artifact (e.g. uv.lock, package-lock.json, pnpm-lock.yaml, requirements.txt) "
-                    "to pin transitive dependencies."
+                    f"Discovered {len(active_servers)} active MCP server(s) but no package-manager "
+                    "dependency lockfile (uv.lock, poetry.lock, package-lock.json, pnpm-lock.yaml, "
+                    "or requirements.txt with --hash pins) to pin transitive dependencies. This is "
+                    "separate from mcpgov.lock.json, which pins MCP server/tool definitions."
                 ),
                 severity=Severity.MEDIUM,
                 artifact_path=art_path,
@@ -1247,6 +1253,126 @@ def _evaluate_parse_errors(
 # ---------------------------------------------------------------------------
 
 
+def _parse_mcpgov_wrap_argv(server: McpServerSpec) -> tuple[str, str] | None:
+    """Return ``(policy_path, server_name)`` when ``server`` launches through ``mcpgov wrap``.
+
+    Recognizes ``mcpgov wrap ...``, ``/abs/mcpgov(.exe) wrap ...`` and
+    ``<python> -m mcpgov wrap ...``. Returns ``None`` for any other launcher.
+    """
+    if not server.command:
+        return None
+    argv = [server.command, *server.args]
+    wrap_idx: int | None = None
+    cmd_base = _command_basename(server.command)
+    if cmd_base == "mcpgov" and len(argv) > 1 and argv[1] == "wrap":
+        wrap_idx = 1
+    elif len(argv) > 3 and argv[1] == "-m" and argv[2] == "mcpgov" and argv[3] == "wrap":
+        wrap_idx = 3
+    if wrap_idx is None:
+        return None
+    policy_path = "mcpgov.yaml"
+    srv_name = server.name
+    idx = wrap_idx + 1
+    while idx < len(argv) and argv[idx] != "--":
+        tok = argv[idx]
+        if tok in {"--policy", "--server"} and idx + 1 < len(argv):
+            if tok == "--policy":
+                policy_path = argv[idx + 1]
+            else:
+                srv_name = argv[idx + 1]
+            idx += 2
+            continue
+        if tok.startswith("--policy="):
+            policy_path = tok.split("=", 1)[1]
+        elif tok.startswith("--server="):
+            srv_name = tok.split("=", 1)[1]
+        idx += 1
+    return policy_path, srv_name
+
+
+def _apply_mcpgov_runtime_controls(
+    servers: Sequence[McpServerSpec],
+    target_root: Path | None,
+) -> tuple[McpServerSpec, ...]:
+    """Credit runtime controls enforced by ``mcpgov wrap`` with a valid workspace policy.
+
+    Only servers whose config launches them through ``mcpgov wrap`` and whose referenced
+    ``mcpgov.yaml`` lies inside ``target_root`` and validates are credited:
+
+    * ``path_jail`` arg rule  -> ``fs_root_restricted`` (writes confined to the jail roots)
+    * ``audit_log`` set       -> ``Capability.AUDIT_LOG`` (hash-chained audit records)
+    * ``read_only: true``     -> ``FS_WRITE`` dropped, destructive tools hidden and denied
+
+    Unwrapped servers are returned unchanged, so their findings are never suppressed.
+    """
+    if target_root is None:
+        return tuple(servers)
+    root_dir = (target_root.parent if target_root.is_file() else target_root).resolve()
+    policy_cache: dict[Path, Any] = {}
+
+    def _load(policy_rel: str) -> Any:
+        try:
+            raw_path = Path(policy_rel)
+            candidate = (raw_path if raw_path.is_absolute() else root_dir / raw_path).resolve()
+        except (OSError, ValueError):
+            return None
+        if not candidate.is_relative_to(root_dir):
+            return None
+        if candidate not in policy_cache:
+            policy_cache[candidate] = None
+            if candidate.is_file():
+                # lazy: policy imports wrap/vault. Mirror doctor's "policy=ok" check: the raw
+                # YAML must validate strictly AND load in the runtime enforcer.
+                import yaml  # type: ignore[import-untyped]
+
+                from mcpgov.policy import PolicyConfig, load_policy_dict
+
+                try:
+                    raw = yaml.safe_load(candidate.read_text(encoding="utf-8"))
+                    validated = PolicyConfig.model_validate({} if raw is None else raw)
+                    load_policy_dict(candidate)
+                    policy_cache[candidate] = validated
+                except Exception:  # any invalid policy earns no credit
+                    policy_cache[candidate] = None
+        return policy_cache[candidate]
+
+    credited: list[McpServerSpec] = []
+    for server in servers:
+        parsed = None if _is_disabled_server(server) else _parse_mcpgov_wrap_argv(server)
+        policy = _load(parsed[0]) if parsed is not None else None
+        if parsed is None or policy is None:
+            credited.append(server)
+            continue
+        srv_policy = policy.servers.get(parsed[1])
+        caps = set(server.capabilities)
+        meta = dict(server.metadata)
+        meta["mcpgov_wrapped"] = "true"
+        if policy.audit_log:
+            caps.add(Capability.AUDIT_LOG)
+        if srv_policy is not None:
+            has_jail = any(
+                isinstance(rules, Mapping)
+                and isinstance(rules.get("path_jail"), Mapping)
+                and bool(rules["path_jail"].get("allowed_roots"))
+                for rules in srv_policy.arg_rules.values()
+            )
+            if has_jail:
+                meta["fs_root_restricted"] = "true"
+                meta["mcpgov_path_jail"] = "true"
+            read_only = srv_policy.read_only
+        else:
+            read_only = True  # wrap applies read_only=true to servers absent from the policy
+        if read_only:
+            caps.discard(Capability.FS_WRITE)
+            meta["mcpgov_read_only"] = "true"
+        credited.append(
+            server.model_copy(
+                update={"capabilities": frozenset(caps), "metadata": MappingProxyType(meta)}
+            )
+        )
+    return tuple(credited)
+
+
 def _evaluate_ast_and_permissions(
     servers: Sequence[McpServerSpec],
     artifact_index: dict[str, tuple[str, ...]],
@@ -1377,6 +1503,9 @@ def _evaluate_ast_and_permissions(
 
         # MCP-PERM-001: Destructive tools or capabilities lacking HITL approval
         destructive_tools = sorted(t for t in server.tools if _is_destructive_tool_name(t))
+        if server.metadata.get("mcpgov_read_only") == "true":
+            # mcpgov wrap read_only=true hides and denies destructive tools at runtime.
+            destructive_tools = []
         destructive_caps = server.capabilities & _DESTRUCTIVE_CAPABILITIES
         if not has_hitl and (destructive_caps or destructive_tools):
             severity = (
@@ -1384,6 +1513,24 @@ def _evaluate_ast_and_permissions(
                 if (Capability.EXEC_SHELL in destructive_caps and destructive_tools)
                 else Severity.HIGH
             )
+            remediation = (
+                "Require explicit human-in-the-loop confirmation before invoking "
+                "destructive, state-mutating, or shell-executing tools via native client "
+                "`permissions.ask`/`permissions.deny` rules or "
+                "`mcpgov wrap --policy mcpgov.yaml`."
+            )
+            jail_note = ""
+            if server.metadata.get("mcpgov_path_jail") == "true" and not (
+                destructive_caps & {Capability.EXEC_SHELL, Capability.DB_ACCESS}
+            ):
+                severity = Severity.MEDIUM
+                jail_note = " Writes are confined to the workspace by the mcpgov path_jail."
+                remediation = (
+                    f"Writes already run inside the mcpgov path_jail. To require approval, set "
+                    f"`servers.{server.name}.read_only: true` (or list write tools in "
+                    f"`servers.{server.name}.deny_tools`) in mcpgov.yaml, or add client "
+                    "`permissions.ask` rules for this server's write tools."
+                )
             detail_parts: list[str] = []
             if destructive_caps:
                 detail_parts.append(
@@ -1399,6 +1546,7 @@ def _evaluate_ast_and_permissions(
                     description=(
                         f"Server '{server.name}' exposes destructive operations "
                         f"({'; '.join(detail_parts)}) without a human-in-the-loop approval gate."
+                        f"{jail_note}"
                     ),
                     severity=severity,
                     artifact_path=art_path,
@@ -1412,12 +1560,7 @@ def _evaluate_ast_and_permissions(
                         "NIST-AI-600-1-GV-1.4",
                     ),
                     evidence_digests=digests,
-                    remediation=(
-                        "Require explicit human-in-the-loop confirmation before invoking "
-                        "destructive, state-mutating, or shell-executing tools via native client "
-                        "`permissions.ask`/`permissions.deny` rules or "
-                        "`mcpgov wrap --policy mcpgov.yaml`."
-                    ),
+                    remediation=remediation,
                 )
             )
 
@@ -3177,7 +3320,11 @@ def analyze_bundle(
         )
     )
     findings.extend(_evaluate_parse_errors(ordered_parse_errors, artifact_index))
-    findings.extend(_evaluate_ast_and_permissions(ordered_servers, artifact_index))
+    findings.extend(
+        _evaluate_ast_and_permissions(
+            _apply_mcpgov_runtime_controls(ordered_servers, target_root), artifact_index
+        )
+    )
     findings.extend(_evaluate_client_profiles(ordered_profiles, artifact_index))
     findings.extend(_evaluate_instruction_hints(ordered_hints, artifact_index))
     findings.extend(
