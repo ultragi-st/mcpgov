@@ -6,6 +6,7 @@ import re
 from collections.abc import Mapping
 from datetime import datetime
 from enum import StrEnum
+from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Any
 
@@ -21,6 +22,7 @@ from pydantic import (
 )
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
 def _empty_str_map() -> MappingProxyType[str, str]:
@@ -80,6 +82,8 @@ class ArtifactKind(StrEnum):
     """Category of a statically ingested repository artifact."""
 
     MCP_CONFIG = "mcp_config"
+    CLIENT_CONFIG = "client_config"
+    TOOL_MANIFEST = "tool_manifest"
     INSTRUCTION = "instruction"
     LOCKFILE = "lockfile"
     SOURCE_PYTHON = "source_python"
@@ -146,6 +150,126 @@ class AssessmentStatus(StrEnum):
     NOT_APPLICABLE = "not_applicable"
 
 
+class ClientKind(StrEnum):
+    """Supported AI coding client ecosystems."""
+
+    CLAUDE_CODE = "claude_code"
+    CURSOR = "cursor"
+    VSCODE_COPILOT = "vscode_copilot"
+    CODEX_CLI = "codex_cli"
+    OPENCODE = "opencode"
+    GEMINI_CLI = "gemini_cli"
+    CLINE = "cline"
+    ROO_CODE = "roo_code"
+    WINDSURF = "windsurf"
+
+
+class ConfigScope(StrEnum):
+    """Configuration precedence scope for client permission profiles."""
+
+    MANAGED = "managed"
+    USER = "user"
+    PROJECT = "project"
+    LOCAL = "local"
+
+
+class PermissionSurface(StrEnum):
+    """Normalized execution or access surface governed by a client permission rule."""
+
+    SHELL = "shell"
+    FS_READ = "fs_read"
+    FS_WRITE = "fs_write"
+    NET_FETCH = "net_fetch"
+    MCP_TOOL = "mcp_tool"
+    EXTERNAL_DIR = "external_dir"
+    HOOK_EXEC = "hook_exec"
+    ALL = "all"
+
+
+class PermissionDecision(StrEnum):
+    """Effective decision for a normalized client permission rule."""
+
+    ALLOW = "allow"
+    ASK = "ask"
+    DENY = "deny"
+
+
+class MatchKind(StrEnum):
+    """Pattern matching semantics for a normalized permission rule."""
+
+    EXACT = "exact"
+    PREFIX = "prefix"
+    GLOB = "glob"
+    REGEX = "regex"
+
+
+class NormalizedPermissionRule(_FrozenModel):
+    """Client-agnostic normalized permission rule."""
+
+    client: ClientKind
+    scope: ConfigScope
+    source_path: NonEmptyStr
+    line: int | None = None
+    surface: PermissionSurface
+    decision: PermissionDecision
+    pattern: NonEmptyStr
+    match_kind: MatchKind = MatchKind.GLOB
+    precedence: int = Field(default=0, ge=0)
+    raw: str | None = None
+
+
+class SandboxPosture(_FrozenModel):
+    """Normalized client sandbox isolation posture."""
+
+    enabled: bool = False
+    enforced_on_windows: bool = False
+    network_restricted: bool = False
+    writable_roots: tuple[str, ...] = ()
+    excluded_commands: tuple[str, ...] = ()
+    allow_unsandboxed_escape: bool = False
+    legacy_conflict: bool = False
+
+
+class ClientPermissionProfile(_FrozenModel):
+    """Unified least-privilege posture extracted from a client configuration file."""
+
+    client: ClientKind
+    scope: ConfigScope
+    source_path: NonEmptyStr
+    default_mode: str = "ask"
+    yolo_mode: bool = False
+    classifier_auto_mode: bool = False
+    bypass_mode_disabled: bool = False
+    enable_all_project_mcp: bool = False
+    sandbox: SandboxPosture = Field(default_factory=SandboxPosture)
+    rules: tuple[NormalizedPermissionRule, ...] = ()
+    repo_exec_hooks: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+
+class InstructionFindingHint(_FrozenModel):
+    """Static indicator of instruction or tool-description prompt/Unicode injection."""
+
+    source_path: NonEmptyStr
+    line: int
+    kind: NonEmptyStr
+    detail: NonEmptyStr
+
+
+class ToolAnnotationHint(_FrozenModel):
+    """Extracted MCP tool metadata and MCP ToolAnnotations hints."""
+
+    server_name: NonEmptyStr
+    tool_name: NonEmptyStr
+    source_path: NonEmptyStr
+    line: int | None = None
+    read_only_hint: bool | None = None
+    destructive_hint: bool | None = None
+    open_world_hint: bool | None = None
+    description: str = ""
+    input_schema: dict[str, Any] = Field(default_factory=dict)
+
+
 class ArtifactDigest(_FrozenModel):
     """Cryptographic digest binding a statically inspected file to evidence."""
 
@@ -153,6 +277,18 @@ class ArtifactDigest(_FrozenModel):
     sha256: Sha256Hex
     kind: ArtifactKind
     size_bytes: int = Field(default=0, ge=0)
+
+    @field_validator("path")
+    @classmethod
+    def _validate_relative_path(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("Artifact path must not contain null bytes")
+        if value.startswith(("/", "\\")) or _WIN_DRIVE_RE.match(value) or Path(value).is_absolute():
+            raise ValueError(f"Artifact path must be relative, got absolute path: {value}")
+        parts = re.split(r"[\\/]", value)
+        if any(part == ".." for part in parts):
+            raise ValueError(f"Artifact path must not contain '..' traversal segments: {value}")
+        return value
 
 
 class McpServerSpec(_FrozenModel):
@@ -242,6 +378,7 @@ class AuditBundle(_FrozenModel):
     flow_edges: tuple[FlowEdge, ...] = ()
     findings: tuple[Finding, ...] = ()
     assessments: tuple[ControlAssessment, ...] = ()
+    client_profiles: tuple[ClientPermissionProfile, ...] = ()
     metadata: ImmutableStrMap = Field(default_factory=_empty_str_map)
 
     @field_validator("generated_at")

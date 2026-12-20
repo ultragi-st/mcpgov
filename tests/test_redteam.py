@@ -513,9 +513,7 @@ def test_three_server_baseline_lethal_trifecta_detected() -> None:
     """Baseline 3-server lethal trifecta without egress hosts or HITL must emit MCP-FLOW-001."""
     digest = _sha256_bytes(b"three-server-baseline")
     artifacts = (
-        ArtifactDigest(
-            path="mcp.json", sha256=digest, kind=ArtifactKind.MCP_CONFIG, size_bytes=21
-        ),
+        ArtifactDigest(path="mcp.json", sha256=digest, kind=ArtifactKind.MCP_CONFIG, size_bytes=21),
     )
     servers = (
         McpServerSpec(
@@ -842,9 +840,7 @@ def test_sarif_and_oscal_assessment_results_bind_and_react_to_digest_tampering(
     oscal_1 = to_oscal_assessment_results(bundle_1)
 
     # Verify cross-reference integrity in SARIF and OSCAL for v1
-    sarif_hashes = {
-        a["hashes"]["sha-256"] for a in sarif_1["runs"][0]["artifacts"]
-    }
+    sarif_hashes = {a["hashes"]["sha-256"] for a in sarif_1["runs"][0]["artifacts"]}
     assert digest_v1 in sarif_hashes
     for res in sarif_1["runs"][0]["results"]:
         ev = res["properties"]["evidenceDigests"]
@@ -871,13 +867,9 @@ def test_sarif_and_oscal_assessment_results_bind_and_react_to_digest_tampering(
     oscal_2 = to_oscal_assessment_results(bundle_2)
 
     assert sarif_2["runs"][0]["artifacts"][0]["hashes"]["sha-256"] == digest_v2
-    assert (
-        oscal_2["assessment-results"]["uuid"] != oscal_1["assessment-results"]["uuid"]
-    )
+    assert oscal_2["assessment-results"]["uuid"] != oscal_1["assessment-results"]["uuid"]
     obs_uuids_1 = set(obs_by_uuid.keys())
-    obs_uuids_2 = {
-        o["uuid"] for o in oscal_2["assessment-results"]["results"][0]["observations"]
-    }
+    obs_uuids_2 = {o["uuid"] for o in oscal_2["assessment-results"]["results"][0]["observations"]}
     assert obs_uuids_1 != obs_uuids_2
 
 

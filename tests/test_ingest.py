@@ -213,7 +213,7 @@ def test_python_ast_extractor_zero_execution_and_sinks(tmp_path: Path) -> None:
     server_py = tmp_path / "src" / "server.py"
     server_py.parent.mkdir(parents=True)
     server_py.write_text(
-        '''
+        """
 import logging
 import os
 import sqlite3
@@ -243,7 +243,7 @@ def fetch_and_run(cmd: str) -> str:
 @mcp.tool(name="custom_eval")
 def dangerous_eval(expr: str) -> object:
     return eval(expr)
-''',
+""",
         encoding="utf-8",
     )
 

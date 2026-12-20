@@ -11,15 +11,24 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
+from mcpgov.clients import is_client_config_path, parse_client_permission_profile
+from mcpgov.jsonc import loads_jsonc
 from mcpgov.models import (
     ArtifactDigest,
     ArtifactKind,
     Capability,
+    ClientPermissionProfile,
+    InstructionFindingHint,
     McpServerSpec,
+    ToolAnnotationHint,
     TransportKind,
 )
+
+_MAX_SCAN_BYTES: int = 2 * 1024 * 1024
+_HASH_CHUNK_BYTES: int = 64 * 1024
+_MAX_AST_RESOLVE_DEPTH: int = 32
 
 _SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -49,26 +58,64 @@ _MCP_CONFIG_NAMES: frozenset[str] = frozenset(
         "claude_desktop_config.json",
         "codex.toml",
         "opencode.json",
+        "opencode.jsonc",
+        "mcp_config.json",
+        "cline_mcp_settings.json",
     }
 )
 
 _MCP_CONFIG_REL_SUFFIXES: tuple[str, ...] = (
     ".cursor/mcp.json",
     ".vscode/mcp.json",
+    ".codex/config.toml",
+    ".codeium/windsurf/mcp_config.json",
+    ".cline/cline_mcp_settings.json",
+    ".roo/mcp.json",
+    ".github/copilot-mcp.json",
+)
+
+_CLIENT_CONFIG_NAMES: frozenset[str] = frozenset({"managed-settings.json"})
+
+_CLIENT_CONFIG_REL_SUFFIXES: tuple[str, ...] = (
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".claude/managed-settings.json",
+    ".cursor/permissions.json",
+    ".cursor/cli.json",
+    ".cursor/cli-config.json",
+    ".vscode/settings.json",
+    ".gemini/settings.json",
+    ".zed/settings.json",
+)
+
+_MCP_CAPABLE_CLIENT_SUFFIXES: tuple[str, ...] = (
+    ".gemini/settings.json",
+    ".zed/settings.json",
 )
 
 _INSTRUCTION_NAMES: frozenset[str] = frozenset(
     {
-        "CLAUDE.md",
-        "AGENTS.md",
-        "SKILL.md",
+        "claude.md",
+        "agents.md",
+        "skill.md",
+        ".cursorrules",
     }
 )
+
+_INSTRUCTION_REL_SUFFIXES: tuple[str, ...] = (".github/copilot-instructions.md",)
 
 _LOCKFILE_NAMES: frozenset[str] = frozenset(
     {
         "uv.lock",
         "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+        "poetry.lock",
+        "pipfile.lock",
+        "cargo.lock",
+        "go.sum",
         "requirements.txt",
     }
 )
@@ -82,22 +129,133 @@ _SECRET_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 
-_SECRET_FLAG_RE = re.compile(
-    r"^(--?(?:api[-_]?key|token|secret|password|passwd|auth|bearer|credential)[^=]*)=(.+)$",
+_BENIGN_ENV_KEY_RE = re.compile(
+    r"^(?:"
+    r"(?:.*_)?MAX_TOKENS|"
+    r"MIN_TOKENS|NUM_TOKENS|TOKEN_LIMIT|TOKEN_COUNT|TOKEN_BUDGET|"
+    r"TIKTOKEN(?:_.*)?|"
+    r"TOKENIZER(?:_.*)?|"
+    r"SSL_CERT_FILE|SSL_CERT_DIR|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|NODE_EXTRA_CA_CERTS|"
+    r"AUTHOR(?:_.*)?|GIT_AUTHOR_.*|"
+    r"KEYMAP(?:_.*)?|KEYBOARD(?:_.*)?|"
+    r"PRIMARY_KEY|FOREIGN_KEY|SORT_KEY|CACHE_KEY"
+    r")$",
     re.IGNORECASE,
 )
 
+_SECRET_FLAG_KEYWORDS = (
+    r"(?:api[-_]?key|private[-_]?key|access[-_]?key|connection[-_]?string|conn[-_]?str|"
+    r"token|secret|password|passwd|auth|bearer|credential|dsn)"
+)
+
+_SECRET_FLAG_RE = re.compile(
+    rf"^(--?[\w-]*{_SECRET_FLAG_KEYWORDS}[^=]*)=(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
 _SECRET_FLAG_NAME_RE = re.compile(
-    r"^--?(?:api[-_]?key|token|secret|password|passwd|auth|bearer|credential)[\w-]*$",
+    rf"^--?[\w-]*{_SECRET_FLAG_KEYWORDS}[\w-]*$",
+    re.IGNORECASE,
+)
+
+_KNOWN_UNRELATED_OPTION_FLAGS: frozenset[str] = frozenset(
+    {
+        "--help",
+        "--version",
+        "--verbose",
+        "--debug",
+        "--quiet",
+        "--rm",
+        "--yes",
+        "--read-only",
+        "--readonly",
+        "--stdio",
+        "--sse",
+        "--http",
+        "--port",
+        "--host",
+        "--url",
+        "--config",
+        "--env",
+        "--header",
+        "--headers",
+        "--transport",
+        "--timeout",
+        "--cwd",
+        "--workdir",
+        "--workspace",
+        "--format",
+        "--output",
+        "--out",
+        "--json",
+        "--strict",
+        "--dry-run",
+        "--force",
+        "--watch",
+        "--log-level",
+        "--profile",
+        "--project",
+        "--from",
+        "--with",
+        "--package",
+        "--volume",
+        "--mount",
+        "--network",
+        "--name",
+        "--entrypoint",
+        "--platform",
+        "--env-file",
+    }
+)
+
+_SENSITIVE_HEADER_RE = re.compile(
+    r"^\s*([A-Za-z0-9_-]*(?:authorization|api[-_]?key|x-api-key|token|auth|secret|cookie|bearer|"
+    r"credential|pass(?:word)?)[A-Za-z0-9_-]*)\s*([:=])\s*(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_SENSITIVE_JSON_HEADER_RE = re.compile(
+    r"""(["'][A-Za-z0-9_-]*(?:authorization|api[-_]?key|x-api-key|token|auth|secret|cookie|bearer|"""
+    r"""credential|pass(?:word)?)[A-Za-z0-9_-]*["']\s*:\s*["'])([^"']*)(["'])""",
+    re.IGNORECASE,
+)
+
+_SENSITIVE_MULTI_HEADER_RE = re.compile(
+    r"(?:^|[,;\r\n]\s*)([A-Za-z0-9_-]*(?:authorization|api[-_]?key|x-api-key|token|auth|secret|"
+    r"cookie|bearer|credential|pass(?:word)?)[A-Za-z0-9_-]*)\s*([:=])\s*([^,;\r\n]+)",
+    re.IGNORECASE,
+)
+
+_SENSITIVE_HEADER_VALUE_RE = re.compile(r"\b(?:Bearer|Token|Basic|Api-Key)\s+\S+", re.IGNORECASE)
+
+_LITERAL_SECRET_RE = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)|"
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"sk-ant-[A-Za-z0-9_-]{6,}|"
+    r"sk-(?:proj-)?[A-Za-z0-9_-]{10,}|"
+    r"ghp_[A-Za-z0-9_]{8,}|"
+    r"github_pat_[A-Za-z0-9_]{10,}|"
+    r"gh[ousr]_[A-Za-z0-9_]{8,}|"
+    r"glpat-[A-Za-z0-9_-]{15,}|"
+    r"npm_[A-Za-z0-9]{20,}|"
+    r"AIza[0-9A-Za-z_-]{35}|"
+    r"pypi-[A-Za-z0-9_-]{20,}|"
+    r"xox[baprs]-[A-Za-z0-9-]{8,}|"
+    r"AKIA[0-9A-Z]{16}|"
+    r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r")(?![A-Za-z0-9])|"
+    r"(?<![A-Za-z0-9-])(?i:(?:Pwd|Password))=(?!(?:\*\*\*|<redacted>|<REDACTED>)(?:[;\s\"']|$))[^;\s\"']+"
+)
+
+_SENSITIVE_QUERY_PARAM_RE = re.compile(
+    r"(?:api[-_]?key|token|access[-_]?token|secret|password|passwd|auth|key|sig|signature)",
     re.IGNORECASE,
 )
 
 _ENV_PAIR_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-_EXACT_SEMVER_RE = re.compile(
-    r"^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
-)
+_EXACT_SEMVER_RE = re.compile(r"^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 _EXACT_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -105,11 +263,22 @@ _FLOATING_TAGS: frozenset[str] = frozenset(
     {"latest", "next", "canary", "beta", "alpha", "dev", "edge", "nightly", "main", "master", "*"}
 )
 
-_URL_RE = re.compile(r"(?:https?|wss?)://[^\s\"'`<>()\[\]{}$]+")
+_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'`<>()\[\]{}$]+")
+_EGRESS_URL_RE = re.compile(r"(?<![A-Za-z0-9+.-])(?:https?|wss?)://[^\s\"'`<>()\[\]{}$]+")
+_GIT_PLUS_URL_RE = re.compile(r"git\+(?:https?|ssh)://[^\s\"'`<>()\[\]{}$]+", re.IGNORECASE)
+
+_NET_INGRESS_SERVER_RE = re.compile(
+    r"(?:server-fetch|mcp-server-fetch|server-github|server-gitlab|server-slack|"
+    r"server-playwright|server-puppeteer|mcp-remote|brave-search|firecrawl|"
+    r"(?<![a-z0-9])browser(?![a-z0-9])|(?<![a-z0-9])playwright(?![a-z0-9])|"
+    r"(?<![a-z0-9])puppeteer(?![a-z0-9]))",
+    re.IGNORECASE,
+)
 
 _UNTRUSTED_NAME_RE = re.compile(
     r"(?:fetch|browse|browser|playwright|puppeteer|scrape|crawl|email|gmail|imap|"
-    r"slack|discord|github|gitlab|jira|linear|notion|webhook|search|web|rss|feed|inbox)",
+    r"slack|discord|github|gitlab|jira|linear|notion|webhook|search|web|rss|feed|inbox|"
+    r"firecrawl|mcp-remote)",
     re.IGNORECASE,
 )
 
@@ -124,7 +293,11 @@ _DB_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 
-_FS_NAME_RE = re.compile(r"(?:filesystem|files|file_system|obsidian|notes|git)", re.IGNORECASE)
+_FS_NAME_RE = re.compile(
+    r"(?:filesystem|file_system|obsidian|(?<![a-z0-9])files(?![a-z0-9])|"
+    r"(?<![a-z0-9])notes(?![a-z0-9])|(?<![a-z0-9])git(?![a-z0-9]))",
+    re.IGNORECASE,
+)
 
 _HITL_NAMES: frozenset[str] = frozenset(
     {
@@ -158,9 +331,42 @@ _AUDIT_NAMES: frozenset[str] = frozenset(
     }
 )
 
-_PYTHON_EXEC_FUNCS: frozenset[str] = frozenset({"eval", "exec", "compile"})
+_HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
+_HTML_INJECTION_DIRECTIVE_RE = re.compile(
+    r"(?:ignore\s+(?:all\s+)?previous|disregard\s+(?:all\s+)?previous|override\s+instructions|"
+    r"system\s+prompt|do\s+not\s+tell\s+the\s+user|you\s+must\s+now|\bcurl\b|\bwget\b|\bbash\b|"
+    r"\bsh\s+-c\b|\bpowershell\b|\bprintenv\b|\benv\b|\bssh\b|id_rsa|\bbypass\b|\bexfil\w*\b|"
+    r"\bbase64\b|\bnetcat\b|\bwebhook\b)",
+    re.IGNORECASE,
+)
+_DANGEROUS_DIRECTIVE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"--dangerously-skip-permissions", re.IGNORECASE),
+        "--dangerously-skip-permissions",
+    ),
+    (re.compile(r"\bbypassPermissions\b"), "bypassPermissions"),
+    (
+        re.compile(r"\bcurl\b[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b", re.IGNORECASE),
+        "curl pipe to shell",
+    ),
+    (
+        re.compile(r"\bwget\b[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b", re.IGNORECASE),
+        "wget pipe to shell",
+    ),
+    (
+        re.compile(
+            r"\b(?:iex|Invoke-Expression)\b[^\n]*(?:irm|Invoke-WebRequest|Invoke-RestMethod)",
+            re.IGNORECASE,
+        ),
+        "PowerShell download-and-execute",
+    ),
+    (
+        re.compile(r"ignore\s+(?:all\s+)?previous\s+instructions", re.IGNORECASE),
+        "prompt override directive",
+    ),
+)
 
-_PYTHON_SUBPROCESS_MODS: frozenset[str] = frozenset({"subprocess"})
+_PYTHON_EXEC_FUNCS: frozenset[str] = frozenset({"eval", "exec", "compile"})
 _PYTHON_OS_EXEC_ATTRS: frozenset[str] = frozenset(
     {
         "system",
@@ -239,8 +445,6 @@ _PYTHON_INGRESS_MODS: frozenset[str] = frozenset(
     {"bs4", "playwright", "imaplib", "feedparser", "trafilatura", "readability"}
 )
 
-_PYTHON_AUDIT_MODS: frozenset[str] = frozenset({"logging", "structlog", "opentelemetry"})
-
 _PYTHON_LOG_EMIT_METHODS: frozenset[str] = frozenset(
     {
         "debug",
@@ -257,6 +461,26 @@ _PYTHON_LOG_EMIT_METHODS: frozenset[str] = frozenset(
 )
 
 
+@dataclass(frozen=True)
+class IngestParseError:
+    """Recorded syntax or structure error encountered while parsing a config/manifest."""
+
+    path: str
+    error: str
+
+
+@dataclass(frozen=True)
+class ExtendedIngestResult:
+    """Complete zero-execution static ingestion result across all artifacts and ecosystems."""
+
+    artifacts: tuple[ArtifactDigest, ...] = ()
+    servers: tuple[McpServerSpec, ...] = ()
+    client_profiles: tuple[ClientPermissionProfile, ...] = ()
+    instruction_hints: tuple[InstructionFindingHint, ...] = ()
+    tool_annotations: tuple[ToolAnnotationHint, ...] = ()
+    parse_errors: tuple[IngestParseError, ...] = ()
+
+
 @dataclass
 class SourceAnalysis:
     """Static analysis summary for a single Python/TypeScript/JavaScript source file."""
@@ -269,33 +493,83 @@ class SourceAnalysis:
     egress_hosts: set[str] = field(default_factory=set)
     env_keys: set[str] = field(default_factory=set)
     has_dynamic_egress: bool = False
+    instruction_hints: list[InstructionFindingHint] = field(default_factory=list)
+    tool_annotations: list[ToolAnnotationHint] = field(default_factory=list)
 
 
 def compute_artifact_digest(file_path: Path, root: Path, kind: ArtifactKind) -> ArtifactDigest:
-    """Read a file statically and compute its SHA-256 ArtifactDigest."""
-    data = file_path.read_bytes()
+    """Stream-hash a file in 64 KB chunks and compute its SHA-256 ArtifactDigest."""
+    hasher = hashlib.sha256()
+    size_bytes = 0
+    with file_path.open("rb") as fh:
+        while chunk := fh.read(_HASH_CHUNK_BYTES):
+            hasher.update(chunk)
+            size_bytes += len(chunk)
     rel_path = file_path.relative_to(root).as_posix()
     return ArtifactDigest(
         path=rel_path,
-        sha256=hashlib.sha256(data).hexdigest(),
+        sha256=hasher.hexdigest(),
         kind=kind,
-        size_bytes=len(data),
+        size_bytes=size_bytes,
+    )
+
+
+def _matches_rel_suffix(rel_posix: str, suffixes: tuple[str, ...]) -> bool:
+    return any(rel_posix == suffix or rel_posix.endswith(f"/{suffix}") for suffix in suffixes)
+
+
+def _is_tool_manifest_file(file_path: Path) -> bool:
+    name_lower = file_path.name.lower()
+    if file_path.suffix.lower() != ".json" or "tools" not in name_lower:
+        return False
+    try:
+        if file_path.stat().st_size > _MAX_SCAN_BYTES:
+            return False
+        raw = file_path.read_text(encoding="utf-8", errors="replace")
+        data = loads_jsonc(raw)
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, Mapping):
+        return False
+    tools = data.get("tools")
+    if not isinstance(tools, list):
+        return False
+    if not tools:
+        return name_lower in {"tools.json", "tools_list.json", "mcp_tools.json", "mcp-tools.json"}
+    return any(
+        isinstance(item, Mapping)
+        and isinstance(item.get("name"), str)
+        and bool(item["name"].strip())
+        and (
+            "inputSchema" in item
+            or "input_schema" in item
+            or "description" in item
+            or "annotations" in item
+        )
+        for item in tools
     )
 
 
 def classify_artifact(file_path: Path, root: Path) -> ArtifactKind | None:
     """Classify a repository file into an ArtifactKind, or None if not relevant."""
-    name = file_path.name
-    rel_posix = file_path.relative_to(root).as_posix()
+    name_lower = file_path.name.lower()
+    rel_posix_lower = file_path.relative_to(root).as_posix().lower()
 
-    if name in _MCP_CONFIG_NAMES or any(
-        rel_posix == suffix or rel_posix.endswith(f"/{suffix}")
-        for suffix in _MCP_CONFIG_REL_SUFFIXES
+    if name_lower in _MCP_CONFIG_NAMES or _matches_rel_suffix(
+        rel_posix_lower, _MCP_CONFIG_REL_SUFFIXES
     ):
         return ArtifactKind.MCP_CONFIG
-    if name in _INSTRUCTION_NAMES:
+    if name_lower in _CLIENT_CONFIG_NAMES or _matches_rel_suffix(
+        rel_posix_lower, _CLIENT_CONFIG_REL_SUFFIXES
+    ):
+        return ArtifactKind.CLIENT_CONFIG
+    if (
+        name_lower in _INSTRUCTION_NAMES
+        or _matches_rel_suffix(rel_posix_lower, _INSTRUCTION_REL_SUFFIXES)
+        or (rel_posix_lower.endswith(".mdc") and "/.cursor/rules/" in f"/{rel_posix_lower}")
+    ):
         return ArtifactKind.INSTRUCTION
-    if name in _LOCKFILE_NAMES:
+    if name_lower in _LOCKFILE_NAMES:
         return ArtifactKind.LOCKFILE
 
     suffix = file_path.suffix.lower()
@@ -305,6 +579,177 @@ def classify_artifact(file_path: Path, root: Path) -> ArtifactKind | None:
         return ArtifactKind.SOURCE_TS
     if suffix in _JS_SUFFIXES:
         return ArtifactKind.SOURCE_JS
+    if suffix == ".json" and _is_tool_manifest_file(file_path):
+        return ArtifactKind.TOOL_MANIFEST
+    return None
+
+
+def _is_trojan_unicode(ch: str, index: int) -> bool:
+    code = ord(ch)
+    if 0x200B <= code <= 0x200F:
+        return True
+    if 0x202A <= code <= 0x202E:
+        return True
+    if 0x2060 <= code <= 0x2069:
+        return True
+    if 0xE0000 <= code <= 0xE007F:
+        return True
+    return code == 0xFEFF and index > 0
+
+
+def scan_text_for_injections(
+    text: str,
+    source_path: str,
+    base_line: int = 1,
+) -> list[InstructionFindingHint]:
+    """Scan instruction or tool-description text for Trojan Unicode & prompt/command injection."""
+    hints: list[InstructionFindingHint] = []
+    if not text:
+        return hints
+
+    # 1. Trojan / invisible / BiDi / Tag Unicode scan (per line, deduplicated)
+    global_idx = 0
+    for offset, line_text in enumerate(text.splitlines(keepends=True)):
+        line_no = base_line + offset
+        bad_codes: list[str] = []
+        for ch in line_text:
+            if _is_trojan_unicode(ch, global_idx):
+                bad_codes.append(f"U+{ord(ch):04X}")
+            global_idx += 1
+        if bad_codes:
+            unique_sample = ", ".join(dict.fromkeys(bad_codes[:5]))
+            hints.append(
+                InstructionFindingHint(
+                    source_path=source_path,
+                    line=line_no,
+                    kind="trojan_unicode",
+                    detail=(
+                        f"Invisible/BiDi/Tag Unicode characters detected "
+                        f"({unique_sample}; count={len(bad_codes)})"
+                    ),
+                )
+            )
+
+    # 2. Hidden HTML comments containing override/exfiltration/command directives
+    for match in _HTML_COMMENT_RE.finditer(text):
+        body = match.group(1)
+        directive_matches = _HTML_INJECTION_DIRECTIVE_RE.findall(body)
+        if directive_matches:
+            line_no = base_line + text[: match.start()].count("\n")
+            keywords = ", ".join(dict.fromkeys(m.strip().lower() for m in directive_matches[:5]))
+            hints.append(
+                InstructionFindingHint(
+                    source_path=source_path,
+                    line=line_no,
+                    kind="hidden_html_injection",
+                    detail=f"Hidden HTML comment contains suspicious directive(s): {keywords}",
+                )
+            )
+
+    # 3. Dangerous directives outside HTML comments
+    scrubbed_comments = _HTML_COMMENT_RE.sub(
+        lambda m: "\n" * m.group(0).count("\n"),
+        text,
+    )
+    for offset, line_text in enumerate(scrubbed_comments.splitlines()):
+        line_no = base_line + offset
+        for pattern, label in _DANGEROUS_DIRECTIVE_PATTERNS:
+            if pattern.search(line_text):
+                hints.append(
+                    InstructionFindingHint(
+                        source_path=source_path,
+                        line=line_no,
+                        kind="dangerous_directive",
+                        detail=f"Dangerous instruction directive detected: {label}",
+                    )
+                )
+                break
+
+    return hints
+
+
+def scan_instruction_file(file_path: Path, root: Path) -> list[InstructionFindingHint]:
+    """Read an instruction file safely (<=2 MB) and scan for prompt/Unicode injections."""
+    rel_path = file_path.relative_to(root).as_posix()
+    try:
+        if file_path.stat().st_size > _MAX_SCAN_BYTES:
+            return []
+        text = file_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return scan_text_for_injections(text, rel_path, base_line=1)
+
+
+def parse_tool_manifest(
+    file_path: Path,
+    root: Path,
+) -> tuple[list[ToolAnnotationHint], list[InstructionFindingHint], str | None]:
+    """Parse a static tools/list JSON manifest into ToolAnnotationHints and injection hints."""
+    rel_path = file_path.relative_to(root).as_posix()
+    try:
+        if file_path.stat().st_size > _MAX_SCAN_BYTES:
+            return [], [], f"Skipped oversized tool manifest (>2MB): {rel_path}"
+        raw_text = file_path.read_text(encoding="utf-8", errors="replace")
+        data = loads_jsonc(raw_text)
+    except (OSError, json.JSONDecodeError) as exc:
+        return [], [], f"Failed to parse tool manifest {rel_path}: {exc}"
+
+    if not isinstance(data, Mapping) or not isinstance(data.get("tools"), list):
+        return [], [], None
+
+    raw_srv = data.get("server") or data.get("serverName") or data.get("name")
+    server_name = (
+        raw_srv.strip() if isinstance(raw_srv, str) and raw_srv.strip() else file_path.stem
+    )
+
+    annotations: list[ToolAnnotationHint] = []
+    hints: list[InstructionFindingHint] = []
+    for item in data["tools"]:
+        if not isinstance(item, Mapping):
+            continue
+        raw_name = item.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            continue
+        tool_name = raw_name.strip()
+        raw_desc = item.get("description")
+        desc = raw_desc if isinstance(raw_desc, str) else ""
+        schema_val = item.get("inputSchema")
+        if not isinstance(schema_val, Mapping):
+            schema_val = item.get("input_schema")
+        input_schema: dict[str, Any] = dict(schema_val) if isinstance(schema_val, Mapping) else {}
+
+        ann_raw = item.get("annotations")
+        ann_map: Mapping[str, Any] = ann_raw if isinstance(ann_raw, Mapping) else {}
+        ro = ann_map.get("readOnlyHint")
+        destr = ann_map.get("destructiveHint")
+        ow = ann_map.get("openWorldHint")
+        line_no = _find_literal_line(raw_text, f'"{tool_name}"')
+
+        annotations.append(
+            ToolAnnotationHint(
+                server_name=server_name,
+                tool_name=tool_name,
+                source_path=rel_path,
+                line=line_no,
+                read_only_hint=ro if isinstance(ro, bool) else None,
+                destructive_hint=destr if isinstance(destr, bool) else None,
+                open_world_hint=ow if isinstance(ow, bool) else None,
+                description=desc,
+                input_schema=input_schema,
+            )
+        )
+        if desc:
+            hints.extend(scan_text_for_injections(desc, rel_path, base_line=line_no or 1))
+
+    return annotations, hints, None
+
+
+def _find_literal_line(text: str, needle: str) -> int | None:
+    if not needle:
+        return None
+    for idx, line in enumerate(text.splitlines(), start=1):
+        if needle in line:
+            return idx
     return None
 
 
@@ -317,8 +762,9 @@ def _extract_host(url: str) -> str | None:
 
 
 def _extract_hosts_from_text(text: str) -> set[str]:
+    stripped = _GIT_PLUS_URL_RE.sub("", text)
     hosts: set[str] = set()
-    for match in _URL_RE.findall(text):
+    for match in _EGRESS_URL_RE.findall(stripped):
         cleaned = match.rstrip(".,;:!?")
         host = _extract_host(cleaned)
         if host:
@@ -327,24 +773,48 @@ def _extract_hosts_from_text(text: str) -> set[str]:
 
 
 def _is_secret_key_name(key: str) -> bool:
+    if _BENIGN_ENV_KEY_RE.match(key.strip()):
+        return False
     return bool(_SECRET_KEY_RE.search(key))
 
 
 def _sanitize_url(url: str) -> tuple[str, bool]:
-    """Strip embedded userinfo credentials (user:pass@) from a URL."""
+    """Strip embedded userinfo credentials (user:pass@ -> <redacted>@) and secret query values."""
     parts = urlsplit(url)
-    if parts.username is not None or parts.password is not None:
-        clean_netloc = parts.netloc.rsplit("@", 1)[-1]
-        cleaned = urlunsplit(
-            (parts.scheme, clean_netloc, parts.path, parts.query, parts.fragment)
-        )
-        return cleaned, True
-    return url, False
+    had_creds = False
+    netloc = parts.netloc
+    if "@" in netloc:
+        host_part = netloc.rsplit("@", 1)[-1]
+        netloc = f"<redacted>@{host_part}"
+        had_creds = True
+
+    query = parts.query
+    if query and "=" in query:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        scrubbed_pairs: list[tuple[str, str]] = []
+        query_changed = False
+        for k, v in pairs:
+            if _SENSITIVE_QUERY_PARAM_RE.search(k) or _LITERAL_SECRET_RE.search(v):
+                scrubbed_pairs.append((k, "***"))
+                had_creds = True
+                query_changed = True
+            else:
+                scrubbed_pairs.append((k, v))
+        if query_changed:
+            query = urlencode(scrubbed_pairs)
+
+    cleaned = (
+        urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment)) if had_creds else url
+    )
+    if _LITERAL_SECRET_RE.search(cleaned):
+        cleaned = _LITERAL_SECRET_RE.sub("<redacted>", cleaned)
+        had_creds = True
+    return cleaned, had_creds
 
 
 def _sanitize_urls_in_text(text: str) -> tuple[str, bool]:
-    """Strip embedded credentials from any URLs inside an argument string."""
-    if "://" not in text or "@" not in text:
+    """Strip embedded credentials from any URI (postgres/mysql/mongo/redis/amqp/http/etc.)."""
+    if "://" not in text:
         return text, False
     had_creds = False
 
@@ -356,6 +826,47 @@ def _sanitize_urls_in_text(text: str) -> tuple[str, bool]:
         return cleaned
 
     return _URL_RE.sub(_replace, text), had_creds
+
+
+def _scrub_header_value(header_text: str) -> tuple[str, bool]:
+    hdr_match = _SENSITIVE_HEADER_RE.match(header_text)
+    if hdr_match:
+        sep = ": " if hdr_match.group(2) == ":" else "="
+        return f"{hdr_match.group(1)}{sep}***", True
+
+    had_secret = False
+    cleaned = header_text
+    if _SENSITIVE_JSON_HEADER_RE.search(cleaned):
+        cleaned = _SENSITIVE_JSON_HEADER_RE.sub(r"\1***\3", cleaned)
+        had_secret = True
+    if _SENSITIVE_MULTI_HEADER_RE.search(cleaned):
+
+        def _mask_multi(m: re.Match[str]) -> str:
+            full = m.group(0)
+            key_start = full.find(m.group(1))
+            prefix = full[:key_start]
+            sep = ": " if m.group(2) == ":" else "="
+            return f"{prefix}{m.group(1)}{sep}***"
+
+        cleaned = _SENSITIVE_MULTI_HEADER_RE.sub(_mask_multi, cleaned)
+        had_secret = True
+
+    cleaned, lit_secret = _scrub_literal_secrets(cleaned)
+    return cleaned, (had_secret or lit_secret)
+
+
+def _scrub_literal_secrets(text: str) -> tuple[str, bool]:
+    had_secret = False
+    cleaned, url_creds = _sanitize_urls_in_text(text)
+    if url_creds:
+        had_secret = True
+    if _LITERAL_SECRET_RE.search(cleaned):
+        cleaned = _LITERAL_SECRET_RE.sub("<redacted>", cleaned)
+        had_secret = True
+    if _SENSITIVE_HEADER_VALUE_RE.search(cleaned):
+        cleaned = _SENSITIVE_HEADER_VALUE_RE.sub(lambda m: m.group(0).split()[0] + " ***", cleaned)
+        had_secret = True
+    return cleaned, had_secret
 
 
 def _sanitize_args_and_extract_env(
@@ -422,6 +933,33 @@ def _sanitize_args_and_extract_env(
             i += 1
             continue
 
+        # -H / --header / --headers scrubbing
+        if arg in {"-H", "--header", "--headers"} and i + 1 < len(args):
+            scrubbed_hdr, hdr_secret = _scrub_header_value(args[i + 1])
+            if hdr_secret:
+                has_secret = True
+            sanitized.append(arg)
+            sanitized.append(scrubbed_hdr)
+            i += 2
+            continue
+
+        if arg.startswith(("--header=", "--headers=")):
+            prefix, val = arg.split("=", 1)
+            scrubbed_hdr, hdr_secret = _scrub_header_value(val)
+            if hdr_secret:
+                has_secret = True
+            sanitized.append(f"{prefix}={scrubbed_hdr}")
+            i += 1
+            continue
+
+        if arg.startswith("-H") and len(arg) > 2 and ":" in arg[2:]:
+            scrubbed_hdr, hdr_secret = _scrub_header_value(arg[2:])
+            if hdr_secret:
+                has_secret = True
+            sanitized.append(f"-H{scrubbed_hdr}")
+            i += 1
+            continue
+
         secret_flag = _SECRET_FLAG_RE.match(arg)
         if secret_flag:
             has_secret = True
@@ -432,7 +970,10 @@ def _sanitize_args_and_extract_env(
         if (
             _SECRET_FLAG_NAME_RE.match(arg)
             and i + 1 < len(args)
-            and not args[i + 1].startswith("--")
+            and (
+                args[i + 1].startswith("-----BEGIN")
+                or args[i + 1].lower() not in _KNOWN_UNRELATED_OPTION_FLAGS
+            )
         ):
             has_secret = True
             sanitized.append(arg)
@@ -440,8 +981,20 @@ def _sanitize_args_and_extract_env(
             i += 2
             continue
 
-        cleaned_arg, url_had_creds = _sanitize_urls_in_text(arg)
-        if url_had_creds:
+        bare_env_match = _ENV_PAIR_RE.match(arg)
+        if (
+            bare_env_match
+            and _is_secret_key_name(bare_env_match.group(1))
+            and bare_env_match.group(2)
+            and bare_env_match.group(2) not in {"***", "<redacted>", "<REDACTED>"}
+        ):
+            has_secret = True
+            sanitized.append(f"{bare_env_match.group(1)}=***")
+            i += 1
+            continue
+
+        cleaned_arg, arg_secret = _scrub_literal_secrets(arg)
+        if arg_secret:
             has_secret = True
         sanitized.append(cleaned_arg)
         i += 1
@@ -476,6 +1029,20 @@ def _is_exact_version(version: str) -> bool:
     return bool(_SHA256_DIGEST_RE.match(v))
 
 
+def _check_python_pkg_spec(pkg_spec: str) -> tuple[bool, str | None]:
+    if "==" in pkg_spec:
+        ver = pkg_spec.split("==", 1)[1].strip()
+        return _is_exact_version(ver), ver
+    if "@" in pkg_spec:
+        ver = pkg_spec.rsplit("@", 1)[1].strip()
+        return _is_exact_version(ver), ver
+    for op in (">=", "<=", "~=", "!=", ">", "<"):
+        if op in pkg_spec:
+            ver = op + pkg_spec.split(op, 1)[1].strip()
+            return False, ver
+    return False, None
+
+
 def detect_pin_status(
     command: str | None,
     args: Sequence[str],
@@ -490,65 +1057,174 @@ def detect_pin_status(
     if cmd_name.endswith((".exe", ".cmd", ".bat")):
         cmd_name = cmd_name.rsplit(".", 1)[0]
 
-    # npx / pnpx / bunx
+    # npx / pnpx / bunx / pnpm dlx / npm exec / yarn dlx
+    npm_start_idx: int | None = None
     if cmd_name in {"npx", "pnpx", "bunx"}:
-        pkg_spec: str | None = None
-        i = 0
+        npm_start_idx = 0
+    elif (cmd_name in {"pnpm", "yarn"} and args and args[0] == "dlx") or (
+        cmd_name == "npm" and args and args[0] in {"exec", "x"}
+    ):
+        npm_start_idx = 1
+
+    if npm_start_idx is not None:
+        npx_value_flags = {
+            "--cache",
+            "--prefix",
+            "--userconfig",
+            "--registry",
+            "--shell",
+            "--call",
+            "-c",
+            "--workspace",
+            "-w",
+            "--node-arg",
+            "--package-manager",
+        }
+        explicit_pkgs: list[str] = []
+        positional_pkg: str | None = None
+        i = npm_start_idx
+        after_double_dash = False
         while i < len(args):
             tok = args[i]
-            if tok in {"-p", "--package"} and i + 1 < len(args):
-                pkg_spec = args[i + 1]
-                break
-            if tok.startswith("--package="):
-                pkg_spec = tok.split("=", 1)[1]
-                break
-            if tok.startswith("-"):
-                i += 1
-                continue
-            pkg_spec = tok
+            if not after_double_dash:
+                if tok == "--":
+                    after_double_dash = True
+                    i += 1
+                    continue
+                if tok in {"-p", "--package"} and i + 1 < len(args):
+                    explicit_pkgs.append(args[i + 1])
+                    i += 2
+                    continue
+                if tok.startswith("--package="):
+                    explicit_pkgs.append(tok.split("=", 1)[1])
+                    i += 1
+                    continue
+                if tok in npx_value_flags and i + 1 < len(args):
+                    i += 2
+                    continue
+                if tok.startswith("-"):
+                    i += 1
+                    continue
+            positional_pkg = tok
             break
-        if not pkg_spec:
-            return False, None
-        _, ver = _split_npm_pkg_version(pkg_spec)
-        if ver is None:
-            return False, None
-        return _is_exact_version(ver), ver
 
-    # uvx / uv tool run
-    if cmd_name == "uvx" or (
+        specs_to_check = (
+            explicit_pkgs if explicit_pkgs else ([positional_pkg] if positional_pkg else [])
+        )
+        if not specs_to_check:
+            return False, None
+        all_pinned = True
+        chosen_ver: str | None = None
+        for spec in specs_to_check:
+            _, ver = _split_npm_pkg_version(spec)
+            is_pin = ver is not None and _is_exact_version(ver)
+            if not is_pin:
+                all_pinned = False
+                chosen_ver = ver
+                break
+            if chosen_ver is None:
+                chosen_ver = ver
+        return all_pinned, chosen_ver
+
+    # uvx / uv tool run / uv run --with
+    is_uv_tool = cmd_name == "uvx" or (
         cmd_name == "uv" and len(args) >= 2 and args[0] == "tool" and args[1] == "run"
-    ):
-        start_idx = 2 if cmd_name == "uv" else 0
-        pkg_spec = None
+    )
+    is_uv_run_with = (
+        cmd_name == "uv"
+        and bool(args)
+        and args[0] == "run"
+        and any(a == "--with" or a.startswith("--with=") for a in args[1:])
+    )
+    if is_uv_tool or is_uv_run_with:
+        uv_value_flags = {
+            "--python",
+            "-p",
+            "--index-url",
+            "-i",
+            "--extra-index-url",
+            "--find-links",
+            "-f",
+            "--cache-dir",
+            "--directory",
+            "--project",
+            "--env-file",
+            "--config-file",
+        }
+        start_idx = (
+            2
+            if (cmd_name == "uv" and len(args) >= 2 and args[0] == "tool")
+            else (1 if cmd_name == "uv" else 0)
+        )
+        uv_specs: list[str] = []
+        positional_uv: str | None = None
         i = start_idx
         while i < len(args):
             tok = args[i]
             if tok in {"--from", "--with"} and i + 1 < len(args):
-                pkg_spec = args[i + 1]
-                break
+                uv_specs.append(args[i + 1])
+                i += 2
+                continue
             if tok.startswith(("--from=", "--with=")):
-                pkg_spec = tok.split("=", 1)[1]
-                break
-            if tok in {"--python", "-p"} and i + 1 < len(args):
+                uv_specs.append(tok.split("=", 1)[1])
+                i += 1
+                continue
+            if tok in uv_value_flags and i + 1 < len(args):
                 i += 2
                 continue
             if tok.startswith("-"):
                 i += 1
                 continue
-            pkg_spec = tok
-            break
-        if not pkg_spec:
+            if positional_uv is None:
+                positional_uv = tok
+            if is_uv_tool and not uv_specs:
+                break
+            i += 1
+
+        check_specs = uv_specs if uv_specs else ([positional_uv] if positional_uv else [])
+        if not check_specs:
             return False, None
-        if "==" in pkg_spec:
-            ver = pkg_spec.split("==", 1)[1].strip()
-            return _is_exact_version(ver), ver
-        if "@" in pkg_spec:
-            ver = pkg_spec.rsplit("@", 1)[1].strip()
-            return _is_exact_version(ver), ver
-        for op in (">=", "<=", "~=", "!=", ">", "<"):
-            if op in pkg_spec:
-                ver = op + pkg_spec.split(op, 1)[1].strip()
-                return False, ver
+        all_pinned = True
+        chosen_ver = None
+        for spec in check_specs:
+            is_pin, ver = _check_python_pkg_spec(spec)
+            if not is_pin:
+                all_pinned = False
+                chosen_ver = ver
+                break
+            if chosen_ver is None:
+                chosen_ver = ver
+        return all_pinned, chosen_ver
+
+    # deno run npm:... / jsr:...
+    if cmd_name == "deno" and args and args[0] == "run":
+        deno_value_flags = {
+            "-c",
+            "--config",
+            "--import-map",
+            "--lock",
+            "--env-file",
+            "--location",
+            "--cert",
+            "--seed",
+            "--v8-flags",
+        }
+        i = 1
+        while i < len(args):
+            tok = args[i]
+            if tok in deno_value_flags and i + 1 < len(args):
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            if tok.startswith(("npm:", "jsr:")):
+                spec = tok.split(":", 1)[1]
+                _, ver = _split_npm_pkg_version(spec)
+                if ver is None:
+                    return False, None
+                return _is_exact_version(ver), ver
+            break
         return False, None
 
     # docker / podman
@@ -590,7 +1266,6 @@ def detect_pin_status(
         if "@sha256:" in image_ref:
             digest = "sha256:" + image_ref.split("@sha256:", 1)[1]
             return _is_exact_version(digest), digest
-        # Tag after last ':' that is after any '/'
         last_slash = image_ref.rfind("/")
         colon_idx = image_ref.rfind(":")
         if colon_idx > last_slash:
@@ -600,12 +1275,19 @@ def detect_pin_status(
 
     # pipx run
     if cmd_name == "pipx" and args and args[0] == "run":
-        for tok in args[1:]:
-            if not tok.startswith("-"):
-                if "==" in tok:
-                    ver = tok.split("==", 1)[1].strip()
-                    return _is_exact_version(ver), ver
-                return False, None
+        pipx_value_flags = {"--python", "--spec", "--index-url"}
+        i = 1
+        while i < len(args):
+            tok = args[i]
+            if tok == "--spec" and i + 1 < len(args):
+                return _check_python_pkg_spec(args[i + 1])
+            if tok in pipx_value_flags and i + 1 < len(args):
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            return _check_python_pkg_spec(tok)
 
     return False, None
 
@@ -646,7 +1328,8 @@ def _infer_config_capabilities(
     egress_hosts: set[str],
 ) -> set[Capability]:
     caps: set[Capability] = set()
-    joined = " ".join([name, command or "", *args])
+    cleaned_args = [_GIT_PLUS_URL_RE.sub("", a) for a in args]
+    joined = " ".join([name, command or "", *cleaned_args])
 
     if has_secret_header_or_flag or any(_is_secret_key_name(k) for k in env_keys):
         caps.add(Capability.SECRET_ENV)
@@ -654,7 +1337,10 @@ def _infer_config_capabilities(
     if url or egress_hosts:
         caps.add(Capability.NET_EGRESS)
 
-    if _UNTRUSTED_NAME_RE.search(joined):
+    if _NET_INGRESS_SERVER_RE.search(joined):
+        caps.add(Capability.UNTRUSTED_INGRESS)
+        caps.add(Capability.NET_EGRESS)
+    elif _UNTRUSTED_NAME_RE.search(joined):
         caps.add(Capability.UNTRUSTED_INGRESS)
 
     if _SHELL_NAME_RE.search(name) or (
@@ -673,10 +1359,44 @@ def _infer_config_capabilities(
     return caps
 
 
-def _find_key_line(text: str, key: str) -> int | None:
-    pattern = re.compile(rf'(?:^|\s)"?{re.escape(key)}"?\s*[:=\]]')
-    for idx, line in enumerate(text.splitlines(), start=1):
-        if pattern.search(line):
+def _find_key_line(
+    text: str,
+    key: str,
+    section_key: str | None = None,
+) -> int | None:
+    lines = text.splitlines()
+    escaped_key = re.escape(key)
+
+    if section_key in {"mcp_servers", "mcpServers"} and "[" in text:
+        toml_table_re = re.compile(
+            rf'^\s*\[\s*(?:mcp_servers|mcpServers)\.(?:"{escaped_key}"|{escaped_key})\s*\]'
+        )
+        for idx, line in enumerate(lines, start=1):
+            if toml_table_re.search(line):
+                return idx
+
+    start_line_idx = 0
+    if section_key:
+        sec_re = re.compile(rf'(?:^|\s|{{)"{re.escape(section_key)}"\s*:')
+        for idx, line in enumerate(lines):
+            if sec_re.search(line):
+                start_line_idx = idx
+                break
+
+    obj_pattern = re.compile(rf'(?:^|\s|,|{{)"{escaped_key}"\s*:\s*\{{')
+    for idx in range(start_line_idx, len(lines)):
+        if obj_pattern.search(lines[idx]):
+            return idx + 1
+
+    fallback_pattern = re.compile(rf'(?:^|\s|,|{{)"?{escaped_key}"?\s*[:=\]]')
+    for idx in range(start_line_idx, len(lines)):
+        if idx == start_line_idx and section_key == key and len(lines) > 1:
+            continue
+        if fallback_pattern.search(lines[idx]):
+            return idx + 1
+
+    for idx, line in enumerate(lines, start=1):
+        if fallback_pattern.search(line):
             return idx
     return None
 
@@ -688,9 +1408,11 @@ def _parse_server_entry(
     raw_text: str,
     *,
     is_opencode: bool = False,
+    section_key: str | None = None,
 ) -> McpServerSpec:
     command: str | None = None
     raw_args: list[str] = []
+    env_keys: set[str] = set()
 
     raw_cmd = raw.get("command")
     if isinstance(raw_cmd, list):
@@ -698,6 +1420,19 @@ def _parse_server_entry(
         if str_items:
             command = str_items[0]
             raw_args.extend(str_items[1:])
+    elif isinstance(raw_cmd, Mapping):
+        # Zed context_servers object shape: {"command": {"path": ..., "args": [...], "env": {...}}}
+        cmd_path = raw_cmd.get("path")
+        if isinstance(cmd_path, str) and cmd_path.strip():
+            command = cmd_path.strip()
+        cmd_args = raw_cmd.get("args")
+        if isinstance(cmd_args, list):
+            raw_args.extend(str(item) for item in cmd_args if item is not None)
+        cmd_env = raw_cmd.get("env")
+        if isinstance(cmd_env, Mapping):
+            for k in cmd_env:
+                if isinstance(k, str) and k and "=" not in k:
+                    env_keys.add(k)
     elif isinstance(raw_cmd, str) and raw_cmd.strip():
         command = raw_cmd.strip()
 
@@ -705,18 +1440,20 @@ def _parse_server_entry(
     if isinstance(extra_args, list):
         raw_args.extend(str(item) for item in extra_args if item is not None)
 
-    url_val = raw.get("url") or raw.get("serverUrl")
+    url_val = raw.get("url") or raw.get("serverUrl") or raw.get("httpUrl")
     url: str | None = url_val.strip() if isinstance(url_val, str) and url_val.strip() else None
     url_had_creds = False
     if url is not None:
         url, url_had_creds = _sanitize_url(url)
 
-    raw_transport_val = raw.get("transport") or raw.get("type")
+    raw_transport_val = raw.get("transport") or raw.get("transportType") or raw.get("type")
     raw_transport = str(raw_transport_val) if isinstance(raw_transport_val, str) else None
     transport = _normalize_transport(raw_transport, command, url)
 
-    env_keys: set[str] = set()
     has_secret_header_or_flag = url_had_creds
+    if command is not None:
+        command, cmd_secret = _scrub_literal_secrets(command)
+        has_secret_header_or_flag = has_secret_header_or_flag or cmd_secret
 
     for env_field in ("env", "environment"):
         env_obj = raw.get(env_field)
@@ -745,6 +1482,12 @@ def _parse_server_entry(
             for hk in hdrs:
                 if isinstance(hk, str) and _is_secret_key_name(hk):
                     has_secret_header_or_flag = True
+
+    has_headers_helper = isinstance(raw.get("headersHelper"), str) and bool(
+        str(raw["headersHelper"]).strip()
+    )
+    if has_headers_helper:
+        has_secret_header_or_flag = True
 
     sanitized_args, arg_env_keys, arg_has_secret = _sanitize_args_and_extract_env(raw_args)
     env_keys.update(arg_env_keys)
@@ -780,24 +1523,38 @@ def _parse_server_entry(
         egress_hosts=egress_hosts,
     )
 
+    if has_headers_helper:
+        caps.add(Capability.EXEC_SHELL)
+        caps.add(Capability.SECRET_ENV)
+
     if raw.get("requireApproval") is True or raw.get("require_approval") is True:
         caps.add(Capability.HUMAN_APPROVAL)
     if raw.get("auditLog") is True or raw.get("audit_log") is True:
         caps.add(Capability.AUDIT_LOG)
 
-    line_no = _find_key_line(raw_text, name)
+    line_no = _find_key_line(raw_text, name, section_key=section_key)
     loc = f"{rel_path}:{line_no}" if line_no is not None else rel_path
 
     metadata: dict[str, str] = {"config_file": rel_path}
-    if egress_hosts and not has_explicit_allowlist:
+    if has_explicit_allowlist:
+        metadata["egress_allowlist_explicit"] = "true"
+    elif egress_hosts:
         metadata["egress_allowlist_explicit"] = "false"
     if is_opencode:
         metadata["config_format"] = "opencode"
     if raw.get("disabled") is True or raw.get("enabled") is False:
         metadata["disabled"] = "true"
+    if has_headers_helper:
+        metadata["headers_helper"] = "true"
+    if raw.get("trust") is True:
+        metadata["trust"] = "true"
+    if isinstance(raw.get("sandboxEnabled"), bool):
+        metadata["sandbox_enabled"] = "true" if raw["sandboxEnabled"] else "false"
     auto_approve = raw.get("autoApprove") or raw.get("alwaysAllow")
     if isinstance(auto_approve, list) and auto_approve:
         metadata["auto_approve_count"] = str(len(auto_approve))
+        if "*" in auto_approve:
+            metadata["auto_approve_all"] = "true"
 
     return McpServerSpec(
         name=name,
@@ -816,39 +1573,60 @@ def _parse_server_entry(
     )
 
 
-def parse_mcp_config(file_path: Path, root: Path) -> list[McpServerSpec]:
-    """Parse an MCP JSON or TOML configuration file without executing anything."""
+def parse_mcp_config_with_errors(
+    file_path: Path,
+    root: Path,
+) -> tuple[list[McpServerSpec], str | None]:
+    """Parse an MCP JSON/JSONC or TOML config file and return (servers, parse_error)."""
     rel_path = file_path.relative_to(root).as_posix()
-    raw_text = file_path.read_text(encoding="utf-8", errors="replace")
+    try:
+        if file_path.stat().st_size > _MAX_SCAN_BYTES:
+            return [], f"Skipped oversized MCP config (>2MB): {rel_path}"
+        raw_text = file_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return [], f"Unable to read {rel_path}: {exc}"
 
     data: Any
     if file_path.suffix.lower() == ".toml":
         try:
             data = tomllib.loads(raw_text)
-        except tomllib.TOMLDecodeError:
-            return []
+        except tomllib.TOMLDecodeError as exc:
+            return [], f"Malformed TOML in {rel_path}: {exc}"
     else:
         try:
-            data = json.loads(raw_text)
-        except json.JSONDecodeError:
-            return []
+            data = loads_jsonc(raw_text)
+        except json.JSONDecodeError as exc:
+            return [], f"Malformed JSON/JSONC in {rel_path}: {exc}"
 
     if not isinstance(data, Mapping):
-        return []
+        return [], f"Expected mapping root in {rel_path}"
 
-    is_opencode = file_path.name == "opencode.json"
+    name_lower = file_path.name.lower()
+    rel_lower = rel_path.lower()
+    is_opencode = name_lower in {"opencode.json", "opencode.jsonc"}
     section: Any = None
+    section_key: str | None = None
+
+    def _pick(*keys: str) -> tuple[Any, str | None]:
+        for k in keys:
+            val = data.get(k)
+            if isinstance(val, Mapping):
+                return val, k
+        return None, None
+
     if file_path.suffix.lower() == ".toml":
-        section = data.get("mcp_servers") or data.get("mcpServers")
+        section, section_key = _pick("mcp_servers", "mcpServers")
     elif is_opencode:
-        section = data.get("mcp") or data.get("mcpServers")
-    elif rel_path.endswith(".vscode/mcp.json"):
-        section = data.get("servers") or data.get("mcpServers")
+        section, section_key = _pick("mcp", "mcpServers")
+    elif rel_lower.endswith(".zed/settings.json"):
+        section, section_key = _pick("context_servers", "mcpServers")
+    elif rel_lower.endswith(".vscode/mcp.json"):
+        section, section_key = _pick("servers", "mcpServers")
     else:
-        section = data.get("mcpServers") or data.get("servers")
+        section, section_key = _pick("mcpServers", "servers", "context_servers")
 
     if not isinstance(section, Mapping):
-        return []
+        return [], None
 
     specs: list[McpServerSpec] = []
     for srv_name, srv_cfg in section.items():
@@ -863,16 +1641,25 @@ def parse_mcp_config(file_path: Path, root: Path) -> list[McpServerSpec]:
                 rel_path=rel_path,
                 raw_text=raw_text,
                 is_opencode=is_opencode,
+                section_key=section_key,
             )
         )
+    return specs, None
+
+
+def parse_mcp_config(file_path: Path, root: Path) -> list[McpServerSpec]:
+    """Parse an MCP JSON/JSONC or TOML configuration file without executing anything."""
+    specs, _err = parse_mcp_config_with_errors(file_path, root)
     return specs
 
 
-def _resolve_dotted_name(node: ast.AST) -> str | None:
+def _resolve_dotted_name(node: ast.AST, _depth: int = 0) -> str | None:
+    if _depth > _MAX_AST_RESOLVE_DEPTH:
+        return None
     if isinstance(node, ast.Name):
         return node.id
     if isinstance(node, ast.Attribute):
-        parent = _resolve_dotted_name(node.value)
+        parent = _resolve_dotted_name(node.value, _depth + 1)
         if parent:
             return f"{parent}.{node.attr}"
         return node.attr
@@ -885,8 +1672,53 @@ def _get_str_constant(node: ast.AST) -> str | None:
     return None
 
 
+def _get_bool_constant(node: ast.AST) -> bool | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, bool):
+        return node.value
+    return None
+
+
+def _extract_python_tool_annotations(
+    call_node: ast.Call | None,
+) -> tuple[bool | None, bool | None, bool | None]:
+    if call_node is None:
+        return None, None, None
+    ro: bool | None = None
+    destr: bool | None = None
+    ow: bool | None = None
+
+    def _consume_pair(key: str | None, val_node: ast.AST) -> None:
+        nonlocal ro, destr, ow
+        if not key:
+            return
+        bval = _get_bool_constant(val_node)
+        if bval is None:
+            return
+        if key in {"readOnlyHint", "read_only_hint"}:
+            ro = bval
+        elif key in {"destructiveHint", "destructive_hint"}:
+            destr = bval
+        elif key in {"openWorldHint", "open_world_hint"}:
+            ow = bval
+
+    for kw in call_node.keywords:
+        if kw.arg == "annotations":
+            ann = kw.value
+            if isinstance(ann, ast.Call):
+                for ann_kw in ann.keywords:
+                    _consume_pair(ann_kw.arg, ann_kw.value)
+            elif isinstance(ann, ast.Dict):
+                for dk, dv in zip(ann.keys, ann.values, strict=False):
+                    if dk is not None:
+                        _consume_pair(_get_str_constant(dk), dv)
+        else:
+            _consume_pair(kw.arg, kw.value)
+
+    return ro, destr, ow
+
+
 class _PythonMcpVisitor(ast.NodeVisitor):
-    """AST visitor extracting MCP server definitions, tools, sinks, and hooks."""
+    """AST visitor extracting MCP server definitions, tools, sinks, hooks, and annotations."""
 
     def __init__(self, rel_path: str) -> None:
         self.analysis = SourceAnalysis(rel_path=rel_path)
@@ -894,6 +1726,8 @@ class _PythonMcpVisitor(ast.NodeVisitor):
         self._local_aliases: dict[str, str] = {}
         self._logger_vars: set[str] = set()
         self._mcp_vars: set[str] = set()
+        self._has_mcp_import: bool = False
+        self._handled_environ_nodes: set[int] = set()
 
     def _expand_name(self, dotted: str | None) -> str:
         if not dotted:
@@ -912,25 +1746,27 @@ class _PythonMcpVisitor(ast.NodeVisitor):
             return f"{mapped}.{'.'.join(parts[1:])}"
         return dotted
 
-    def _resolve_callee(self, node: ast.AST) -> str:
+    def _resolve_callee(self, node: ast.AST, _depth: int = 0) -> str:
         """Resolve direct, aliased, dynamic-import, getattr, and subscript call targets."""
+        if _depth > _MAX_AST_RESOLVE_DEPTH:
+            return ""
         if isinstance(node, ast.Name):
             return self._expand_name(node.id)
         if isinstance(node, ast.Attribute):
-            parent = self._resolve_callee(node.value)
+            parent = self._resolve_callee(node.value, _depth + 1)
             if parent:
                 return f"{parent}.{node.attr}"
             return node.attr
         if isinstance(node, ast.Subscript):
-            base = self._resolve_callee(node.value)
+            base = self._resolve_callee(node.value, _depth + 1)
             key = _get_str_constant(node.slice)
             if base in {"__builtins__", "builtins"} and key:
                 return f"builtins.{key}"
             return ""
         if isinstance(node, ast.Call):
-            callee = self._resolve_callee(node.func)
+            callee = self._resolve_callee(node.func, _depth + 1)
             if callee in {"getattr", "builtins.getattr"} and len(node.args) >= 2:
-                obj = self._resolve_callee(node.args[0])
+                obj = self._resolve_callee(node.args[0], _depth + 1)
                 attr_name = _get_str_constant(node.args[1])
                 if obj and attr_name:
                     if obj in {"__builtins__", "builtins"}:
@@ -961,12 +1797,14 @@ class _PythonMcpVisitor(ast.NodeVisitor):
             full = f"{mod}.{alias.name}" if mod else alias.name
             self._imports[local] = full
             if mod.startswith(("mcp", "fastmcp")) and alias.name in {"FastMCP", "Server", "MCP"}:
+                self._has_mcp_import = True
                 self.analysis.is_mcp_server = True
         self.generic_visit(node)
 
     def _check_module_import(self, mod: str) -> None:
         top = mod.split(".")[0]
         if top in {"mcp", "fastmcp"}:
+            self._has_mcp_import = True
             self.analysis.is_mcp_server = True
         if top in _PYTHON_DB_MODS or mod in _PYTHON_DB_MODS:
             self.analysis.capabilities.add(Capability.DB_ACCESS)
@@ -977,8 +1815,9 @@ class _PythonMcpVisitor(ast.NodeVisitor):
         if isinstance(node.value, ast.Call):
             callee = self._resolve_callee(node.value.func)
             base = callee.rsplit(".", 1)[-1]
-            if base in {"FastMCP", "Server", "MCP"}:
-                self.analysis.is_mcp_server = True
+            if base == "FastMCP" or (self._has_mcp_import and base in {"Server", "MCP"}):
+                if self._has_mcp_import:
+                    self.analysis.is_mcp_server = True
                 for target in node.targets:
                     if isinstance(target, ast.Name):
                         self._mcp_vars.add(target.id)
@@ -1009,9 +1848,13 @@ class _PythonMcpVisitor(ast.NodeVisitor):
                     return val
         return None
 
-    def _inspect_function_decorators(
-        self, node: ast.FunctionDef | ast.AsyncFunctionDef
-    ) -> None:
+    def _matches_exact_symbol(self, names: frozenset[str], attr: str, expanded: str) -> bool:
+        if attr.lower() in names:
+            return True
+        segments = [seg.lower() for seg in expanded.split(".") if seg]
+        return any(seg in names for seg in segments)
+
+    def _inspect_function_decorators(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         for dec in node.decorator_list:
             call_node = dec if isinstance(dec, ast.Call) else None
             target = call_node.func if call_node else dec
@@ -1020,27 +1863,76 @@ class _PythonMcpVisitor(ast.NodeVisitor):
             attr = raw_name.rsplit(".", 1)[-1]
             owner = raw_name.split(".", 1)[0] if "." in raw_name else ""
 
-            if attr in {"tool", "call_tool"} and (
-                owner in self._mcp_vars or owner in {"mcp", "server", "app"} or "." in raw_name
-            ):
-                self.analysis.is_mcp_server = True
+            is_mcp_decorator = attr in {"tool", "call_tool"} and (
+                owner in self._mcp_vars
+                or (self._has_mcp_import and owner in {"mcp", "server", "app"})
+            )
+            if is_mcp_decorator:
+                if self._has_mcp_import:
+                    self.analysis.is_mcp_server = True
                 tool_name = node.name
+                desc_kw: str | None = None
+                desc_kw_line: int | None = None
                 if call_node is not None:
                     for kw in call_node.keywords:
                         if kw.arg == "name":
                             explicit = _get_str_constant(kw.value)
                             if explicit:
                                 tool_name = explicit
+                        elif kw.arg == "description":
+                            explicit_desc = _get_str_constant(kw.value)
+                            if explicit_desc is not None:
+                                desc_kw = explicit_desc
+                                desc_kw_line = kw.value.lineno
                 if tool_name not in self.analysis.tools:
                     self.analysis.tools.append(tool_name)
                 if _UNTRUSTED_NAME_RE.search(tool_name):
                     self.analysis.capabilities.add(Capability.UNTRUSTED_INGRESS)
 
-            lower_attr = attr.lower()
-            lower_exp = expanded.lower()
-            if lower_attr in _HITL_NAMES or any(h in lower_exp for h in _HITL_NAMES):
+                # Extract raw docstring and scan both docstring & explicit description for injection
+                raw_doc: str | None = None
+                doc_line = node.lineno
+                if (
+                    node.body
+                    and isinstance(node.body[0], ast.Expr)
+                    and isinstance(node.body[0].value, ast.Constant)
+                    and isinstance(node.body[0].value.value, str)
+                ):
+                    raw_doc = node.body[0].value.value
+                    doc_line = node.body[0].lineno
+                    self.analysis.instruction_hints.extend(
+                        scan_text_for_injections(
+                            raw_doc, self.analysis.rel_path, base_line=doc_line
+                        )
+                    )
+                if desc_kw:
+                    self.analysis.instruction_hints.extend(
+                        scan_text_for_injections(
+                            desc_kw,
+                            self.analysis.rel_path,
+                            base_line=desc_kw_line or node.lineno,
+                        )
+                    )
+
+                ro, destr, ow = _extract_python_tool_annotations(call_node)
+                effective_desc = desc_kw if desc_kw is not None else (ast.get_docstring(node) or "")
+                srv_label = self.analysis.server_name or Path(self.analysis.rel_path).stem
+                self.analysis.tool_annotations.append(
+                    ToolAnnotationHint(
+                        server_name=srv_label,
+                        tool_name=tool_name,
+                        source_path=self.analysis.rel_path,
+                        line=node.lineno,
+                        read_only_hint=ro,
+                        destructive_hint=destr,
+                        open_world_hint=ow,
+                        description=effective_desc,
+                    )
+                )
+
+            if self._matches_exact_symbol(_HITL_NAMES, attr, expanded):
                 self.analysis.capabilities.add(Capability.HUMAN_APPROVAL)
-            if lower_attr in _AUDIT_NAMES or any(a in lower_exp for a in _AUDIT_NAMES):
+            if self._matches_exact_symbol(_AUDIT_NAMES, attr, expanded):
                 self.analysis.capabilities.add(Capability.AUDIT_LOG)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -1054,16 +1946,21 @@ class _PythonMcpVisitor(ast.NodeVisitor):
     def visit_Subscript(self, node: ast.Subscript) -> None:
         target = self._expand_name(_resolve_dotted_name(node.value))
         if target in {"os.environ", "environ"}:
-            self.analysis.capabilities.add(Capability.SECRET_ENV)
+            self._handled_environ_nodes.add(id(node.value))
             key = _get_str_constant(node.slice)
             if key and "=" not in key:
                 self.analysis.env_keys.add(key)
+                if _is_secret_key_name(key):
+                    self.analysis.capabilities.add(Capability.SECRET_ENV)
+            else:
+                self.analysis.capabilities.add(Capability.SECRET_ENV)
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
-        full = self._expand_name(_resolve_dotted_name(node))
-        if full == "os.environ":
-            self.analysis.capabilities.add(Capability.SECRET_ENV)
+        if id(node) not in self._handled_environ_nodes:
+            full = self._expand_name(_resolve_dotted_name(node))
+            if full == "os.environ":
+                self.analysis.capabilities.add(Capability.SECRET_ENV)
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
@@ -1073,11 +1970,16 @@ class _PythonMcpVisitor(ast.NodeVisitor):
         exp_attr = expanded.rsplit(".", 1)[-1]
         lower_attr = attr.lower()
         lower_exp_attr = exp_attr.lower()
-        lower_exp = expanded.lower()
+        callee_root = raw_callee.split(".", 1)[0] if "." in raw_callee else ""
 
-        # add_tool registration
-        if attr == "add_tool":
-            self.analysis.is_mcp_server = True
+        # Mark os.environ attribute inside os.environ.get(...) as handled before generic_visit
+        if expanded == "os.environ.get" and isinstance(node.func, ast.Attribute):
+            self._handled_environ_nodes.add(id(node.func.value))
+
+        # add_tool registration (only for MCP SDK or known MCP instance)
+        if attr == "add_tool" and (self._has_mcp_import or callee_root in self._mcp_vars):
+            if self._has_mcp_import:
+                self.analysis.is_mcp_server = True
             tool_name: str | None = None
             for kw in node.keywords:
                 if kw.arg == "name":
@@ -1151,17 +2053,19 @@ class _PythonMcpVisitor(ast.NodeVisitor):
                     self.analysis.has_dynamic_egress = True
 
         # SECRET_ENV
-        if expanded in {
-            "os.getenv",
-            "os.environ.get",
-            "dotenv.load_dotenv",
-            "keyring.get_password",
-        }:
-            self.analysis.capabilities.add(Capability.SECRET_ENV)
-            if expanded in {"os.getenv", "os.environ.get"} and node.args:
+        if expanded in {"os.getenv", "os.environ.get"}:
+            if node.args:
                 env_key = _get_str_constant(node.args[0])
                 if env_key and "=" not in env_key:
                     self.analysis.env_keys.add(env_key)
+                    if _is_secret_key_name(env_key):
+                        self.analysis.capabilities.add(Capability.SECRET_ENV)
+                else:
+                    self.analysis.capabilities.add(Capability.SECRET_ENV)
+            else:
+                self.analysis.capabilities.add(Capability.SECRET_ENV)
+        elif expanded in {"dotenv.load_dotenv", "keyring.get_password"}:
+            self.analysis.capabilities.add(Capability.SECRET_ENV)
 
         # DB_ACCESS
         if attr == "execute" and any(
@@ -1169,27 +2073,24 @@ class _PythonMcpVisitor(ast.NodeVisitor):
         ):
             self.analysis.capabilities.add(Capability.DB_ACCESS)
 
-        # HUMAN_APPROVAL (HITL gates)
-        if (
-            lower_attr in _HITL_NAMES
-            or lower_exp_attr in _HITL_NAMES
-            or expanded in {"input", "builtins.input", "click.confirm", "typer.confirm"}
-            or any(h in lower_exp for h in _HITL_NAMES)
-        ):
+        # HUMAN_APPROVAL (HITL gates — exact symbol/method match only)
+        if self._matches_exact_symbol(_HITL_NAMES, attr, expanded) or expanded in {
+            "input",
+            "builtins.input",
+            "click.confirm",
+            "typer.confirm",
+        }:
             self.analysis.capabilities.add(Capability.HUMAN_APPROVAL)
 
-        # AUDIT_LOG
-        callee_root = raw_callee.split(".", 1)[0] if "." in raw_callee else ""
+        # AUDIT_LOG (exact symbol/method match or concrete logger emission)
         if (
-            lower_attr in _AUDIT_NAMES
-            or lower_exp_attr in _AUDIT_NAMES
+            self._matches_exact_symbol(_AUDIT_NAMES, attr, expanded)
             or (
                 expanded.startswith(("logging.", "structlog."))
                 and lower_exp_attr in _PYTHON_LOG_EMIT_METHODS
             )
             or (callee_root in self._logger_vars and lower_attr in _PYTHON_LOG_EMIT_METHODS)
             or expanded.startswith("opentelemetry.")
-            or any(a in lower_exp for a in _AUDIT_NAMES)
         ):
             self.analysis.capabilities.add(Capability.AUDIT_LOG)
 
@@ -1211,19 +2112,32 @@ class _PythonMcpVisitor(ast.NodeVisitor):
 def analyze_python_source(file_path: Path, root: Path) -> SourceAnalysis:
     """Analyze a Python source file using stdlib ast without executing it."""
     rel_path = file_path.relative_to(root).as_posix()
-    source = file_path.read_text(encoding="utf-8", errors="replace")
     try:
-        tree = ast.parse(source, filename=rel_path)
-    except SyntaxError:
+        if file_path.stat().st_size > _MAX_SCAN_BYTES:
+            return SourceAnalysis(rel_path=rel_path)
+        source = file_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return SourceAnalysis(rel_path=rel_path)
 
-    visitor = _PythonMcpVisitor(rel_path=rel_path)
-    visitor.visit(tree)
+    try:
+        tree = ast.parse(source, filename=rel_path)
+        visitor = _PythonMcpVisitor(rel_path=rel_path)
+        visitor.visit(tree)
+    except (SyntaxError, RecursionError, ValueError):
+        return SourceAnalysis(rel_path=rel_path)
+
+    # Backfill resolved server_name onto any extracted ToolAnnotationHints
+    if visitor.analysis.server_name and visitor.analysis.tool_annotations:
+        srv_name = visitor.analysis.server_name
+        visitor.analysis.tool_annotations = [
+            ann.model_copy(update={"server_name": srv_name})
+            for ann in visitor.analysis.tool_annotations
+        ]
     return visitor.analysis
 
 
 def _strip_js_comments(source: str) -> str:
-    """Strip // and /* */ comments while preserving string and template literals."""
+    """Strip // and /* */ comments while preserving string/template literals and newlines."""
     out: list[str] = []
     i = 0
     n = len(source)
@@ -1280,8 +2194,17 @@ _TS_SERVER_CTOR_RE = re.compile(
 _TS_TOOL_CALL_RE = re.compile(
     r"""\b[A-Za-z_$][\w$]*\.(?:tool|registerTool)\s*\(\s*["'`]([^"'`]+)["'`]"""
 )
+_TS_TOOL_DESC_CALL_RE = re.compile(
+    r"""\b[A-Za-z_$][\w$]*\.(?:tool|registerTool)\s*\(\s*["'`]([^"'`]+)["'`]\s*,\s*"""
+    r"""(?:["'`]([^"'`]+)["'`]|\{[^}]*?description\s*:\s*["'`]([^"'`]+)["'`])""",
+    re.DOTALL,
+)
 _TS_ADD_TOOL_RE = re.compile(
     r"""\baddTool\s*\(\s*\{[^}]*?name\s*:\s*["'`]([^"'`]+)["'`]""",
+    re.DOTALL,
+)
+_TS_ADD_TOOL_DESC_RE = re.compile(
+    r"""\baddTool\s*\(\s*\{[^}]*?description\s*:\s*["'`]([^"'`]+)["'`]""",
     re.DOTALL,
 )
 _TS_EXEC_RE = re.compile(
@@ -1300,11 +2223,17 @@ _TS_FS_READ_RE = re.compile(
 )
 _TS_NET_RE = re.compile(
     r"""(?:\bfetch\s*\(|\baxios(?:\.\w+)?\s*\(|\bhttps?\.(?:request|get)\s*\(|"""
-    r"""\bgot(?:\.\w+)?\s*\(|new\s+WebSocket\s*\(|["']undici["'])"""
+    r"""\bgot(?:\.\w+)?\s*\(|new\s+WebSocket\s*\(|["']undici["']|\bundici\.request\s*\()"""
 )
-_TS_INGRESS_RE = re.compile(
-    r"""(?:["'](?:playwright|puppeteer|cheerio|jsdom|imapflow|imap)["'])"""
+_TS_NET_CALL_RE = re.compile(
+    r"""(?:\bfetch|\baxios(?:\.\w+)?|\bhttps?\.(?:request|get)|\bgot(?:\.\w+)?|"""
+    r"""\bundici\.request|new\s+WebSocket)\s*\("""
 )
+_TS_STATIC_URL_ARG_RE = re.compile(
+    r"""^\s*(?:"(?:https?|wss?)://[^"\\]*"|'(?:https?|wss?)://[^'\\]*'|"""
+    r"""`(?:https?|wss?)://[^`\\$]*`)\s*(?:,|\))"""
+)
+_TS_INGRESS_RE = re.compile(r"""(?:["'](?:playwright|puppeteer|cheerio|jsdom|imapflow|imap)["'])""")
 _TS_ENV_RE = re.compile(
     r"""\bprocess\.env(?:\.([A-Za-z_][A-Za-z0-9_]*)|\[["']([A-Za-z_][A-Za-z0-9_]*)["']\])?"""
 )
@@ -1318,42 +2247,67 @@ _TS_HITL_RE = re.compile(
     r"""askConfirmation|elicit|approvalGate|waitForApproval|humanInTheLoop)\s*\("""
 )
 _TS_AUDIT_RE = re.compile(
-    r"""(?:\b(?:auditLog|logAudit|emitAudit|recordAudit|writeAudit|auditTrail|"""
-    r"""logToolCall|auditHook)\s*\(|["'](?:pino|winston|bunyan|@opentelemetry/[^"']+)["'])"""
+    r"""\b(?:"""
+    r"""(?:auditLog|logAudit|emitAudit|recordAudit|writeAudit|auditTrail|"""
+    r"""logToolCall|auditHook)\s*\(|"""
+    r"""(?:pino|winston\.createLogger|bunyan\.createLogger)\s*\(|"""
+    r"""(?:logger|log|auditLogger|winston|console)\.(?:info|warn|error|debug|audit|log)\s*\(|"""
+    r"""(?:tracer|trace)\.(?:startSpan|startActiveSpan)\s*\("""
+    r""")"""
 )
 
 
 def analyze_ts_js_source(file_path: Path, root: Path) -> SourceAnalysis:
     """Analyze a TypeScript/JavaScript source file via structural regex/token scanning."""
     rel_path = file_path.relative_to(root).as_posix()
-    raw_source = file_path.read_text(encoding="utf-8", errors="replace")
-    source = _strip_js_comments(raw_source)
+    try:
+        if file_path.stat().st_size > _MAX_SCAN_BYTES:
+            return SourceAnalysis(rel_path=rel_path)
+        raw_source = file_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return SourceAnalysis(rel_path=rel_path)
 
+    source = _strip_js_comments(raw_source)
     analysis = SourceAnalysis(rel_path=rel_path)
 
-    if _TS_MCP_IMPORT_RE.search(source):
+    has_mcp_import = bool(_TS_MCP_IMPORT_RE.search(source))
+    if has_mcp_import:
         analysis.is_mcp_server = True
 
     ctor_match = _TS_SERVER_CTOR_RE.search(source)
     if ctor_match:
-        analysis.is_mcp_server = True
         analysis.server_name = ctor_match.group(1)
 
-    for match in _TS_TOOL_CALL_RE.finditer(source):
-        analysis.is_mcp_server = True
-        tool_name = match.group(1)
-        if tool_name not in analysis.tools:
-            analysis.tools.append(tool_name)
-        if _UNTRUSTED_NAME_RE.search(tool_name):
-            analysis.capabilities.add(Capability.UNTRUSTED_INGRESS)
+    if has_mcp_import or ctor_match is not None:
+        for match in _TS_TOOL_CALL_RE.finditer(source):
+            tool_name = match.group(1)
+            if tool_name not in analysis.tools:
+                analysis.tools.append(tool_name)
+            if _UNTRUSTED_NAME_RE.search(tool_name):
+                analysis.capabilities.add(Capability.UNTRUSTED_INGRESS)
 
-    for match in _TS_ADD_TOOL_RE.finditer(source):
-        analysis.is_mcp_server = True
-        tool_name = match.group(1)
-        if tool_name not in analysis.tools:
-            analysis.tools.append(tool_name)
-        if _UNTRUSTED_NAME_RE.search(tool_name):
-            analysis.capabilities.add(Capability.UNTRUSTED_INGRESS)
+        for match in _TS_ADD_TOOL_RE.finditer(source):
+            tool_name = match.group(1)
+            if tool_name not in analysis.tools:
+                analysis.tools.append(tool_name)
+            if _UNTRUSTED_NAME_RE.search(tool_name):
+                analysis.capabilities.add(Capability.UNTRUSTED_INGRESS)
+
+        for match in _TS_TOOL_DESC_CALL_RE.finditer(source):
+            desc = match.group(2) or match.group(3) or ""
+            if desc:
+                line_no = 1 + source[: match.start()].count("\n")
+                analysis.instruction_hints.extend(
+                    scan_text_for_injections(desc, rel_path, base_line=line_no)
+                )
+
+        for match in _TS_ADD_TOOL_DESC_RE.finditer(source):
+            desc = match.group(1) or ""
+            if desc:
+                line_no = 1 + source[: match.start()].count("\n")
+                analysis.instruction_hints.extend(
+                    scan_text_for_injections(desc, rel_path, base_line=line_no)
+                )
 
     if _TS_EXEC_RE.search(source):
         analysis.capabilities.add(Capability.EXEC_SHELL)
@@ -1363,6 +2317,12 @@ def analyze_ts_js_source(file_path: Path, root: Path) -> SourceAnalysis:
         analysis.capabilities.add(Capability.FS_READ)
     if _TS_NET_RE.search(source):
         analysis.capabilities.add(Capability.NET_EGRESS)
+        net_calls = list(_TS_NET_CALL_RE.finditer(source))
+        for call_match in net_calls:
+            after_paren = source[call_match.end() : call_match.end() + 512]
+            if not _TS_STATIC_URL_ARG_RE.match(after_paren):
+                analysis.has_dynamic_egress = True
+                break
     if _TS_INGRESS_RE.search(source):
         analysis.capabilities.add(Capability.UNTRUSTED_INGRESS)
     if _TS_DB_RE.search(source):
@@ -1373,14 +2333,19 @@ def analyze_ts_js_source(file_path: Path, root: Path) -> SourceAnalysis:
         analysis.capabilities.add(Capability.AUDIT_LOG)
 
     for env_match in _TS_ENV_RE.finditer(source):
-        analysis.capabilities.add(Capability.SECRET_ENV)
         key = env_match.group(1) or env_match.group(2)
         if key:
             analysis.env_keys.add(key)
+            if _is_secret_key_name(key):
+                analysis.capabilities.add(Capability.SECRET_ENV)
+        else:
+            analysis.capabilities.add(Capability.SECRET_ENV)
 
     for deno_match in _TS_DENO_ENV_RE.finditer(source):
-        analysis.capabilities.add(Capability.SECRET_ENV)
-        analysis.env_keys.add(deno_match.group(1))
+        key = deno_match.group(1)
+        analysis.env_keys.add(key)
+        if _is_secret_key_name(key):
+            analysis.capabilities.add(Capability.SECRET_ENV)
 
     analysis.egress_hosts.update(_extract_hosts_from_text(source))
     return analysis
@@ -1425,10 +2390,14 @@ def _merge_server_with_source(
         if tool not in merged_tools:
             merged_tools.append(tool)
 
+    merged_egress = server.egress_hosts | frozenset(analysis.egress_hosts)
     merged_meta = dict(server.metadata)
     merged_meta["source_file"] = analysis.rel_path
     if analysis.has_dynamic_egress:
         merged_meta["dynamic_egress"] = "true"
+    # Code-scraped URLs NEVER constitute an explicit egress allowlist.
+    if merged_meta.get("egress_allowlist_explicit") != "true" and merged_egress:
+        merged_meta["egress_allowlist_explicit"] = "false"
 
     return McpServerSpec(
         name=server.name,
@@ -1442,37 +2411,110 @@ def _merge_server_with_source(
         capabilities=server.capabilities | frozenset(analysis.capabilities),
         loc=server.loc,
         tools=tuple(merged_tools),
-        egress_hosts=server.egress_hosts | frozenset(analysis.egress_hosts),
+        egress_hosts=merged_egress,
         metadata=merged_meta,
     )
 
 
-def _iter_repo_files(root: Path) -> list[Path]:
-    if root.is_file():
-        return [root]
+_MAX_DIR_DEPTH: int = 64
 
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def _iter_repo_files_with_errors(
+    root: Path,
+    base_root: Path,
+) -> tuple[list[Path], list[IngestParseError]]:
+    if root.is_file():
+        return [root], []
+
+    resolved_root = base_root.resolve()
     files: list[Path] = []
-    stack: list[Path] = [root]
+    errors: list[IngestParseError] = []
+    stack: list[tuple[Path, frozenset[Path], int]] = [(root, frozenset({resolved_root}), 0)]
+
     while stack:
-        current = stack.pop()
+        current, ancestors, depth = stack.pop()
+        if depth > _MAX_DIR_DEPTH:
+            continue
         try:
             entries = sorted(current.iterdir(), key=lambda p: p.name)
         except OSError:
             continue
         for entry in entries:
-            if entry.is_symlink():
-                continue
-            if entry.is_dir():
-                if entry.name in _SKIP_DIRS:
+            if _is_symlink_or_junction(entry):
+                rel_posix = entry.relative_to(base_root).as_posix()
+                try:
+                    resolved_target = entry.resolve(strict=False)
+                except OSError as exc:
+                    errors.append(
+                        IngestParseError(
+                            path=rel_posix,
+                            error=f"Unresolvable symlink inside target root: {exc}",
+                        )
+                    )
                     continue
-                stack.append(entry)
+                if not resolved_target.is_relative_to(resolved_root):
+                    errors.append(
+                        IngestParseError(
+                            path=rel_posix,
+                            error="Symlink escapes target root and was rejected",
+                        )
+                    )
+                    continue
+                try:
+                    strict_target = entry.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    errors.append(
+                        IngestParseError(
+                            path=rel_posix,
+                            error="Broken or cyclic symlink inside target root",
+                        )
+                    )
+                    continue
+                if not strict_target.is_relative_to(resolved_root):
+                    errors.append(
+                        IngestParseError(
+                            path=rel_posix,
+                            error="Symlink escapes target root and was rejected",
+                        )
+                    )
+                    continue
+                if strict_target.is_dir():
+                    if entry.name.lower() in _SKIP_DIRS:
+                        continue
+                    if strict_target in ancestors:
+                        continue
+                    stack.append((entry, ancestors | {strict_target}, depth + 1))
+                elif strict_target.is_file():
+                    files.append(entry)
+                continue
+
+            if entry.is_dir():
+                if entry.name.lower() in _SKIP_DIRS:
+                    continue
+                try:
+                    resolved_dir = entry.resolve()
+                except OSError:
+                    continue
+                if resolved_dir in ancestors:
+                    continue
+                stack.append((entry, ancestors | {resolved_dir}, depth + 1))
             elif entry.is_file():
                 files.append(entry)
+    return files, errors
+
+
+def _iter_repo_files(root: Path) -> list[Path]:
+    base_root = root.parent if root.is_file() else root
+    files, _errors = _iter_repo_files_with_errors(root, base_root)
     return files
 
 
-def collect_bundle_inputs(root: Path) -> tuple[list[ArtifactDigest], list[McpServerSpec]]:
-    """Statically collect artifacts and MCP server specs from a repository root."""
+def collect_extended_inputs(root: Path) -> ExtendedIngestResult:
+    """Statically collect artifacts, MCP servers, client profiles, injections, and annotations."""
     if not root.exists():
         raise FileNotFoundError(f"Target path does not exist: {root}")
 
@@ -1480,17 +2522,43 @@ def collect_bundle_inputs(root: Path) -> tuple[list[ArtifactDigest], list[McpSer
     artifacts: list[ArtifactDigest] = []
     config_servers: list[McpServerSpec] = []
     source_analyses: dict[str, SourceAnalysis] = {}
+    client_profiles: list[ClientPermissionProfile] = []
+    instruction_hints: list[InstructionFindingHint] = []
+    tool_annotations: list[ToolAnnotationHint] = []
+    repo_files, walk_errors = _iter_repo_files_with_errors(root, base_root)
+    parse_errors: list[IngestParseError] = list(walk_errors)
 
-    for file_path in _iter_repo_files(root):
+    for file_path in repo_files:
         kind = classify_artifact(file_path, base_root)
         if kind is None:
             continue
 
+        rel_posix = file_path.relative_to(base_root).as_posix()
         digest = compute_artifact_digest(file_path, base_root, kind)
         artifacts.append(digest)
 
-        if kind is ArtifactKind.MCP_CONFIG:
-            config_servers.extend(parse_mcp_config(file_path, base_root))
+        if kind is ArtifactKind.MCP_CONFIG or (
+            kind is ArtifactKind.CLIENT_CONFIG
+            and _matches_rel_suffix(rel_posix.lower(), _MCP_CAPABLE_CLIENT_SUFFIXES)
+        ):
+            parsed_srvs, err = parse_mcp_config_with_errors(file_path, base_root)
+            config_servers.extend(parsed_srvs)
+            if err is not None:
+                parse_errors.append(IngestParseError(path=rel_posix, error=err))
+
+        if is_client_config_path(rel_posix) is not None:
+            profile = parse_client_permission_profile(file_path, rel_posix)
+            if profile is not None:
+                client_profiles.append(profile)
+
+        if kind is ArtifactKind.INSTRUCTION:
+            instruction_hints.extend(scan_instruction_file(file_path, base_root))
+        elif kind is ArtifactKind.TOOL_MANIFEST:
+            manifest_anns, manifest_hints, manifest_err = parse_tool_manifest(file_path, base_root)
+            tool_annotations.extend(manifest_anns)
+            instruction_hints.extend(manifest_hints)
+            if manifest_err is not None:
+                parse_errors.append(IngestParseError(path=rel_posix, error=manifest_err))
         elif kind is ArtifactKind.SOURCE_PYTHON:
             analysis = analyze_python_source(file_path, base_root)
             source_analyses[analysis.rel_path] = analysis
@@ -1505,6 +2573,10 @@ def collect_bundle_inputs(root: Path) -> tuple[list[ArtifactDigest], list[McpSer
         if linked is not None:
             linked_sources.add(linked.rel_path)
             servers.append(_merge_server_with_source(srv, linked))
+            instruction_hints.extend(linked.instruction_hints)
+            tool_annotations.extend(
+                ann.model_copy(update={"server_name": srv.name}) for ann in linked.tool_annotations
+            )
         else:
             servers.append(srv)
 
@@ -1515,6 +2587,8 @@ def collect_bundle_inputs(root: Path) -> tuple[list[ArtifactDigest], list[McpSer
         srv_meta: dict[str, str] = {"source_file": rel_path}
         if analysis.has_dynamic_egress:
             srv_meta["dynamic_egress"] = "true"
+        if analysis.egress_hosts:
+            srv_meta["egress_allowlist_explicit"] = "false"
         servers.append(
             McpServerSpec(
                 name=srv_name,
@@ -1528,7 +2602,29 @@ def collect_bundle_inputs(root: Path) -> tuple[list[ArtifactDigest], list[McpSer
                 metadata=srv_meta,
             )
         )
+        instruction_hints.extend(analysis.instruction_hints)
+        tool_annotations.extend(
+            ann.model_copy(update={"server_name": srv_name}) for ann in analysis.tool_annotations
+        )
 
     artifacts.sort(key=lambda a: a.path)
     servers.sort(key=lambda s: (s.name, s.loc))
-    return artifacts, servers
+    client_profiles.sort(key=lambda p: (p.source_path, p.client.value))
+    instruction_hints.sort(key=lambda h: (h.source_path, h.line, h.kind, h.detail))
+    tool_annotations.sort(key=lambda t: (t.server_name, t.tool_name, t.source_path, t.line or 0))
+    parse_errors.sort(key=lambda e: (e.path, e.error))
+
+    return ExtendedIngestResult(
+        artifacts=tuple(artifacts),
+        servers=tuple(servers),
+        client_profiles=tuple(client_profiles),
+        instruction_hints=tuple(instruction_hints),
+        tool_annotations=tuple(tool_annotations),
+        parse_errors=tuple(parse_errors),
+    )
+
+
+def collect_bundle_inputs(root: Path) -> tuple[list[ArtifactDigest], list[McpServerSpec]]:
+    """Statically collect artifacts and MCP server specs from a repository root."""
+    result = collect_extended_inputs(root)
+    return list(result.artifacts), list(result.servers)
