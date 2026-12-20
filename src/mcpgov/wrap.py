@@ -116,6 +116,12 @@ DEFAULT_DENY_GLOBS: tuple[str, ...] = (
     "**/mcpgov.lock.json",
 )
 
+# Committed, non-secret templates exempt from `**/.env.*`-style deny globs
+# (exact basename, compared lower-case). `.env`, `.env.local`, ... stay denied.
+_ENV_TEMPLATE_BASENAMES: frozenset[str] = frozenset(
+    {".env.example", ".env.sample", ".env.template", ".env.dist"}
+)
+
 DEFAULT_TAINT_CONFIG: dict[str, Any] = {
     "mode": "enforce",
     "state_file": DEFAULT_TAINT_STATE_REL_PATH,
@@ -484,6 +490,8 @@ _CLOUD_IMDS_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = froz
 )
 _CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
 
+URI_CREDENTIALS_MARKER = "REDACTED_MCPGOV_URI_CREDENTIALS"
+
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "private_key",
@@ -520,7 +528,8 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ),
     (
         "openai_key",
-        re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"),
+        # Strict shapes only: `sk-feature-branch-name` / `task-sk-123...` are identifiers.
+        re.compile(r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{40,}|\bsk-[A-Za-z0-9]{48}\b"),
         "[REDACTED:mcpgov:openai_key]",
     ),
     (
@@ -530,7 +539,8 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ),
     (
         "bearer_token",
-        re.compile(r"\bAuthorization\s*:\s*Bearer\s+\S+", re.IGNORECASE),
+        # Token charset only: `<token>`, `$TOKEN` and closing quotes/backticks stay intact.
+        re.compile(r"\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/=-]{20,}", re.IGNORECASE),
         "[REDACTED:mcpgov:bearer_token]",
     ),
     (
@@ -561,7 +571,9 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "uri_credentials",
         re.compile(r"://([^/\s:@]*):([^/\s@]+)@"),
-        "://[REDACTED:mcpgov:uri_credentials]@",
+        # Must not match its own pattern (no ':' before '@'), so redacted reads stay
+        # distinguishable from plaintext credentials on write-back.
+        "://" + URI_CREDENTIALS_MARKER + "@",
     ),
 )
 
@@ -681,6 +693,13 @@ def _normalize_signing_config(raw_signing: Any) -> dict[str, Any]:
     return signing_cfg
 
 
+def _optional_bool(value: Any, field: str) -> bool | None:
+    """Normalize an optional boolean policy field (`None` means inherit)."""
+    if value is None or isinstance(value, bool):
+        return value
+    raise ValueError(f"Policy {field} must be true, false, or omitted")
+
+
 def load_policy_dict(path: Path) -> dict[str, Any]:
     """Load and normalize `mcpgov.yaml` using only stdlib + `yaml.safe_load`."""
     raw_text = path.read_text(encoding="utf-8")
@@ -784,6 +803,10 @@ def load_policy_dict(path: Path) -> dict[str, Any]:
             "deny_tools": [str(t) for t in (cfg.get("deny_tools") or [])],
             "arg_rules": arg_rules,
             "tool_tags": tool_tags,
+            "block_outbound_secrets": _optional_bool(
+                cfg.get("block_outbound_secrets"),
+                f"servers.{srv_name}.block_outbound_secrets",
+            ),
         }
 
     return {
@@ -915,7 +938,10 @@ def _matches_any_deny_glob(rel_posix: str, deny_globs: Sequence[str]) -> str | N
     candidates = {cleaned, ntfs_stripped}
     for glob_pat in deny_globs:
         rx = _compile_glob_regex(glob_pat)
+        is_env_star = glob_pat.replace("\\", "/").rsplit("/", 1)[-1] == ".env.*"
         for cand in candidates:
+            if is_env_star and cand.rsplit("/", 1)[-1] in _ENV_TEMPLATE_BASENAMES:
+                continue
             if rx.match(cand):
                 return glob_pat
     return None
@@ -1581,12 +1607,60 @@ def validate_url_allow_domains(
     return True, "ok"
 
 
+# Documented, public, non-secret example values (vendor docs / jwt.io) and obvious
+# placeholders. Checked per match, so the regexes stay strict for real values.
+_PUBLIC_EXAMPLE_LITERALS: frozenset[str] = frozenset(
+    {"AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}
+)
+_JWT_IO_SAMPLE_SIGNATURE = "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+_PLACEHOLDER_URI_PASSWORDS: frozenset[str] = frozenset(
+    {"password", "pass", "changeme", "secret", "example", "postgres", "root", "admin"}
+)
+_PLACEHOLDER_URI_PASSWORD_RE = re.compile(r"\$\{[^}]*\}|<[^>]*>|\$[A-Za-z_][A-Za-z0-9_]*")
+_LOCAL_URI_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1", "[::1]", "db"})
+_URI_HOST_RE = re.compile(r"\[[^\]/\s]*\]|[^/\s:?#\[\]]*")
+_EXAMPLE_AWARE_KINDS: frozenset[str] = frozenset({"aws_access_key", "jwt", "uri_credentials"})
+
+
+def _is_public_example_match(kind: str, m: re.Match[str]) -> bool:
+    """Return True when a credential-pattern match is a known public example value."""
+    value = m.group(0)
+    if value in _PUBLIC_EXAMPLE_LITERALS:
+        return True
+    if kind == "aws_access_key":
+        return value.endswith("EXAMPLE")
+    if kind == "jwt":
+        return value.endswith(_JWT_IO_SAMPLE_SIGNATURE)
+    if kind == "uri_credentials":
+        password = m.group(2)
+        if password.lower() in _PLACEHOLDER_URI_PASSWORDS:
+            return True
+        if _PLACEHOLDER_URI_PASSWORD_RE.fullmatch(password):
+            return True
+        host_m = _URI_HOST_RE.match(m.string, m.end())
+        return host_m is not None and host_m.group(0).lower() in _LOCAL_URI_HOSTS
+    return False
+
+
 def redact_secrets_in_text(text: str) -> tuple[str, list[str]]:
     """Redact known credential patterns in text, returning `(redacted, matched_kinds)`."""
     kinds: list[str] = []
     out = text
     for kind, rx, repl in _SECRET_PATTERNS:
-        new_out, count = rx.subn(repl, out)
+        if kind in _EXAMPLE_AWARE_KINDS:
+            hits = 0
+
+            def _repl(m: re.Match[str], _kind: str = kind, _r: str = repl) -> str:
+                nonlocal hits
+                if _is_public_example_match(_kind, m):
+                    return m.group(0)
+                hits += 1
+                return _r
+
+            new_out = rx.sub(_repl, out)
+            count = hits
+        else:
+            new_out, count = rx.subn(repl, out)
         if count > 0:
             kinds.append(kind)
             out = new_out
@@ -1622,54 +1696,98 @@ def redact_secrets_in_obj(obj: Any) -> tuple[Any, list[str]]:
 
 
 # Gate 5B: high-precision outbound credential detection (pre-vault-substitution).
-# Broad output-redaction patterns (generic `Authorization: Bearer <anything>` and
-# loose `sk-...`) are replaced by strict variants so legitimate blind-vault handles
+# Shares the strict `_SECRET_PATTERNS` with Gate 8, so blind-vault handles
 # (`Bearer mcpgov://secret/NAME`) and identifiers like `sk-feature-branch-name` pass.
-_OUTBOUND_EXCLUDED_KINDS: frozenset[str] = frozenset({"bearer_token", "openai_key"})
-_OUTBOUND_OPENAI_RE = re.compile(
-    r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{40,}|\bsk-[A-Za-z0-9]{48}\b"
-)
-_OUTBOUND_BEARER_RE = re.compile(
-    r"\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/=-]{20,}", re.IGNORECASE
+# `redaction_marker` reports placeholders that mcpgov itself wrote into earlier
+# output: sending them back (edit loop) would overwrite real file content.
+REDACTION_MARKER_KIND = "redaction_marker"
+_REDACTION_MARKER_RE = re.compile(
+    r"\[REDACTED:(?:mcpgov:|vault:|prompt-injection-stripped\]|exfil-image-blocked\]"
+    r"|excessive-nesting\])|" + URI_CREDENTIALS_MARKER
 )
 
 
-def _detect_outbound_secrets_in_text(text: str) -> list[str]:
+def _detect_outbound_secrets_in_text(text: str, *, check_credentials: bool = True) -> list[str]:
+    kinds: list[str] = []
+    if _REDACTION_MARKER_RE.search(text):
+        kinds.append(REDACTION_MARKER_KIND)
+    if not check_credentials:
+        return kinds
     if "mcpgov://secret/" in text:
         text = SECRET_HANDLE_RE.sub(" ", text)
-    kinds: list[str] = []
     for kind, rx, _ in _SECRET_PATTERNS:
-        if kind in _OUTBOUND_EXCLUDED_KINDS:
-            continue
-        if rx.search(text):
-            kinds.append(kind)
-    if _OUTBOUND_OPENAI_RE.search(text):
-        kinds.append("openai_key")
-    if _OUTBOUND_BEARER_RE.search(text):
-        kinds.append("bearer_token")
+        for m in rx.finditer(text):
+            if kind not in _EXAMPLE_AWARE_KINDS or not _is_public_example_match(kind, m):
+                kinds.append(kind)
+                break
     return kinds
 
 
-def detect_outbound_secrets(obj: Any, *, _depth: int = 0) -> list[str]:
+def detect_outbound_secrets(
+    obj: Any, *, check_credentials: bool = True, _depth: int = 0
+) -> list[str]:
     """Return credential kinds found in outbound tool arguments (keys and values).
 
     Blind-vault handles are stripped before matching, so only plaintext
-    credentials are reported. Values are never returned.
+    credentials are reported. Values are never returned. mcpgov redaction
+    placeholders are always reported as `redaction_marker`; with
+    `check_credentials=False` only that check runs.
     """
     if _depth > 64:
         return []
     if isinstance(obj, str):
-        return _detect_outbound_secrets_in_text(obj)
+        return _detect_outbound_secrets_in_text(obj, check_credentials=check_credentials)
     kinds: list[str] = []
     if isinstance(obj, list):
         for item in obj:
-            kinds.extend(detect_outbound_secrets(item, _depth=_depth + 1))
+            kinds.extend(
+                detect_outbound_secrets(
+                    item, check_credentials=check_credentials, _depth=_depth + 1
+                )
+            )
     elif isinstance(obj, Mapping):
         for key, val in obj.items():
             if isinstance(key, str):
-                kinds.extend(_detect_outbound_secrets_in_text(key))
-            kinds.extend(detect_outbound_secrets(val, _depth=_depth + 1))
+                kinds.extend(
+                    _detect_outbound_secrets_in_text(key, check_credentials=check_credentials)
+                )
+            kinds.extend(
+                detect_outbound_secrets(val, check_credentials=check_credentials, _depth=_depth + 1)
+            )
     return kinds
+
+
+def deny_hint(rule: str, reason: str, server: str) -> str:
+    """Return a short, secret-free hint naming the `mcpgov.yaml` key behind a deny."""
+    srv = server or "<server>"
+    if rule == "read_only":
+        return f"To allow: set servers.{srv}.read_only: false in mcpgov.yaml"
+    if rule == "unverified_read_only_tool":
+        return f"Call tools/list first, or set servers.{srv}.read_only: false in mcpgov.yaml"
+    if rule == "path_jail" and "deny_glob" in reason:
+        return "To allow: adjust defaults.deny_globs in mcpgov.yaml"
+    if rule == "outbound_secret_blocked":
+        return (
+            "Use a mcpgov://secret/<NAME> vault handle, or set "
+            f"servers.{srv}.block_outbound_secrets: false in mcpgov.yaml"
+        )
+    if rule == "url_allow_domains" and "allowed_domains" in reason:
+        return (
+            f"To allow: add the host to servers.{srv}.arg_rules[...].url_allow_domains"
+            ".allowed_domains in mcpgov.yaml"
+        )
+    if rule == "taint_trifecta_blocked":
+        return (
+            "To allow repeated lookups: add the host to taint.safe_egress_domains in "
+            "mcpgov.yaml, or run 'mcpgov taint reset' from your own terminal "
+            "(agents are denied this command)"
+        )
+    if rule == "tool_access":
+        return (
+            f"To allow: add the tool to servers.{srv}.allow_tools or remove it from "
+            f"servers.{srv}.deny_tools in mcpgov.yaml"
+        )
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -2897,6 +3015,16 @@ class StdioEnforcer:
             "arg_rules": dict(raw_srv.get("arg_rules") or {}),
             "tool_tags": normalized_tool_tags,
         }
+        srv_block_outbound = _optional_bool(
+            raw_srv.get("block_outbound_secrets"),
+            f"servers.{server_name}.block_outbound_secrets",
+        )
+        # Gate 5B credential DLP: per-server override, else inherit defaults.
+        self._block_outbound_secrets: bool = (
+            bool(self._defaults.get("block_outbound_secrets", True))
+            if srv_block_outbound is None
+            else srv_block_outbound
+        )
         self._command = list(command)
         if not self._command:
             raise ValueError("Wrapped server command cannot be empty")
@@ -3058,9 +3186,19 @@ class StdioEnforcer:
             del raw
 
     def _deny_response(
-        self, req_id: Any, rule: str, reason: str, *, force_jsonrpc_error: bool = False
+        self,
+        req_id: Any,
+        rule: str,
+        reason: str,
+        *,
+        force_jsonrpc_error: bool = False,
+        hint: str | None = None,
     ) -> dict[str, Any]:
         text = f"[mcpgov] Denied by policy ({rule}): {reason}"
+        if hint is None:
+            hint = deny_hint(rule, reason, self._server_name)
+        if hint:
+            text = f"{text.rstrip('. ')}. {hint}"
         if not force_jsonrpc_error and self._defaults["deny_mode"] == "tool_error":
             return {
                 "jsonrpc": "2.0",
@@ -3521,9 +3659,13 @@ class StdioEnforcer:
                 args_sha256=args_sha256,
             )
             if has_id:
-                actionable_reason = (
-                    f"{decision.reason}. Run 'mcpgov taint status' or 'mcpgov taint reset'."
-                )
+                if decision.rule == "taint_trifecta_blocked":
+                    # deny_hint() appends the safe_egress_domains / human-only reset advice.
+                    actionable_reason = f"{decision.reason}. Run 'mcpgov taint status' to inspect"
+                else:
+                    actionable_reason = (
+                        f"{decision.reason}. Run 'mcpgov taint status' or 'mcpgov taint reset'."
+                    )
                 self._send_to_client(
                     self._deny_response(
                         req_id,
@@ -3777,31 +3919,52 @@ class StdioEnforcer:
                     self._send_to_client(self._deny_response(req_id, arg_rule, arg_reason))
                 return
 
-            # Gate 5B: Outbound non-vault plaintext credential DLP (before Gate 6B blind handles)
-            if self._defaults.get("block_outbound_secrets", True):
-                outbound_kinds = detect_outbound_secrets(arguments)
-                if outbound_kinds:
-                    unique_kinds = sorted(set(outbound_kinds))
-                    reason = (
+            # Gate 5B: Outbound non-vault plaintext credential DLP (before Gate 6B blind handles).
+            # The redaction-marker check (write-back corruption guard) always runs.
+            outbound_kinds = detect_outbound_secrets(
+                arguments, check_credentials=self._block_outbound_secrets
+            )
+            if outbound_kinds:
+                unique_kinds = sorted(set(outbound_kinds))
+                credential_kinds = [k for k in unique_kinds if k != REDACTION_MARKER_KIND]
+                reason_parts: list[str] = []
+                if REDACTION_MARKER_KIND in unique_kinds:
+                    reason_parts.append(
+                        "Blocked tool arguments: content contains mcpgov redaction "
+                        "placeholders from an earlier read ([REDACTED:...]); writing it "
+                        "would overwrite real file content. Edit only the changed lines "
+                        "instead of writing back redacted output"
+                    )
+                if credential_kinds:
+                    reason_parts.append(
                         "Blocked outbound plaintext credential in tool arguments "
-                        f"({', '.join(unique_kinds)}); use a mcpgov://secret/<NAME> "
-                        "blind vault handle instead"
+                        f"({', '.join(credential_kinds)})"
                     )
-                    self._audit.log(
-                        event="tool_call",
-                        decision="deny",
-                        method="tools/call",
-                        tool=tool_name,
-                        rule="outbound_secret_blocked",
-                        reason=reason,
-                        severity="CRITICAL",
-                        args_sha256=pre_sub_args_sha256,
-                    )
-                    if has_id:
-                        self._send_to_client(
-                            self._deny_response(req_id, "outbound_secret_blocked", reason)
+                reason = "; ".join(reason_parts)
+                self._audit.log(
+                    event="tool_call",
+                    decision="deny",
+                    method="tools/call",
+                    tool=tool_name,
+                    rule="outbound_secret_blocked",
+                    reason=reason,
+                    severity="CRITICAL",
+                    args_sha256=pre_sub_args_sha256,
+                )
+                if has_id:
+                    self._send_to_client(
+                        self._deny_response(
+                            req_id,
+                            "outbound_secret_blocked",
+                            reason,
+                            hint=(
+                                None
+                                if credential_kinds
+                                else "Nothing was sent to the server, so no file was modified"
+                            ),
                         )
-                    return
+                    )
+                return
 
             # Gate 6: Cross-server runtime taint guard (Lethal Trifecta circuit breaker)
             merged_arg_rules = self._merged_arg_rules(tool_name)

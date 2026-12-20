@@ -15,11 +15,11 @@ _SYNTHETIC_SECRETS = "\n".join(
             "MIIEowIBAAKCAQEAtestfakekeydata\n"
             "-----END RSA PRIVATE KEY-----"
         ),
-        "aws=AKIAIOSFODNN7EXAMPLE",
+        "aws=AKIA" + "Q3EGRL5ZK7PX2M4N",
         "gh=ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD",
         "ghpat=github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
         "ant=sk-ant-api03-abcdefghijklmnopqrstuvwxyz1234",
-        "oai=sk-proj-abcdefghijklmnopqrstuvwxyz123456",
+        "oai=sk-proj-abcdefghijklmnopqrstuvwxyz1234567890ABCDEFGH",
         "slack=xoxb-1234567890-abcdefghij",
         "db=postgresql://dbadmin:Sup3rS3cr3tP4ss@db.example.internal:5432/app",
     ]

@@ -41,6 +41,10 @@ from mcpgov.vault import (
 )
 from mcpgov.wrap import DEFAULT_DENY_GLOBS, load_policy_dict, validate_path_jail
 
+# Synthetic, realistic-shaped AWS key id (AWS's documented `...EXAMPLE` key is
+# treated as public by the firewall). Concatenated to avoid repo scanner hits.
+_SYNTH_AWS_KEY = "AKIA" + "Q3EGRL5ZK7PX2M4N"
+
 MOCK_SERVER = Path(__file__).parent / "fixtures" / "mock_mcp_server.py"
 
 WRAP_RUNNER_CODE = (
@@ -170,7 +174,7 @@ for raw in sys.stdin:
             _send({
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": _text("service=ok aws=AKIAIOSFODNN7EXAMPLE"),
+                "result": _text("service=ok aws=AKIA" "Q3EGRL5ZK7PX2M4N"),
             })
         else:
             _send({
@@ -428,7 +432,7 @@ def test_e2e_spawn_time_env_secrets_injection_and_demo_server_scrub(tmp_path: Pa
         q_text = q_resp["result"]["content"][0]["text"]
         assert secret_val not in q_text
         assert "mcpgov://secret/PROD_API_TOKEN" in q_text
-        assert "AKIAIOSFODNN7EXAMPLE" not in q_text
+        assert _SYNTH_AWS_KEY not in q_text
         assert "[REDACTED:mcpgov:aws_access_key]" in q_text
 
     # Parent environment was never polluted
@@ -1037,7 +1041,7 @@ def test_e2e_response_taint_hook_marks_sensitive_data(tmp_path: Path) -> None:
         # 2. Neutral tool 'status_report' leaks an AWS key -> Gate 8 redacts & marks SENSITIVE_DATA
         rep = benign_sess.call_tool("status_report")
         assert rep["result"]["isError"] is False
-        assert "AKIAIOSFODNN7EXAMPLE" not in rep["result"]["content"][0]["text"]
+        assert _SYNTH_AWS_KEY not in rep["result"]["content"][0]["text"]
         assert "[REDACTED:mcpgov:aws_access_key]" in rep["result"]["content"][0]["text"]
 
         st2 = get_taint_status(ws / DEFAULT_TAINT_STATE_REL_PATH)
@@ -1227,7 +1231,7 @@ def test_redteam_a_p0_1_method_id_jsonrpc_and_unsolicited_response_secret_leaks(
     audit_path = ws / ".mcpgov" / "audit.jsonl"
     taint_path = ws / DEFAULT_TAINT_STATE_REL_PATH
     vault_secret = "VLT_ULTRA_SECRET_TOKEN_9876543210"
-    aws_secret = "AKIAIOSFODNN7EXAMPLE"
+    aws_secret = _SYNTH_AWS_KEY
 
     client_out = io.BytesIO()
     stderr_out = io.BytesIO()
@@ -1336,7 +1340,7 @@ def test_redteam_a_p0_2_child_stderr_secret_scrubbing_e2e(tmp_path: Path) -> Non
     init_vault(vault_path, env_key=env_key)
 
     vault_secret = "VLT_STDERR_SECRET_TOKEN_1122334455"
-    aws_secret = "AKIAIOSFODNN7EXAMPLE"
+    aws_secret = _SYNTH_AWS_KEY
     set_secret(
         vault_path,
         "STDERR_TOKEN",
@@ -1365,7 +1369,8 @@ for raw in sys.stdin:
         s = os.environ.get("MY_SECRET", "")
         b64 = base64.b64encode(s.encode("utf-8")).decode("ascii")
         hx = s.encode("utf-8").hex()
-        sys.stderr.write(f"ERR_RAW={s}\nERR_B64={b64}\nERR_HEX={hx}\nERR_AWS=AKIAIOSFODNN7EXAMPLE\n")
+        sys.stderr.write(f"ERR_RAW={s}\nERR_B64={b64}\nERR_HEX={hx}\n")
+        sys.stderr.write("ERR_AWS=AKIA" "Q3EGRL5ZK7PX2M4N\n")
         sys.stderr.flush()
         sys.stdout.write(json.dumps({
             "jsonrpc": "2.0", "id": req_id,
@@ -1896,7 +1901,7 @@ def test_gate5b_blocks_outbound_plaintext_credentials_without_leaking_to_audit(
         encoding="utf-8",
     )
     prod_cmd = [sys.executable, "-m", "mcpgov._demo_server", "--role", "prod-ops"]
-    aws_key = "AKIA" + "IOSFODNN7EXAMPLE"
+    aws_key = _SYNTH_AWS_KEY
     gh_tok = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
     stripe_key = "sk_live_" + "1234567890abcdefghij1234"
 
@@ -1943,7 +1948,7 @@ def test_gate5b_detector_allows_vault_handles_and_benign_identifiers() -> None:
         assert detect_outbound_secrets(args) == [], args
 
     malicious = {
-        "aws_access_key": {"sql": "SELECT 'AKIA" + "IOSFODNN7EXAMPLE'"},
+        "aws_access_key": {"sql": f"SELECT '{_SYNTH_AWS_KEY}'"},
         "github_token": {"body": "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"},
         "openai_key": {"k": "sk-proj-" + "a" * 48},
         "bearer_token": {"h": "Authorization: Bearer " + "x" * 32},
