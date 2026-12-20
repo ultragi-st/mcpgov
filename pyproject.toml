@@ -1,17 +1,24 @@
 [build-system]
-requires = ["hatchling>=1.25"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
 name = "mcpgov"
 version = "0.1.0"
 description = "Zero-execution, offline MCP & Agent Governance Evidence Compiler emitting OSCAL 1.1.2, SARIF 2.1.0, and EU AI Act Annex IV artifacts."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "pydantic>=2.8",
     "pyyaml>=6.0",
     "jsonschema>=4.23",
 ]
+
+[project.urls]
+Repository = "https://github.com/ultragi-st/mcpgov"
+Issues = "https://github.com/ultragi-st/mcpgov/issues"
 
 [project.scripts]
 mcpgov = "mcpgov.cli:main"
