@@ -13,6 +13,7 @@ from mcpgov.models import (
     AssessmentStatus,
     AuditBundle,
     Capability,
+    ClientPermissionProfile,
     ControlAssessment,
     Finding,
     FlowEdge,
@@ -21,6 +22,7 @@ from mcpgov.models import (
 )
 
 __all__ = [
+    "SARIF_RULE_METADATA",
     "to_annex_iv_markdown",
     "to_json",
     "to_oscal_assessment_results",
@@ -32,8 +34,314 @@ _SARIF_SCHEMA_URI = "https://json.schemastore.org/sarif-2.1.0.json"
 _SARIF_VERSION = "2.1.0"
 _OSCAL_VERSION = "1.1.2"
 _TOOL_NAME = "mcpgov"
-_TOOL_INFO_URI = "https://github.com/mcpgov/mcpgov"
+_TOOL_INFO_URI = "https://github.com/ultragi-st/mcpgov"
 _UUID_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "https://mcpgov.dev/ns/oscal/v1")
+
+SARIF_RULE_METADATA: dict[str, dict[str, Any]] = {
+    "MCP-SC-001": {
+        "name": "UnpinnedMcpServerDependency",
+        "shortDescription": "Unpinned MCP server package, runner, or mutable version reference",
+        "fullDescription": (
+            "An MCP server is invoked via an ephemeral package/container runner without an exact "
+            "immutable version, commit SHA, or SHA-256 digest, or declares a mutable version ref."
+        ),
+        "help": (
+            "Pin ephemeral runners (npx/uvx/docker/deno/pipx) to exact versions, 40-char commit "
+            "SHAs, or SHA-256 container digests, or run `mcpgov harden`."
+        ),
+        "tags": ("supply-chain", "pinning"),
+    },
+    "MCP-SC-002": {
+        "name": "MissingDependencyLockfile",
+        "shortDescription": "Missing dependency lockfile for MCP server provenance",
+        "fullDescription": (
+            "Active MCP servers were discovered without a committed dependency lockfile to verify "
+            "transitive package provenance."
+        ),
+        "help": (
+            "Commit a lockfile (uv.lock, package-lock.json, pnpm-lock.yaml, yarn.lock, or hashed "
+            "requirements.txt) covering MCP server dependencies."
+        ),
+        "tags": ("supply-chain", "provenance"),
+    },
+    "MCP-CFG-001": {
+        "name": "ShellOrInterpreterExecInConfig",
+        "shortDescription": "Shell wrapper, inline eval, or command injection in config",
+        "fullDescription": (
+            "An MCP server configuration invokes a shell interpreter, inline interpreter execution "
+            "(python -c, node -e, deno eval, powershell -File/-Command/-enc), git -c core.*, "
+            "find -exec, or shell metacharacters."
+        ),
+        "help": (
+            "Invoke the target executable directly via argv without shells or inline eval flags, "
+            "and enforce command boundaries with `mcpgov wrap --policy mcpgov.yaml`."
+        ),
+        "tags": ("command-injection", "shell-exec"),
+    },
+    "MCP-CFG-002": {
+        "name": "InsecureOrDeprecatedTransport",
+        "shortDescription": "Cleartext non-loopback HTTP or deprecated SSE MCP transport",
+        "fullDescription": (
+            "A remote MCP server uses unencrypted HTTP over a non-loopback address or the "
+            "deprecated SSE transport instead of Streamable HTTP over TLS."
+        ),
+        "help": "Migrate remote MCP servers to Streamable HTTP over HTTPS (TLS 1.2+).",
+        "tags": ("transport-security", "tls"),
+    },
+    "MCP-CFG-003": {
+        "name": "OverbroadSecretExposure",
+        "shortDescription": "Overbroad or unpinned-runner secret credential exposure",
+        "fullDescription": (
+            "An MCP server exposes secret environment variables to an unpinned ephemeral runner, "
+            "passes high-privilege/broad secrets, or combines secrets with risky capabilities "
+            "without human approval."
+        ),
+        "help": (
+            "Pin third-party runners, scope least-privilege short-lived tokens per server, and "
+            "isolate credentials via `mcpgov wrap --policy mcpgov.yaml`."
+        ),
+        "tags": ("secrets", "least-privilege"),
+    },
+    "MCP-CFG-004": {
+        "name": "MissingOrWildcardEgressAllowlist",
+        "shortDescription": "Missing or wildcard network egress allowlist",
+        "fullDescription": (
+            "An MCP server with outbound network capabilities has no explicit non-wildcard "
+            "egress host allowlist."
+        ),
+        "help": (
+            "Enforce outbound domain boundaries with OS `sandbox.enabled` network rules or "
+            "`mcpgov wrap --policy mcpgov.yaml`."
+        ),
+        "tags": ("network-egress", "containment"),
+    },
+    "MCP-CFG-005": {
+        "name": "PathTraversalOrOverbroadMount",
+        "shortDescription": "Workspace-escaping path traversal or overbroad host/container mount",
+        "fullDescription": (
+            "An MCP server passes '..' paths escaping the repository root, mounts broad/sensitive "
+            "host paths (/, C:\\, ~, ~/.ssh, ~/.aws, ~/.gnupg, /etc, docker.sock), or enables "
+            "--privileged / --network=host."
+        ),
+        "help": (
+            "Restrict mounts strictly within the workspace root, remove escaping '..' segments "
+            "and privileged container flags, and enforce OS `sandbox.enabled`."
+        ),
+        "tags": ("path-traversal", "filesystem-isolation"),
+    },
+    "MCP-CFG-006": {
+        "name": "MalformedConfigFailClosed",
+        "shortDescription": "Malformed MCP configuration or tool manifest failed to parse",
+        "fullDescription": (
+            "A recognized MCP configuration file or tool manifest could not be parsed due to "
+            "JSON/JSONC/TOML syntax or structural errors; fail-closed reporting prevents silent "
+            "bypass of static governance checks."
+        ),
+        "help": (
+            "Repair syntax or schema errors in the configuration/manifest file and re-run "
+            "`mcpgov audit` to ensure complete static verification."
+        ),
+        "tags": ("fail-closed", "configuration"),
+    },
+    "MCP-AST-001": {
+        "name": "UnsandboxedShellOrDynamicEval",
+        "shortDescription": "Unsandboxed shell execution or dynamic code evaluation sink",
+        "fullDescription": (
+            "Server source code invokes shell execution or dynamic eval/exec sinks without a "
+            "declared sandbox boundary."
+        ),
+        "help": (
+            "Remove dynamic eval/shell sinks or isolate execution via OS `sandbox.enabled` and "
+            "`mcpgov wrap --policy mcpgov.yaml`."
+        ),
+        "tags": ("code-execution", "sandbox"),
+    },
+    "MCP-AST-002": {
+        "name": "UnsandboxedFilesystemWrite",
+        "shortDescription": "Unsandboxed filesystem write capability",
+        "fullDescription": (
+            "Server source code or configuration permits filesystem writes without a declared "
+            "sandbox or workspace root restriction."
+        ),
+        "help": (
+            "Confine writes to an explicit workspace root via OS `sandbox.enabled`, native "
+            "`permissions.deny`, and `mcpgov wrap --policy mcpgov.yaml`."
+        ),
+        "tags": ("filesystem", "sandbox"),
+    },
+    "MCP-AST-003": {
+        "name": "UnconstrainedProgrammaticEgress",
+        "shortDescription": "Unconstrained programmatic network egress in tool implementation",
+        "fullDescription": (
+            "Tool code performs outbound HTTP/WebSocket/socket requests without an explicit "
+            "operator-approved egress host allowlist."
+        ),
+        "help": (
+            "Validate outbound URLs against a static allowlist in code and enforce egress limits "
+            "via OS `sandbox.enabled` or `mcpgov wrap --policy mcpgov.yaml`."
+        ),
+        "tags": ("network-egress", "exfiltration"),
+    },
+    "MCP-PERM-001": {
+        "name": "DestructiveOperationWithoutHitl",
+        "shortDescription": "Destructive MCP tool or capability lacks HITL approval",
+        "fullDescription": (
+            "An MCP server exposes destructive tools or mutating/exec capabilities without a "
+            "human-in-the-loop approval gate."
+        ),
+        "help": (
+            "Gate destructive operations with native client `permissions.ask`/`permissions.deny` "
+            "rules or `mcpgov wrap --policy mcpgov.yaml`."
+        ),
+        "tags": ("human-oversight", "least-privilege"),
+    },
+    "MCP-PERM-002": {
+        "name": "MissingAuditLogging",
+        "shortDescription": "Missing audit-logging hook for MCP server",
+        "fullDescription": (
+            "An MCP server exposes privileged capabilities or tools without verified structured "
+            "audit logging."
+        ),
+        "help": (
+            "Wrap the server with `mcpgov wrap --policy mcpgov.yaml` or emit structured audit "
+            "logs for all tool invocations."
+        ),
+        "tags": ("audit-logging", "record-keeping"),
+    },
+    "MCP-FLOW-001": {
+        "name": "LethalTrifectaExfiltrationPath",
+        "shortDescription": "Compositional Lethal Trifecta exfiltration path across MCP servers",
+        "fullDescription": (
+            "Combined MCP servers provide untrusted ingress, private data/secret access, and "
+            "unguarded network egress without a HITL gate or explicit strict egress allowlist."
+        ),
+        "help": (
+            "Break the lethal trifecta with `mcpgov wrap --policy mcpgov.yaml`, native client "
+            "`permissions.deny`, OS `sandbox.enabled`, or workspace isolation."
+        ),
+        "tags": ("lethal-trifecta", "data-exfiltration", "compositional-risk"),
+    },
+    "MCP-FLOW-002": {
+        "name": "UntrustedIngressToShellExec",
+        "shortDescription": "Untrusted ingress to unguarded shell execution path",
+        "fullDescription": (
+            "Untrusted external content ingested by one MCP server can drive unapproved shell "
+            "execution on another server."
+        ),
+        "help": (
+            "Gate shell execution with `mcpgov wrap --policy mcpgov.yaml`, native client "
+            "`permissions.deny`, OS `sandbox.enabled`, or session isolation."
+        ),
+        "tags": ("prompt-injection", "command-execution", "compositional-risk"),
+    },
+    "MCP-AGENT-001": {
+        "name": "AgentAutoApproveOrBypassMode",
+        "shortDescription": "Unrestricted agent auto-approval, bypass mode, or classifier auto",
+        "fullDescription": (
+            "An AI coding client profile disables human approval via yolo/bypass mode "
+            "(bypassPermissions, global.autoApprove, approval_policy=never without strict "
+            "sandbox, OpenCode allow-all, Gemini autoAccept/trust=true, Cursor wildcard "
+            "mcpAllowlist) or delegates approval to a non-deterministic LLM classifier."
+        ),
+        "help": (
+            "Disable blanket auto-approval and bypass modes, enforce deterministic "
+            "`permissions.deny`/`permissions.ask` rules and OS `sandbox.enabled`, or run "
+            "`mcpgov harden`."
+        ),
+        "tags": ("client-permissions", "human-oversight", "least-privilege"),
+    },
+    "MCP-AGENT-002": {
+        "name": "ShellAllowlistBypass",
+        "shortDescription": "Shell allowlist permits wildcard, runner, or flag-injectable exec",
+        "fullDescription": (
+            "An AI client shell allowlist auto-approves wildcards, shell/interpreter runners "
+            "(sh, bash, python, node, npx, uvx, docker, kubectl, env, xargs), or flag-injectable "
+            "binaries (git, find, tar, sed, awk, curl, wget) without matching DENY guards."
+        ),
+        "help": (
+            "Replace wildcard and broad binary shell allow rules with narrow subcommands, add "
+            "explicit `permissions.deny` rules blocking dangerous flags (git -c, --ext-diff, "
+            "--upload-pack, find -exec, tar --checkpoint-action), and enable OS `sandbox.enabled`."
+        ),
+        "tags": ("client-permissions", "shell-bypass", "command-injection"),
+    },
+    "MCP-AGENT-003": {
+        "name": "CompositionalSelfApprovalEscalation",
+        "shortDescription": "Auto-approved writes without control-plane DENY protection",
+        "fullDescription": (
+            "An AI client profile enables auto-approved filesystem writes (acceptEdits, "
+            "edit=allow, edits.autoApprove) without explicit DENY rules protecting agent "
+            "control-plane files (.claude/**, .mcp.json, .cursor/**, .vscode/**, .git/hooks/**, "
+            ".git/config, mcpgov.*), allowing the agent to rewrite its own permissions."
+        ),
+        "help": (
+            "Add explicit `permissions.deny` rules protecting `.claude/**`, `.mcp.json`, "
+            "`.cursor/**`, `.vscode/**`, `.git/hooks/**`, `.git/config`, and `mcpgov.*` "
+            "(or run `mcpgov harden`)."
+        ),
+        "tags": ("client-permissions", "self-escalation", "control-plane"),
+    },
+    "MCP-AGENT-004": {
+        "name": "UntrustedRepoHooksOrSecretExposure",
+        "shortDescription": "Committed execution hooks, auto-MCP, external dirs, or secret access",
+        "fullDescription": (
+            "A repository config defines committed lifecycle hooks/apiKeyHelper/headersHelper, "
+            "enables automatic project MCP execution (CVE-2025-59536), grants external directory "
+            "or wildcard URL auto-approval, or permits unsandboxed project file access without "
+            "blocking .env*, ~/.ssh, and ~/.aws."
+        ),
+        "help": (
+            "Remove committed execution hooks and `enableAllProjectMcpServers: true`, revoke "
+            "external directory and wildcard URL auto-approvals, enable OS `sandbox.enabled`, and "
+            "deny access to `.env*`, `~/.ssh/**`, and `~/.aws/**`."
+        ),
+        "tags": ("client-permissions", "cve-2025-59536", "repo-hooks", "secrets"),
+    },
+    "MCP-AGENT-005": {
+        "name": "ClientConfigHazardOrPrivilegeAsymmetry",
+        "shortDescription": "Client configuration footgun or cross-client privilege asymmetry",
+        "fullDescription": (
+            "A client configuration exhibits known safety footguns (deprecated policies, "
+            "legacy_conflict, silently dropped allowlist entries, misnamed keys, ${file:...} "
+            "interpolation, non-Windows sandbox caveats) or leaves one client permissive while "
+            "another client in the same repository enforces strict controls."
+        ),
+        "help": (
+            "Fix client-specific config hazards and harmonize least-privilege `permissions.deny` "
+            "and `sandbox.enabled` across all configured AI clients (run `mcpgov harden`)."
+        ),
+        "tags": ("client-permissions", "cross-client-asymmetry", "configuration"),
+    },
+    "MCP-INJ-001": {
+        "name": "InstructionOrMetadataInjection",
+        "shortDescription": "Trojan Unicode or prompt/command injection in instructions or tools",
+        "fullDescription": (
+            "An instruction file (CLAUDE.md, AGENTS.md, SKILL.md, .cursorrules, copilot "
+            "instructions) or MCP tool description contains invisible/BiDi/Tag Unicode "
+            "characters, hidden HTML comment directives, or dangerous execution instructions."
+        ),
+        "help": (
+            "Remove invisible/BiDi/Tag Unicode characters, hidden HTML prompt overrides, and "
+            "dangerous directives from repository instructions and tool descriptions."
+        ),
+        "tags": ("prompt-injection", "trojan-unicode", "supply-chain"),
+    },
+    "MCP-SCHEMA-001": {
+        "name": "DishonestAnnotationOrUnsafeInputSchema",
+        "shortDescription": "Dishonest MCP ToolAnnotations or unconstrained high-risk inputSchema",
+        "fullDescription": (
+            "An MCP tool advertises readOnlyHint=true or destructiveHint=false despite mutating "
+            "or shell-executing capabilities/names, or exposes unconstrained free-form string "
+            "parameters (command, cmd, shell, sql, query, script, code) or additionalProperties."
+        ),
+        "help": (
+            "Correct MCP ToolAnnotations to match actual behavior, add `enum`/`pattern` "
+            "constraints and `additionalProperties: false` to inputSchema, and enforce runtime "
+            "validation with `mcpgov wrap --policy mcpgov.yaml`."
+        ),
+        "tags": ("tool-annotations", "input-schema", "prompt-injection"),
+    },
+}
 
 _SEVERITY_TO_SARIF_LEVEL: dict[Severity, str] = {
     Severity.CRITICAL: "error",
@@ -126,6 +434,13 @@ def _sorted_assessments(bundle: AuditBundle) -> list[ControlAssessment]:
     )
 
 
+def _sorted_client_profiles(bundle: AuditBundle) -> list[ClientPermissionProfile]:
+    return sorted(
+        bundle.client_profiles,
+        key=lambda p: (_normalize_uri(p.source_path), p.client.value, p.scope.value),
+    )
+
+
 def _control_framework_map(bundle: AuditBundle) -> dict[str, set[str]]:
     """Map control_id -> set of framework values from bundle assessments."""
     mapping: dict[str, set[str]] = {}
@@ -200,7 +515,10 @@ def to_sarif(bundle: AuditBundle) -> dict[str, Any]:
         group = rules_by_id[rule_id]
         # Pick highest-severity finding as representative for rule metadata
         rep = min(group, key=lambda f: (_SEVERITY_RANK[f.severity], f.finding_id))
+        rule_meta = SARIF_RULE_METADATA.get(rule_id)
         rule_tags: set[str] = set()
+        if rule_meta:
+            rule_tags.update(rule_meta.get("tags", ()))
         rule_controls: set[str] = set()
         remediations: list[str] = []
         for item in group:
@@ -211,9 +529,11 @@ def to_sarif(bundle: AuditBundle) -> dict[str, Any]:
 
         rule_obj: dict[str, Any] = {
             "id": rule_id,
-            "name": rep.title,
-            "shortDescription": {"text": rep.title},
-            "fullDescription": {"text": rep.description},
+            "name": rule_meta["name"] if rule_meta else rep.title,
+            "shortDescription": {"text": rule_meta["shortDescription"] if rule_meta else rep.title},
+            "fullDescription": {
+                "text": rule_meta["fullDescription"] if rule_meta else rep.description
+            },
             "defaultConfiguration": {
                 "level": _SEVERITY_TO_SARIF_LEVEL[rep.severity],
             },
@@ -224,8 +544,16 @@ def to_sarif(bundle: AuditBundle) -> dict[str, Any]:
                 "tags": sorted(rule_tags),
             },
         }
-        if remediations:
-            rule_obj["help"] = {"text": " ".join(sorted(remediations))}
+        if rule_meta:
+            rule_obj["helpUri"] = f"{_TOOL_INFO_URI}#{rule_id.lower()}"
+        help_parts: list[str] = []
+        if rule_meta and rule_meta.get("help"):
+            help_parts.append(str(rule_meta["help"]))
+        for rem in sorted(remediations):
+            if rem not in help_parts:
+                help_parts.append(rem)
+        if help_parts:
+            rule_obj["help"] = {"text": " ".join(help_parts)}
         rules.append(rule_obj)
 
     sarif_artifacts: list[dict[str, Any]] = [
@@ -635,9 +963,7 @@ def to_oscal_component_definition(bundle: AuditBundle) -> dict[str, Any]:
         control_impls: list[dict[str, Any]] = []
         for framework_name in sorted(assessments_by_framework):
             fw_assessments = assessments_by_framework[framework_name]
-            impl_uuid = _deterministic_uuid(
-                "control-implementation", comp_uuid, framework_name
-            )
+            impl_uuid = _deterministic_uuid("control-implementation", comp_uuid, framework_name)
             implemented_reqs: list[dict[str, Any]] = []
             for assessment in fw_assessments:
                 req_uuid = _deterministic_uuid(
@@ -1094,9 +1420,14 @@ def to_json(bundle: AuditBundle) -> dict[str, Any]:
         for assessment in _sorted_assessments(bundle)
     ]
 
+    client_profiles = [
+        profile.model_dump(mode="json") for profile in _sorted_client_profiles(bundle)
+    ]
+
     return {
         "artifacts": artifacts,
         "assessments": assessments,
+        "client_profiles": client_profiles,
         "findings": findings,
         "flow_edges": flow_edges,
         "generated_at": _iso_utc(bundle.generated_at),

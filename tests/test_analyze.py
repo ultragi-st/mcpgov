@@ -260,7 +260,7 @@ def test_lethal_trifecta_mitigated_by_hitl_or_egress_allowlist() -> None:
     assert not any(f.rule_id == "MCP-FLOW-001" for f in b1.findings)
     assert b1.flow_edges == ()
 
-    # Case 2: Mitigated by strict non-wildcard egress_hosts allowlist
+    # Case 2: Mitigated by strict explicit non-wildcard egress_hosts allowlist
     egr_allow = McpServerSpec(
         name="egr",
         transport=TransportKind.STDIO,
@@ -269,6 +269,7 @@ def test_lethal_trifecta_mitigated_by_hitl_or_egress_allowlist() -> None:
         capabilities=frozenset({Capability.NET_EGRESS, Capability.AUDIT_LOG}),
         egress_hosts=frozenset({"api.internal.example"}),
         loc="mcp.json:9",
+        metadata={"egress_allowlist_explicit": "true"},
     )
     b2 = analyze_bundle(
         "/repo", artifacts, [base_ingress, base_data, egr_allow], generated_at=_FIXED_TS

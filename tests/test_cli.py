@@ -65,14 +65,10 @@ def test_audit_examples_writes_all_formats_and_detects_risks(
     assert sarif["version"] == "2.1.0"
     assert len(sarif["runs"][0]["results"]) == len(bundle_data["findings"])
 
-    oscal_ar = json.loads(
-        (out_dir / "oscal-assessment-results.json").read_text(encoding="utf-8")
-    )
+    oscal_ar = json.loads((out_dir / "oscal-assessment-results.json").read_text(encoding="utf-8"))
     assert oscal_ar["assessment-results"]["metadata"]["oscal-version"] == "1.1.2"
 
-    oscal_cd = json.loads(
-        (out_dir / "oscal-component-definition.json").read_text(encoding="utf-8")
-    )
+    oscal_cd = json.loads((out_dir / "oscal-component-definition.json").read_text(encoding="utf-8"))
     assert oscal_cd["component-definition"]["metadata"]["oscal-version"] == "1.1.2"
 
     annex_iv = (out_dir / "annex-iv.md").read_text(encoding="utf-8")
