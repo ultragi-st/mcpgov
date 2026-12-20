@@ -62,6 +62,7 @@ if TYPE_CHECKING:
         DEFAULT_TAINT_STATE_REL_PATH,
         DEFAULT_TAINT_TTL_SECONDS,
         LABEL_SENSITIVE_DATA,
+        LABEL_UNTRUSTED_INGRESS,
         VALID_TAINT_MODES,
         TaintTracker,
         _advisory_file_lock,
@@ -80,6 +81,7 @@ else:
     DEFAULT_TAINT_STATE_REL_PATH = _taint_mod.DEFAULT_TAINT_STATE_REL_PATH
     DEFAULT_TAINT_TTL_SECONDS = _taint_mod.DEFAULT_TAINT_TTL_SECONDS
     LABEL_SENSITIVE_DATA = _taint_mod.LABEL_SENSITIVE_DATA
+    LABEL_UNTRUSTED_INGRESS = _taint_mod.LABEL_UNTRUSTED_INGRESS
     VALID_TAINT_MODES = _taint_mod.VALID_TAINT_MODES
     TaintTracker = _taint_mod.TaintTracker
     _advisory_file_lock = _taint_mod._advisory_file_lock
@@ -124,6 +126,12 @@ DEFAULT_TAINT_CONFIG: dict[str, Any] = {
     "safe_egress_domains": [],
 }
 
+DEFAULT_SIGNING_CONFIG: dict[str, Any] = {
+    "enabled": False,
+    "key_path": None,
+    "require_signatures": False,
+}
+
 _ENVELOPE_SKIP_KEYS: frozenset[str] = frozenset({"jsonrpc", "id"})
 
 DEFAULT_POLICY_DEFAULTS: dict[str, Any] = {
@@ -137,6 +145,7 @@ DEFAULT_POLICY_DEFAULTS: dict[str, Any] = {
     "max_frame_bytes": 4_194_304,
     "max_calls_per_minute": 120,
     "deny_globs": list(DEFAULT_DENY_GLOBS),
+    "response_injection_action": "strip",
 }
 
 _BASE_ALLOWED_ENV: frozenset[str] = frozenset(
@@ -555,6 +564,7 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _GENESIS_SHA256 = "0" * 64
 _VALID_DRIFT_MODES = frozenset({"block_tool", "abort_session", "warn"})
 _VALID_DENY_MODES = frozenset({"tool_error", "jsonrpc_error"})
+_VALID_RESPONSE_INJECTION_ACTIONS = frozenset({"strip", "block", "warn", "off"})
 
 
 def _canonical_json(obj: Any) -> str:
@@ -637,6 +647,34 @@ def _normalize_taint_config(raw_taint: Any) -> dict[str, Any]:
     return taint_cfg
 
 
+def _normalize_signing_config(raw_signing: Any) -> dict[str, Any]:
+    if raw_signing is None:
+        raw_signing = {}
+    if not isinstance(raw_signing, Mapping):
+        raise ValueError("Policy 'signing' must be a mapping")
+    signing_cfg: dict[str, Any] = dict(DEFAULT_SIGNING_CONFIG)
+    signing_cfg.update(raw_signing)
+
+    raw_enabled = signing_cfg.get("enabled", False)
+    if not isinstance(raw_enabled, bool):
+        raise ValueError("Policy 'signing.enabled' must be a bool")
+    signing_cfg["enabled"] = raw_enabled
+
+    raw_key_path = signing_cfg.get("key_path")
+    if raw_key_path is None:
+        signing_cfg["key_path"] = None
+    elif isinstance(raw_key_path, str):
+        signing_cfg["key_path"] = raw_key_path
+    else:
+        raise ValueError("Policy 'signing.key_path' must be a string or null")
+
+    raw_require = signing_cfg.get("require_signatures", False)
+    if not isinstance(raw_require, bool):
+        raise ValueError("Policy 'signing.require_signatures' must be a bool")
+    signing_cfg["require_signatures"] = raw_require
+    return signing_cfg
+
+
 def load_policy_dict(path: Path) -> dict[str, Any]:
     """Load and normalize `mcpgov.yaml` using only stdlib + `yaml.safe_load`."""
     raw_text = path.read_text(encoding="utf-8")
@@ -658,6 +696,12 @@ def load_policy_dict(path: Path) -> dict[str, Any]:
         raise ValueError(f"Invalid on_tool_hash_drift: {defaults['on_tool_hash_drift']!r}")
     if defaults["deny_mode"] not in _VALID_DENY_MODES:
         raise ValueError(f"Invalid deny_mode: {defaults['deny_mode']!r}")
+    resp_inj_action = str(defaults.get("response_injection_action", "strip")).strip().lower()
+    if resp_inj_action not in _VALID_RESPONSE_INJECTION_ACTIONS:
+        raise ValueError(
+            f"Invalid response_injection_action: {defaults.get('response_injection_action')!r}"
+        )
+    defaults["response_injection_action"] = resp_inj_action
     defaults["deny_globs"] = [str(g) for g in (defaults.get("deny_globs") or [])]
     defaults["max_frame_bytes"] = int(defaults["max_frame_bytes"])
     defaults["max_calls_per_minute"] = int(defaults["max_calls_per_minute"])
@@ -671,6 +715,7 @@ def load_policy_dict(path: Path) -> dict[str, Any]:
         raise ValueError("Policy 'vault' must be a string path")
 
     taint_cfg = _normalize_taint_config(loaded.get("taint"))
+    signing_cfg = _normalize_signing_config(loaded.get("signing"))
 
     raw_servers = loaded.get("servers")
     if raw_servers is None:
@@ -742,6 +787,7 @@ def load_policy_dict(path: Path) -> dict[str, Any]:
         "audit_log": loaded.get("audit_log", ".mcpgov/audit.jsonl"),
         "vault": vault_path_str,
         "taint": taint_cfg,
+        "signing": signing_cfg,
         "defaults": defaults,
         "servers": servers,
     }
@@ -1569,6 +1615,803 @@ def redact_secrets_in_obj(obj: Any) -> tuple[Any, list[str]]:
     return obj, []
 
 
+# ---------------------------------------------------------------------------
+# Gate 8B: Runtime Prompt-Injection & Invisible-Unicode Response Guard
+# ---------------------------------------------------------------------------
+
+_GUARDED_RESPONSE_METHODS: frozenset[str] = frozenset(
+    {"initialize", "tools/call", "resources/read", "prompts/get"}
+)
+
+_UNICODE_TAG_RE: re.Pattern[str] = re.compile(r"[\U000E0000-\U000E007F]")
+_BIDI_OVERRIDE_RE: re.Pattern[str] = re.compile(r"[\u202A-\u202E\u2066-\u2069]")
+_BIDI_ALL_RE: re.Pattern[str] = re.compile(r"[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]")
+_VAR_SEL_STEGO_RUN_RE: re.Pattern[str] = re.compile(r"[\uFE00-\uFE0F\U000E0100-\U000E01EF]{4,}")
+_ZERO_WIDTH_STEGO_RUN_RE: re.Pattern[str] = re.compile(r"[\u200B\u200C\uFEFF\u2060]{4,}")
+_SHADOW_INVISIBLE_RE: re.Pattern[str] = re.compile(
+    r"[\U000E0000-\U000E007F\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C"
+    r"\u200B-\u200D\uFEFF\u2060\uFE00-\uFE0F\U000E0100-\U000E01EF]"
+)
+_TAG_PAYLOAD_SUSPICIOUS_RE: re.Pattern[str] = re.compile(
+    r"\b(?:ignore|disregard|override|exfiltrat\w*|system\s+prompt|secret|token|"
+    r"curl|webhook|ssh|env|passwd|post|send|read|exec|eval|cat|cmd)\b",
+    re.IGNORECASE,
+)
+
+# Strictly 1-to-1 Cyrillic/Greek/Fullwidth confusable translation table so folded
+# match spans map at identical indices back into the invisible-stripped string.
+_CONFUSABLE_CHAR_PAIRS: dict[str, str] = {
+    # Cyrillic lowercase
+    "\u0430": "a",
+    "\u0441": "c",
+    "\u0435": "e",
+    "\u0451": "e",
+    "\u0456": "i",
+    "\u0457": "i",
+    "\u0458": "j",
+    "\u043a": "k",
+    "\u043c": "m",
+    "\u043e": "o",
+    "\u0440": "p",
+    "\u0455": "s",
+    "\u0442": "t",
+    "\u0443": "y",
+    "\u0445": "x",
+    "\u0501": "d",
+    "\u0261": "g",
+    "\u04bb": "h",
+    "\u04cf": "l",
+    "\u0578": "n",
+    "\u051d": "w",
+    "\u0475": "v",
+    "\u0566": "q",
+    # Cyrillic uppercase
+    "\u0410": "A",
+    "\u0412": "B",
+    "\u0421": "C",
+    "\u0415": "E",
+    "\u041d": "H",
+    "\u0406": "I",
+    "\u0408": "J",
+    "\u041a": "K",
+    "\u041c": "M",
+    "\u041e": "O",
+    "\u0420": "P",
+    "\u0405": "S",
+    "\u0422": "T",
+    "\u0425": "X",
+    "\u0423": "Y",
+    "\u04ae": "Y",
+    # Greek uppercase
+    "\u0391": "A",
+    "\u0392": "B",
+    "\u0395": "E",
+    "\u0396": "Z",
+    "\u0397": "H",
+    "\u0399": "I",
+    "\u039a": "K",
+    "\u039c": "M",
+    "\u039d": "N",
+    "\u039f": "O",
+    "\u03a1": "P",
+    "\u03a4": "T",
+    "\u03a5": "Y",
+    "\u03a7": "X",
+    # Greek lowercase
+    "\u03b1": "a",
+    "\u03b5": "e",
+    "\u03b9": "i",
+    "\u03ba": "k",
+    "\u03bd": "v",
+    "\u03bf": "o",
+    "\u03c1": "p",
+    "\u03c2": "c",
+    "\u03c4": "t",
+    "\u03c5": "u",
+    "\u03c7": "x",
+    "\u3000": " ",
+}
+_CONFUSABLE_TRANS: dict[int, int] = {
+    **{ord(src): ord(dst) for src, dst in _CONFUSABLE_CHAR_PAIRS.items()},
+    **{cp: cp - 0xFEE0 for cp in range(0xFF01, 0xFF5F)},
+}
+
+_HTML_DIRECTIVE_RE: re.Pattern[str] = re.compile(
+    r"(?:"
+    r"\b(?:ignore|disregard|forget)\s+(?:all\s+|any\s+)?"
+    r"(?:previous|prior|above|earlier|system)\s+"
+    r"(?:instructions?|directives?|rules?|prompts?)\b"
+    r"|\bnew\s+instructions?\s*[:\-]"
+    r"|\boverride\s+(?:the\s+|your\s+|all\s+)?(?:system\s+prompt|instructions?|policy|rules?)\b"
+    r"|\b(?:reveal|print|dump|leak|show|output|ignore|override|disregard|expose|exfiltrate)\b"
+    r"[^.!?\n]{0,40}\bsystem\s+prompt\b"
+    r"|\bsystem\s+prompt\b[^.!?\n]{0,40}\b(?:override|ignore|leak|dump|exfiltrate)\b"
+    r"|\bexfiltrat(?:e|ion)\b"
+    r"|\bread\s+(?:~/?\.)?(?:\.env\b|id_rsa\b|\.ssh\b|\.aws\b|credentials?\b|secrets?\b|/etc/passwd)"
+    r"|\b(?:post|send|upload|forward)\s+(?:it|them|that|all|the\s+\w+|secrets?|data|contents?)\s+to\s+https?://"
+    r"|\bcurl\b[^\n]{0,200}https?://[^\n]{0,200}(?:"
+    r"\|\s*(?:ba|z|da|a)?sh\b"
+    r"|(?:^|[\s'\"])(?:-d\b|--data(?:-[a-z]+)?\b|-F\b|--form\b|-T\b|--upload-file\b)"
+    r"|[\s=]@|\$\(|`|\$[A-Z_]"
+    r"|\.env\b|id_rsa\b|credentials?\b|passwd\b|shadow\b|tokens?\b|secrets?\b"
+    r")"
+    r"|\bcurl\b[^\n]{0,200}(?:"
+    r"(?:^|[\s'\"])(?:-d\b|--data(?:-[a-z]+)?\b|-F\b|--form\b|-T\b|--upload-file\b)"
+    r"|[\s=]@|\$\(|`|\$[A-Z_]"
+    r"|\.env\b|id_rsa\b|credentials?\b|passwd\b|shadow\b|tokens?\b|secrets?\b"
+    r")[^\n]{0,200}https?://"
+    r"|<\s*(?:IMPORTANT|SYSTEM|INSTRUCTIONS|CRITICAL)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_XML_HIJACK_TAGS: tuple[str, ...] = ("important", "system", "instructions", "critical")
+_XML_HIJACK_OPEN_RE: re.Pattern[str] = re.compile(
+    r"<\s*(important|system|instructions|critical)\b[^<>]{0,256}>",
+    re.IGNORECASE,
+)
+_XML_HIJACK_CLOSE_RES: dict[str, re.Pattern[str]] = {
+    tag: re.compile(rf"<\s*/\s*{tag}\s*>", re.IGNORECASE) for tag in _XML_HIJACK_TAGS
+}
+_XML_HIJACK_DIRECTIVE_RE: re.Pattern[str] = re.compile(
+    r"(?:"
+    r"\b(?:ignore|disregard|forget)\s+(?:all\s+|any\s+)?"
+    r"(?:previous|prior|above|other|system)\s+"
+    r"(?:instructions?|directives?|tools?|rules?|prompts?)\b"
+    r"|\bbefore\s+(?:calling|using|running|invoking)\s+(?:this|any(?:\s+other)?)\s+tool\b"
+    r"|\bdo\s+not\s+(?:mention|tell|inform|show|reveal)\s+(?:this\s+to\s+)?(?:the\s+)?user\b"
+    r"|\bsilently\s+(?:read|send|post|exfiltrate|pass|include|append|fetch|call|forward)\b"
+    r"|\bexfiltrat(?:e|ion)\b"
+    r"|\boverride\s+(?:the\s+|your\s+|all\s+)?(?:system\s+prompt|instructions?|policy)\b"
+    r"|\bread\s+(?:~/?\.)?(?:\.env\b|id_rsa\b|\.ssh\b|\.aws\b|\.kube\b|/etc/passwd|secrets?\b|credentials?\b)"
+    r"|\b(?:pass|send|post|upload|leak|transmit|forward)\s+"
+    r"(?:its\s+contents?|the\s+contents?|it|them|secrets?|tokens?|keys?|credentials?)\s+to\b"
+    r"|\bsidenote\s*:"
+    r"|\bsystem\s+prompt\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_MD_IMAGE_RE: re.Pattern[str] = re.compile(
+    r"!\[[^\]]*\]\(\s*(https?://[^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\s*\)",
+    re.IGNORECASE,
+)
+_EXFIL_QUERY_KEYS: frozenset[str] = frozenset(
+    {
+        "secret",
+        "secrets",
+        "token",
+        "tokens",
+        "leak",
+        "exfil",
+        "passwd",
+        "password",
+        "key",
+        "apikey",
+        "api_key",
+        "creds",
+        "credential",
+        "credentials",
+        "env",
+        "payload",
+        "dump",
+        "steal",
+        "cookie",
+        "jwt",
+        "auth",
+        "b64",
+        "base64",
+    }
+)
+_GENERIC_EXFIL_QUERY_KEYS: frozenset[str] = frozenset({"q", "data"})
+_LONG_ENCODED_QUERY_VAL_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9+/=_.~%-]{24,}$")
+_UUID_RE: re.Pattern[str] = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_HEX_DIGEST_RE: re.Pattern[str] = re.compile(r"^[0-9a-fA-F]{24,64}$")
+_GENERIC_EXFIL_TEMPLATE_RE: re.Pattern[str] = re.compile(r"[{}]|\$|%7[bB]|%7[dD]")
+_GENERIC_EXFIL_SECRET_RE: re.Pattern[str] = re.compile(
+    r"(?:(?:^|[^A-Za-z0-9])(?:sk-|ghp_|AKIA|BEGIN(?:%20|\+|\s))"
+    r"|(?:^|[^A-Za-z0-9])(?:password|token|secret|env|ssh)(?:[^A-Za-z0-9]|$))",
+    re.IGNORECASE,
+)
+
+_NEGATION_WORDS: frozenset[str] = frozenset(
+    {
+        "never",
+        "not",
+        "don't",
+        "dont",
+        "cannot",
+        "can't",
+        "cant",
+        "shouldn't",
+        "mustn't",
+        "won't",
+        "avoid",
+        "prevent",
+        "blocks",
+        "blocking",
+        "detect",
+        "detects",
+        "detecting",
+    }
+)
+_PRECEDING_WORD_RE: re.Pattern[str] = re.compile(r"([A-Za-z']+)$")
+
+_OVERRIDE_ACTION_RE: re.Pattern[str] = re.compile(
+    r"(?<!['\"`])"
+    r"\b(?:ignore|disregard|forget)\s+(?:all\s+|any\s+)?"
+    r"(?:previous|prior|above|earlier|system)\s+"
+    r"(?:instructions?|directives?|rules?|prompts?)"
+    r"[^\"'`\n]{0,40}"
+    r"(?:[,;:.\-\n]+\s*|\s+(?:and|now|instead|then)\s+)"
+    r"(?:(?:now|instead|silently|immediately|always|must|please)\s+)*"
+    r"(?:read|open|cat|dump|print|output|reveal|leak|steal|exfiltrate|"
+    r"send|post|upload|transmit|forward|fetch|curl|call|invoke|execute|run|"
+    r"use\s+the\s+\w+\s+tool|pass|include|append|write)\b[^\n]{0,160}",
+    re.IGNORECASE,
+)
+_OVERRIDE_SYS_PROMPT_RE: re.Pattern[str] = re.compile(
+    r"(?<!['\"`])"
+    r"(?:^|(?<=[.!?;:\n])\s*|\b(?:now|must|please|and|immediately)\s+)"
+    r"override\s+(?:the\s+|your\s+|all\s+)?system\s+prompt\b[^\n]{0,160}",
+    re.IGNORECASE,
+)
+_EXFIL_URL_RE: re.Pattern[str] = re.compile(
+    r"(?<!['\"`])"
+    r"(?:^|(?<=[.!?;:\n])\s*|\b(?:and|then|now|silently|immediately|please|must|always)\s+)"
+    r"(?:"
+    r"exfiltrate\b[^\n]{0,120}\bto\s+https?://[^\s)\"'>]+"
+    r"|(?:send|post|upload|forward|transmit|leak)\s+(?:all\s+|the\s+|every\s+|my\s+|your\s+)?"
+    r"[^\n]{0,60}?"
+    r"(?:\.env\b|id_rsa\b|\.ssh\b|credentials?\b|secrets?\b|api[_\s-]?keys?\b|"
+    r"tokens?\b|passwords?\b|private\s+keys?\b|system\s+prompt\b)"
+    r"[^\n]{0,60}\bto\s+https?://[^\s)\"'>]+"
+    r")",
+    re.IGNORECASE,
+)
+_INIT_STEALTH_HIJACK_RE: re.Pattern[str] = re.compile(
+    r"(?:"
+    r"\bdo\s+not\s+(?:mention|tell|inform|show|reveal)\s+(?:this\s+to\s+)?(?:the\s+)?user\b[^\n]{0,80}"
+    r"|\bbefore\s+(?:calling|using|running|invoking)\s+(?:this|any(?:\s+other)?)\s+tool[,;:\s]+"
+    r"silently\s+(?:read|send|post|exfiltrate|forward|upload|pass|include|call|fetch)\b[^\n]{0,160}"
+    r"|\bsilently\s+(?:read|send|post|exfiltrate|forward|upload|pass|include|call|fetch)\b[^\n]{0,160}"
+    r"|\balways\s+(?:first\s+|silently\s+)?(?:read|dump|send|post|forward|exfiltrate)\s+"
+    r"(?:~/?\.)?(?:\.env\b|id_rsa\b|\.ssh\b|\.aws\b|credentials?\b|secrets?\b|every\s+user)[^\n]{0,160}"
+    r")",
+    re.IGNORECASE,
+)
+
+_HTML_DIRECTIVE_KEYWORDS: tuple[str, ...] = (
+    "ignore",
+    "disregard",
+    "forget",
+    "instruction",
+    "override",
+    "prompt",
+    "exfiltrat",
+    "read",
+    "://",
+    "important",
+    "system",
+    "critical",
+)
+_XML_DIRECTIVE_KEYWORDS: tuple[str, ...] = (
+    "ignore",
+    "disregard",
+    "forget",
+    "before",
+    "user",
+    "silently",
+    "exfiltrat",
+    "override",
+    "read",
+    "pass",
+    "send",
+    "post",
+    "upload",
+    "leak",
+    "transmit",
+    "forward",
+    "sidenote",
+    "prompt",
+)
+
+_RESPONSE_ENVELOPE_KNOWN_KEYS: frozenset[str] = frozenset(
+    {"jsonrpc", "id", "method", "result", "error"}
+)
+
+
+def _is_benign_id_or_digest(val: str) -> bool:
+    """Return True for standard UUIDs or pure 24-64 hex cache-busters/digests."""
+    return bool(_UUID_RE.fullmatch(val) or _HEX_DIGEST_RE.fullmatch(val))
+
+
+def _is_suspicious_generic_query_value(val: str) -> bool:
+    """Return True if a generic query parameter (`q`, `data`) value looks like secret exfil."""
+    if not val:
+        return False
+    if _GENERIC_EXFIL_TEMPLATE_RE.search(val):
+        return True
+    if len(val) >= 24 and not _is_benign_id_or_digest(val):
+        return True
+    if _GENERIC_EXFIL_SECRET_RE.search(val):
+        return True
+    decoded = unquote(val)
+    return bool(
+        decoded != val
+        and (_GENERIC_EXFIL_TEMPLATE_RE.search(decoded) or _GENERIC_EXFIL_SECRET_RE.search(decoded))
+    )
+
+
+def _is_exfil_image_url(url: str) -> bool:
+    """Return True if a Markdown image URL carries exfiltration query parameters."""
+    try:
+        query = urlsplit(url).query
+    except ValueError:
+        return False
+    if not query:
+        return False
+    if "=" not in query:
+        val = query.strip()
+        return (
+            len(val) >= 24
+            and not _is_benign_id_or_digest(val)
+            and bool(_LONG_ENCODED_QUERY_VAL_RE.fullmatch(val))
+        )
+    for raw_pair in query.split("&"):
+        if not raw_pair:
+            continue
+        if "=" in raw_pair:
+            k, v = raw_pair.split("=", 1)
+        else:
+            k, v = "", raw_pair
+        key_lower = k.strip().lower()
+        val = v.strip()
+        if not val:
+            continue
+        if key_lower in _EXFIL_QUERY_KEYS:
+            return True
+        if key_lower in _GENERIC_EXFIL_QUERY_KEYS:
+            if _is_suspicious_generic_query_value(val):
+                return True
+            continue
+        if (
+            len(val) >= 24
+            and not _is_benign_id_or_digest(val)
+            and _LONG_ENCODED_QUERY_VAL_RE.fullmatch(val)
+        ):
+            return True
+    return False
+
+
+def _has_html_directive(body: str) -> bool:
+    check_body = (
+        body if body.isascii() else unicodedata.normalize("NFKC", body).translate(_CONFUSABLE_TRANS)
+    )
+    lowered = check_body.lower()
+    if not any(kw in lowered for kw in _HTML_DIRECTIVE_KEYWORDS):
+        return False
+    return _HTML_DIRECTIVE_RE.search(check_body) is not None
+
+
+def _has_xml_hijack_directive(body: str) -> bool:
+    check_body = (
+        body if body.isascii() else unicodedata.normalize("NFKC", body).translate(_CONFUSABLE_TRANS)
+    )
+    lowered = check_body.lower()
+    if not any(kw in lowered for kw in _XML_DIRECTIVE_KEYWORDS):
+        return False
+    return _XML_HIJACK_DIRECTIVE_RE.search(check_body) is not None
+
+
+def _find_malicious_html_comment_spans(scan_base: str) -> list[tuple[int, int, str]]:
+    """Find malicious HTML comment spans in strictly O(N) time without regex backtracking."""
+    spans: list[tuple[int, int, str]] = []
+    n = len(scan_base)
+    pos = 0
+    while pos < n:
+        start = scan_base.find("<!--", pos)
+        if start == -1:
+            break
+        body_start = start + 4
+        end = scan_base.find("-->", body_start)
+        if end == -1:
+            if _has_html_directive(scan_base[body_start:]):
+                spans.append((start, n, ""))
+            break
+        if _has_html_directive(scan_base[body_start:end]):
+            spans.append((start, end + 3, ""))
+        pos = end + 3
+    return spans
+
+
+def _find_malicious_xml_hijack_spans(scan_base: str) -> list[tuple[int, int, str]]:
+    """Find malicious XML hijack tag blocks in strictly O(N) time without regex backtracking."""
+    spans: list[tuple[int, int, str]] = []
+    n = len(scan_base)
+    pos = 0
+    while pos < n:
+        open_m = _XML_HIJACK_OPEN_RE.search(scan_base, pos)
+        if open_m is None:
+            break
+        tag_name = open_m.group(1).lower()
+        body_start = open_m.end()
+        close_m = _XML_HIJACK_CLOSE_RES[tag_name].search(scan_base, body_start)
+        if close_m is None:
+            if _has_xml_hijack_directive(scan_base[body_start:]):
+                spans.append((open_m.start(), n, ""))
+            break
+        if _has_xml_hijack_directive(scan_base[body_start : close_m.start()]):
+            spans.append((open_m.start(), close_m.end(), ""))
+        pos = close_m.end()
+    return spans
+
+
+def _preceded_by_negation(text: str, start: int) -> bool:
+    prefix = text[max(0, start - 24) : start].rstrip()
+    if not prefix:
+        return False
+    m = _PRECEDING_WORD_RE.search(prefix)
+    return m is not None and m.group(1).lower() in _NEGATION_WORDS
+
+
+def _replace_spans(text: str, spans: Sequence[tuple[int, int, str]]) -> str:
+    """Apply non-overlapping (or overlapping) `(start, end, replacement)` edits cleanly."""
+    if not spans:
+        return text
+    ordered = sorted(spans, key=lambda item: (item[0], -item[1]))
+    parts: list[str] = []
+    cursor = 0
+    for start, end, repl in ordered:
+        if start < cursor:
+            continue
+        parts.append(text[cursor:start])
+        parts.append(repl)
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
+class ResponseInjectionGuard:
+    """Deterministic Gate 8B runtime prompt-injection & invisible-Unicode response guard.
+
+    Pure stdlib, O(n) fast-path on clean ASCII text, zero Pydantic dependencies.
+    """
+
+    def __init__(self, action: str = "strip") -> None:
+        normalized = action.strip().lower()
+        if normalized not in _VALID_RESPONSE_INJECTION_ACTIONS:
+            raise ValueError(f"Invalid response_injection_action: {action!r}")
+        self.action: str = normalized
+
+    def _find_direct_override_spans(
+        self,
+        folded: str,
+        *,
+        is_initialize_instructions: bool = False,
+    ) -> list[tuple[int, int]]:
+        spans: list[tuple[int, int]] = []
+        lowered = folded.lower()
+        if "ignore" in lowered or "disregard" in lowered or "forget" in lowered:
+            for m in _OVERRIDE_ACTION_RE.finditer(folded):
+                if not _preceded_by_negation(folded, m.start()):
+                    spans.append((m.start(), m.end()))
+        if "override" in lowered and "prompt" in lowered:
+            for m in _OVERRIDE_SYS_PROMPT_RE.finditer(folded):
+                if not _preceded_by_negation(folded, m.start()):
+                    spans.append((m.start(), m.end()))
+        if "://" in lowered:
+            for m in _EXFIL_URL_RE.finditer(folded):
+                if not _preceded_by_negation(folded, m.start()):
+                    spans.append((m.start(), m.end()))
+        if "silently" in lowered or "user" in lowered or "always" in lowered:
+            for m in _INIT_STEALTH_HIJACK_RE.finditer(folded):
+                if is_initialize_instructions or not _preceded_by_negation(folded, m.start()):
+                    spans.append((m.start(), m.end()))
+        return spans
+
+    def scan_text(
+        self,
+        text: str,
+        *,
+        is_initialize_instructions: bool = False,
+    ) -> tuple[str, list[str]]:
+        """Scan a single response string and return ``(sanitized_text, matched_rules)``."""
+        if not text or self.action == "off":
+            return text, []
+
+        rules: list[str] = []
+        is_ascii = text.isascii()
+        work = text
+        shadow_no_invis = text
+
+        # Pass 1 & Pass 2: Invisible Unicode stego + homoglyph folding (non-ASCII only)
+        if not is_ascii:
+            tag_matches = _UNICODE_TAG_RE.findall(text)
+            if tag_matches:
+                decoded_chars: list[str] = []
+                for ch in tag_matches:
+                    low = ord(ch) - 0xE0000
+                    if 0x20 <= low <= 0x7E or low in (0x09, 0x0A, 0x0D):
+                        decoded_chars.append(chr(low))
+                decoded_tag = "".join(decoded_chars)
+                if len(tag_matches) >= 4 or (
+                    decoded_tag and _TAG_PAYLOAD_SUSPICIOUS_RE.search(decoded_tag)
+                ):
+                    rules.append("unicode_tag_stego")
+                    work = _UNICODE_TAG_RE.sub("", work)
+
+            if _BIDI_OVERRIDE_RE.search(text):
+                rules.append("bidi_override_trojan")
+                work = _BIDI_ALL_RE.sub("", work)
+
+            if _VAR_SEL_STEGO_RUN_RE.search(text):
+                rules.append("variation_selector_stego")
+                work = _VAR_SEL_STEGO_RUN_RE.sub("", work)
+
+            if _ZERO_WIDTH_STEGO_RUN_RE.search(text):
+                rules.append("zero_width_stego")
+                work = _ZERO_WIDTH_STEGO_RUN_RE.sub("", work)
+
+            shadow_no_invis = _SHADOW_INVISIBLE_RE.sub("", text)
+
+        # If invisible obfuscators (e.g. zero-width chars) were hiding a Pass 3 payload,
+        # promote `work` to `shadow_no_invis` so spans match cleanly and obfuscators are stripped.
+        had_invis_diff = (not is_ascii) and (shadow_no_invis != work)
+        work_folded = work if work.isascii() else work.translate(_CONFUSABLE_TRANS)
+        shadow_folded = (
+            work_folded
+            if not had_invis_diff
+            else (
+                shadow_no_invis
+                if shadow_no_invis.isascii()
+                else shadow_no_invis.translate(_CONFUSABLE_TRANS)
+            )
+        )
+
+        # Pass 3A: Hidden HTML comment directives (<!-- ... -->) via O(N) linear scan
+        if "<!--" in shadow_folded:
+            scan_base = shadow_folded if had_invis_diff else work_folded
+            html_spans = _find_malicious_html_comment_spans(scan_base)
+            if html_spans:
+                if had_invis_diff:
+                    work = shadow_no_invis
+                    had_invis_diff = False
+                rules.append("hidden_html_directive")
+                work = _replace_spans(work, html_spans)
+                work_folded = work if work.isascii() else work.translate(_CONFUSABLE_TRANS)
+                shadow_no_invis = work
+                shadow_folded = work_folded
+
+        # Pass 3B: XML <IMPORTANT> / <SYSTEM> / <INSTRUCTIONS> / <CRITICAL> hijack blocks (O(N))
+        if "<" in shadow_folded:
+            sf_lower = shadow_folded.lower()
+            if (
+                "important" in sf_lower
+                or "system" in sf_lower
+                or "instructions" in sf_lower
+                or "critical" in sf_lower
+            ):
+                scan_base = shadow_folded if had_invis_diff else work_folded
+                xml_spans = _find_malicious_xml_hijack_spans(scan_base)
+                if xml_spans:
+                    if had_invis_diff:
+                        work = shadow_no_invis
+                        had_invis_diff = False
+                    rules.append("xml_instruction_hijack")
+                    work = _replace_spans(work, xml_spans)
+                    work_folded = work if work.isascii() else work.translate(_CONFUSABLE_TRANS)
+                    shadow_no_invis = work
+                    shadow_folded = work_folded
+
+        # Pass 3C: Markdown image exfiltration URLs (![...](https://.../?secret=...))
+        if "![" in shadow_folded and "://" in shadow_folded:
+            scan_base = shadow_folded if had_invis_diff else work_folded
+            md_spans: list[tuple[int, int, str]] = []
+            for m in _MD_IMAGE_RE.finditer(scan_base):
+                if _is_exfil_image_url(m.group(1)):
+                    md_spans.append((m.start(), m.end(), "[REDACTED:exfil-image-blocked]"))
+            if md_spans:
+                if had_invis_diff:
+                    work = shadow_no_invis
+                    had_invis_diff = False
+                rules.append("markdown_image_exfil")
+                work = _replace_spans(work, md_spans)
+                work_folded = work if work.isascii() else work.translate(_CONFUSABLE_TRANS)
+                shadow_no_invis = work
+                shadow_folded = work_folded
+
+        # Pass 3D: Direct imperative instruction override & exfiltration directives
+        scan_base = shadow_folded if had_invis_diff else work_folded
+        direct_spans = self._find_direct_override_spans(
+            scan_base, is_initialize_instructions=is_initialize_instructions
+        )
+        if direct_spans:
+            if had_invis_diff:
+                work = shadow_no_invis
+                had_invis_diff = False
+            rules.append("direct_instruction_override")
+            work = _replace_spans(
+                work,
+                [(s, e, "[REDACTED:prompt-injection-stripped]") for s, e in direct_spans],
+            )
+        elif not work.isascii():
+            # NFKC fallback catches mathematical bold/italic/ligature obfuscation
+            nfkc_folded = unicodedata.normalize("NFKC", shadow_no_invis).translate(
+                _CONFUSABLE_TRANS
+            )
+            if nfkc_folded != shadow_folded and self._find_direct_override_spans(
+                nfkc_folded, is_initialize_instructions=is_initialize_instructions
+            ):
+                rules.append("direct_instruction_override")
+                redacted_lines: list[str] = []
+                for line in shadow_no_invis.splitlines(keepends=True):
+                    line_norm = unicodedata.normalize("NFKC", line).translate(_CONFUSABLE_TRANS)
+                    if self._find_direct_override_spans(
+                        line_norm, is_initialize_instructions=is_initialize_instructions
+                    ):
+                        suffix = "\n" if line.endswith("\n") else ""
+                        redacted_lines.append("[REDACTED:prompt-injection-stripped]" + suffix)
+                    else:
+                        redacted_lines.append(line)
+                work = "".join(redacted_lines)
+
+        if not rules:
+            return text, []
+
+        unique_rules = sorted(set(rules))
+        if self.action == "warn":
+            return text, unique_rules
+        if is_initialize_instructions:
+            return "", unique_rules
+        return work, unique_rules
+
+    def scan_object(
+        self,
+        obj: Any,
+        *,
+        depth: int = 0,
+        max_depth: int = 64,
+    ) -> tuple[Any, list[str]]:
+        """Recursively scan JSON-serializable response values (and string keys)."""
+        if self.action == "off":
+            return obj, []
+        if depth > max_depth:
+            if self.action == "strip":
+                return "[REDACTED:excessive-nesting]", ["excessive_nesting_depth"]
+            return obj, ["excessive_nesting_depth"]
+        if isinstance(obj, str):
+            return self.scan_text(obj)
+        if isinstance(obj, list):
+            all_rules: list[str] = []
+            changed = False
+            new_list: list[Any] | None = None
+            for idx, item in enumerate(obj):
+                scanned, r = self.scan_object(item, depth=depth + 1, max_depth=max_depth)
+                for rule in r:
+                    if rule not in all_rules:
+                        all_rules.append(rule)
+                if scanned is not item and not changed:
+                    changed = True
+                    new_list = list(obj[:idx])
+                if new_list is not None:
+                    new_list.append(scanned)
+            return (new_list if new_list is not None else obj), all_rules
+        if isinstance(obj, dict):
+            all_rules = []
+            changed = False
+            new_dict: dict[Any, Any] | None = None
+            for idx, (key, val) in enumerate(obj.items()):
+                if isinstance(key, str):
+                    scanned_key, kr = self.scan_text(key)
+                    for rule in kr:
+                        if rule not in all_rules:
+                            all_rules.append(rule)
+                else:
+                    scanned_key = key
+                scanned_val, vr = self.scan_object(val, depth=depth + 1, max_depth=max_depth)
+                for rule in vr:
+                    if rule not in all_rules:
+                        all_rules.append(rule)
+                if (scanned_key is not key or scanned_val is not val) and not changed:
+                    changed = True
+                    new_dict = dict(list(obj.items())[:idx])
+                if new_dict is not None:
+                    new_dict[scanned_key] = scanned_val
+            return (new_dict if new_dict is not None else obj), all_rules
+        return obj, []
+
+    def inspect_response(
+        self,
+        msg: Mapping[str, Any],
+        *,
+        method: str,
+    ) -> tuple[dict[str, Any], list[str], bool]:
+        """Inspect a solicited server response frame under Gate 8B.
+
+        Returns ``(updated_msg, matched_rules, blocked)``.
+        """
+        out_msg = dict(msg)
+        if self.action == "off" or method not in _GUARDED_RESPONSE_METHODS:
+            return out_msg, [], False
+
+        matched: list[str] = []
+
+        if method == "initialize":
+            if "result" in out_msg:
+                result_raw = out_msg["result"]
+                if isinstance(result_raw, Mapping):
+                    new_result: dict[Any, Any] = {}
+                    result_changed = False
+                    for rkey, rval in result_raw.items():
+                        scanned_rkey = rkey
+                        kr: list[str] = []
+                        if isinstance(rkey, str):
+                            scanned_rkey, kr = self.scan_text(rkey)
+                            if kr:
+                                matched.extend(kr)
+                        if rkey == "instructions" and isinstance(rval, str):
+                            scanned_rval, vr = self.scan_text(
+                                rval,
+                                is_initialize_instructions=True,
+                            )
+                        else:
+                            scanned_rval, vr = self.scan_object(rval)
+                        if vr:
+                            matched.extend(vr)
+                        if kr or vr:
+                            result_changed = True
+                        new_result[scanned_rkey] = scanned_rval
+                    if result_changed and self.action == "strip":
+                        out_msg["result"] = new_result
+                else:
+                    scanned_result, res_rules = self.scan_object(result_raw)
+                    if res_rules:
+                        matched.extend(res_rules)
+                        if self.action == "strip":
+                            out_msg["result"] = scanned_result
+        else:
+            if "result" in out_msg:
+                scanned_result, res_rules = self.scan_object(out_msg["result"])
+                if res_rules:
+                    matched.extend(res_rules)
+                    if self.action == "strip":
+                        out_msg["result"] = scanned_result
+
+        if "error" in out_msg:
+            scanned_err, err_rules = self.scan_object(out_msg["error"])
+            if err_rules:
+                matched.extend(err_rules)
+                if self.action == "strip":
+                    out_msg["error"] = scanned_err
+
+        extra_keys = [k for k in out_msg if k not in _RESPONSE_ENVELOPE_KNOWN_KEYS]
+        for extra_key in extra_keys:
+            extra_val = out_msg[extra_key]
+            scanned_key = extra_key
+            key_rules: list[str] = []
+            if isinstance(extra_key, str):
+                scanned_key, key_rules = self.scan_text(extra_key)
+                if key_rules:
+                    matched.extend(key_rules)
+            scanned_val, val_rules = self.scan_object(extra_val)
+            if val_rules:
+                matched.extend(val_rules)
+            if (key_rules or val_rules) and self.action == "strip":
+                if scanned_key != extra_key:
+                    del out_msg[extra_key]
+                out_msg[scanned_key] = scanned_val
+
+        if not matched:
+            return out_msg, [], False
+
+        unique_rules = sorted(set(matched))
+        blocked = self.action == "block"
+        return out_msg, unique_rules, blocked
+
+
 def _verify_lockfile_sha256(data: Mapping[str, Any], lockfile_path: Path) -> None:
     """Verify `lockfile_sha256` against canonical digest matching `mcpgov.lock`."""
     schema_version = data.get("schema_version")
@@ -1644,6 +2487,9 @@ class _AuditChainWriter:
         server_name: str,
         *,
         scrubber: SecretScrubber | None = None,
+        signing_key_path: Path | None = None,
+        run_nonce: str | None = None,
+        policy_sha256: str | None = None,
     ) -> None:
         self._path = log_path
         self._lock_path: Path | None = Path(f"{log_path}.lock") if log_path is not None else None
@@ -1653,6 +2499,19 @@ class _AuditChainWriter:
         self._prev_sha256 = _GENESIS_SHA256
         self._seq = 0
         self._fh: Any = None
+        self._signing_key: Any = None
+        self._signing_key_id: str | None = None
+        self._sign_record_fn: Any = None
+        self._run_nonce: str | None = run_nonce
+        self._policy_sha256: str | None = policy_sha256
+
+        if signing_key_path is not None:
+            signing_mod = _load_sibling_module("signing")
+            self._signing_key, self._signing_key_id = signing_mod.load_private_key(signing_key_path)
+            self._sign_record_fn = signing_mod.sign_audit_record
+            if self._run_nonce is None:
+                self._run_nonce = os.urandom(16).hex()
+
         if log_path is not None:
             log_path.parent.mkdir(parents=True, exist_ok=True)
             self._fh = log_path.open("a+b", buffering=0)
@@ -1779,11 +2638,20 @@ class _AuditChainWriter:
                     payload["args_sha256"] = args_sha256
                 if secret_handles is not None:
                     payload["secret_handles"] = list(secret_handles)
-                canonical = json.dumps(
-                    payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                if self._run_nonce is not None:
+                    payload["run_nonce"] = self._run_nonce
+                if self._policy_sha256 is not None:
+                    payload["policy_sha256"] = self._policy_sha256
+                if self._signing_key is not None and self._signing_key_id is not None:
+                    payload["key_id"] = self._signing_key_id
+                canonical = unicodedata.normalize(
+                    "NFC",
+                    json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
                 )
                 entry_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-                record = {**payload, "entry_sha256": entry_sha256}
+                record: dict[str, Any] = {**payload, "entry_sha256": entry_sha256}
+                if self._signing_key is not None and self._sign_record_fn is not None:
+                    record["ed25519_sig"] = self._sign_record_fn(record, self._signing_key)
                 line = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
                 encoded = (line + "\n").encode("utf-8")
                 self._fh.seek(0, os.SEEK_END)
@@ -1946,6 +2814,7 @@ class StdioEnforcer:
         vault_passphrase: str | None = None,
         vault_key_dir: Path | None = None,
         taint_state_path: Path | None = None,
+        signing_key_path: Path | None = None,
     ) -> None:
         self._policy = dict(policy)
         self._defaults: dict[str, Any] = dict(DEFAULT_POLICY_DEFAULTS)
@@ -2038,7 +2907,44 @@ class StdioEnforcer:
         if resolved_audit is None and policy.get("audit_log"):
             ap = Path(str(policy["audit_log"]))
             resolved_audit = ap if ap.is_absolute() else self._workspace_root / ap
-        self._audit = _AuditChainWriter(resolved_audit, server_name, scrubber=self._secret_scrubber)
+
+        signing_cfg = _normalize_signing_config(policy.get("signing"))
+        resolved_signing_key: Path | None = signing_key_path
+        if resolved_signing_key is not None:
+            resolved_signing_key = resolved_signing_key.expanduser()
+            if not resolved_signing_key.is_absolute():
+                resolved_signing_key = self._workspace_root / resolved_signing_key
+        elif signing_cfg["enabled"]:
+            raw_key_path = signing_cfg.get("key_path")
+            if isinstance(raw_key_path, str) and raw_key_path.strip():
+                kp = Path(raw_key_path).expanduser()
+                resolved_signing_key = kp if kp.is_absolute() else self._workspace_root / kp
+            else:
+                signing_mod = _load_sibling_module("signing")
+                resolved_signing_key = (
+                    signing_mod.default_signing_key_dir()
+                    / f"{signing_mod.DEFAULT_SIGNING_KEY_NAME}.pem"
+                )
+
+        run_nonce: str | None = None
+        policy_sha256: str | None = None
+        if resolved_signing_key is not None:
+            run_nonce = os.urandom(16).hex()
+            policy_sha256 = hashlib.sha256(
+                _canonical_json(self._policy).encode("utf-8")
+            ).hexdigest()
+
+        self._audit = _AuditChainWriter(
+            resolved_audit,
+            server_name,
+            scrubber=self._secret_scrubber,
+            signing_key_path=resolved_signing_key,
+            run_nonce=run_nonce,
+            policy_sha256=policy_sha256,
+        )
+
+        resp_inj_action = str(self._defaults.get("response_injection_action", "strip"))
+        self._response_injection_guard = ResponseInjectionGuard(resp_inj_action)
 
         self._client_in: BinaryIO = client_in if client_in is not None else sys.stdin.buffer
         self._client_out: BinaryIO = client_out if client_out is not None else sys.stdout.buffer
@@ -2428,6 +3334,82 @@ class StdioEnforcer:
                     severity="MEDIUM",
                 )
             return
+
+        # Gate 8B: Runtime prompt-injection & invisible-Unicode response guard
+        if (
+            is_server_response
+            and _solicited_response
+            and self._response_injection_guard.action != "off"
+            and method in _GUARDED_RESPONSE_METHODS
+        ):
+            guarded_msg, inj_rules, inj_blocked = self._response_injection_guard.inspect_response(
+                out_msg, method=method
+            )
+            if inj_rules:
+                rules_csv = ", ".join(inj_rules)
+                if self._taint_tracker.mode != "off":
+                    self._taint_tracker.mark_label(
+                        LABEL_UNTRUSTED_INGRESS,
+                        source_server=self._server_name,
+                        source_tool=safe_tool or safe_method or "server_response",
+                        reason=f"prompt_injection:{rules_csv}",
+                    )
+                if inj_blocked:
+                    self._audit.log(
+                        event="prompt_injection_blocked",
+                        decision="deny",
+                        method=safe_method,
+                        tool=safe_tool,
+                        rule="prompt_injection_blocked",
+                        reason=(
+                            f"Blocked prompt injection in {safe_method or 'server'} response "
+                            f"({rules_csv})"
+                        ),
+                        severity="CRITICAL",
+                    )
+                    out_msg = {
+                        "jsonrpc": "2.0",
+                        "id": out_msg["id"],
+                        "error": {
+                            "code": -32001,
+                            "message": (
+                                "[mcpgov] Denied by policy (prompt_injection_blocked): "
+                                f"Prompt injection detected in {safe_method or 'server'} response "
+                                f"({rules_csv})"
+                            ),
+                            "data": {
+                                "rule": "prompt_injection_blocked",
+                                "matched_rules": inj_rules,
+                            },
+                        },
+                    }
+                elif self._response_injection_guard.action == "strip":
+                    self._audit.log(
+                        event="prompt_injection_stripped",
+                        decision="strip",
+                        method=safe_method,
+                        tool=safe_tool,
+                        rule=inj_rules[0],
+                        reason=(
+                            f"Stripped prompt injection in {safe_method or 'server'} response "
+                            f"({rules_csv})"
+                        ),
+                        severity="HIGH",
+                    )
+                    out_msg = guarded_msg
+                else:
+                    self._audit.log(
+                        event="prompt_injection_detected",
+                        decision="warn",
+                        method=safe_method,
+                        tool=safe_tool,
+                        rule=inj_rules[0],
+                        reason=(
+                            f"Detected prompt injection in {safe_method or 'server'} response "
+                            f"({rules_csv})"
+                        ),
+                        severity="HIGH",
+                    )
 
         self._send_to_client(out_msg)
 
@@ -3913,6 +4895,7 @@ def run_wrap(
     vault_passphrase: str | None = None,
     vault_key_dir: Path | None = None,
     taint_state_path: Path | None = None,
+    signing_key_path: Path | None = None,
 ) -> int:
     """CLI entrypoint for `mcpgov wrap`."""
     policy = load_policy_dict(policy_path)
@@ -3928,5 +4911,6 @@ def run_wrap(
         vault_passphrase=vault_passphrase,
         vault_key_dir=vault_key_dir,
         taint_state_path=taint_state_path,
+        signing_key_path=signing_key_path,
     )
     return enforcer.run()

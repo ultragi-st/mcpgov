@@ -10,6 +10,7 @@ import math
 import os
 import tempfile
 import tomllib
+import unicodedata
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, time
 from pathlib import Path
@@ -142,6 +143,17 @@ class PolicyDefaults(BaseModel):
     max_frame_bytes: int = Field(default=4_194_304, ge=1024)
     max_calls_per_minute: int = Field(default=120, ge=1)
     deny_globs: list[str] = Field(default_factory=lambda: list(DEFAULT_DENY_GLOBS))
+    response_injection_action: Literal["strip", "block", "warn", "off"] = "strip"
+
+
+class SigningPolicy(BaseModel):
+    """Ed25519 audit receipt signing configuration in `mcpgov.yaml`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    key_path: str | None = None
+    require_signatures: bool = False
 
 
 class TaintPolicy(BaseModel):
@@ -199,16 +211,17 @@ class ServerPolicy(BaseModel):
 
 
 class PolicyConfig(BaseModel):
-    """Top-level `mcpgov.yaml` schema (`0.2.0` / `0.3.0`)."""
+    """Top-level `mcpgov.yaml` schema (`0.2.0` / `0.3.0` / `0.4.0`)."""
 
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal["0.2.0", "0.3.0"] = "0.3.0"
+    schema_version: Literal["0.2.0", "0.3.0", "0.4.0"] = "0.3.0"
     workspace_root: str = "."
     lockfile: str | None = "mcpgov.lock.json"
     audit_log: str | None = ".mcpgov/audit.jsonl"
     vault: str = ".mcpgov/vault.enc.json"
     taint: TaintPolicy = Field(default_factory=TaintPolicy)
+    signing: SigningPolicy = Field(default_factory=SigningPolicy)
     defaults: PolicyDefaults = Field(default_factory=PolicyDefaults)
     servers: dict[str, ServerPolicy] = Field(default_factory=dict)
 
@@ -1095,19 +1108,71 @@ def tighten_policy(
     return diff, unused_by_server
 
 
-def verify_audit_jsonl(log_path: Path) -> tuple[bool, list[str]]:
-    """Verify the SHA-256 hash chain across every line of an audit JSONL log."""
+def verify_audit_jsonl_detailed(
+    log_path: Path,
+    *,
+    pubkey_path: Path | None = None,
+    require_signatures: bool | None = None,
+) -> dict[str, Any]:
+    """Verify SHA-256 hash chain and optional Ed25519 signatures across an audit JSONL log.
+
+    When ``require_signatures`` is ``None`` (the default), signatures are
+    strictly required whenever ``pubkey_path`` is provided (fail-closed against
+    signature-stripping downgrades). Pass ``require_signatures=False`` only to
+    inspect legacy partially-signed logs explicitly.
+
+    Returns a dictionary containing ``valid``, ``errors``, ``total_entries``,
+    ``signed_entries``, ``verified_signatures``, and ``key_id``.
+    """
+    errors: list[str] = []
+    report: dict[str, Any] = {
+        "valid": False,
+        "errors": errors,
+        "total_entries": 0,
+        "signed_entries": 0,
+        "verified_signatures": 0,
+        "key_id": None,
+    }
+
     if not log_path.is_file():
-        return False, [f"Audit log not found: {log_path}"]
+        errors.append(f"Audit log not found: {log_path}")
+        return report
+
+    effective_require: bool = (
+        (pubkey_path is not None) if require_signatures is None else bool(require_signatures)
+    )
+
+    pubkey: Any = None
+    expected_key_id: str | None = None
+    verify_sig_fn: Any = None
+    if pubkey_path is not None:
+        from mcpgov.signing import SigningError, load_public_key, verify_audit_record_signature
+
+        try:
+            pubkey, expected_key_id = load_public_key(pubkey_path)
+        except (SigningError, OSError, ValueError) as exc:
+            errors.append(f"Failed to load Ed25519 public key {pubkey_path}: {exc}")
+            return report
+        verify_sig_fn = verify_audit_record_signature
+        report["key_id"] = expected_key_id
+    elif effective_require:
+        errors.append(
+            "Ed25519 signature verification required (require_signatures=True), "
+            "but no pubkey_path was provided"
+        )
+        return report
 
     raw_text = log_path.read_text(encoding="utf-8")
     if not raw_text:
-        return True, []
+        report["valid"] = True
+        return report
 
     lines = raw_text.splitlines()
-    errors: list[str] = []
     expected_prev = _GENESIS_SHA256
     expected_seq = 1
+    total_entries = 0
+    signed_entries = 0
+    verified_signatures = 0
 
     for line_no, raw_line in enumerate(lines, start=1):
         if not raw_line.strip():
@@ -1122,6 +1187,7 @@ def verify_audit_jsonl(log_path: Path) -> tuple[bool, list[str]]:
             errors.append(f"Line {line_no}: expected JSON object")
             continue
 
+        total_entries += 1
         entry_sha = record.get("entry_sha256")
         prev_sha = record.get("prev_sha256")
         if not isinstance(entry_sha, str) or not isinstance(prev_sha, str):
@@ -1135,17 +1201,20 @@ def verify_audit_jsonl(log_path: Path) -> tuple[bool, list[str]]:
             )
 
         seq = record.get("seq")
-        if not isinstance(seq, int) or seq != expected_seq:
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq != expected_seq:
             errors.append(
                 f"Line {line_no}: sequence break (seq={seq!r} != expected {expected_seq})"
             )
-            if isinstance(seq, int):
+            if isinstance(seq, int) and not isinstance(seq, bool):
                 expected_seq = seq + 1
         else:
             expected_seq += 1
 
-        payload = {k: v for k, v in record.items() if k != "entry_sha256"}
-        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        payload = {k: v for k, v in record.items() if k not in {"entry_sha256", "ed25519_sig"}}
+        canonical = unicodedata.normalize(
+            "NFC",
+            json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
+        )
         recomputed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
         if recomputed != entry_sha:
             errors.append(
@@ -1153,9 +1222,52 @@ def verify_audit_jsonl(log_path: Path) -> tuple[bool, list[str]]:
                 f"(recorded {entry_sha[:12]} != recomputed {recomputed[:12]})"
             )
 
+        has_sig = "ed25519_sig" in record and record.get("ed25519_sig") is not None
+        if has_sig:
+            signed_entries += 1
+
+        if pubkey is not None and verify_sig_fn is not None:
+            if has_sig:
+                sig_ok, sig_err = verify_sig_fn(record, pubkey, expected_key_id=expected_key_id)
+                if sig_ok:
+                    verified_signatures += 1
+                else:
+                    errors.append(f"Line {line_no}: Ed25519 signature invalid ({sig_err})")
+            elif effective_require:
+                errors.append(f"Line {line_no}: missing ed25519_sig while verifying with --pubkey")
+            elif record.get("key_id") is not None:
+                errors.append(f"Line {line_no}: record declares key_id but is missing ed25519_sig")
+
         expected_prev = entry_sha
 
-    return len(errors) == 0, errors
+    report["total_entries"] = total_entries
+    report["signed_entries"] = signed_entries
+    report["verified_signatures"] = verified_signatures
+    if (
+        pubkey_path is not None
+        and effective_require
+        and total_entries > 0
+        and signed_entries < total_entries
+        and not errors
+    ):
+        errors.append("missing ed25519_sig while verifying with --pubkey")
+    report["valid"] = len(errors) == 0
+    return report
+
+
+def verify_audit_jsonl(
+    log_path: Path,
+    *,
+    pubkey_path: Path | None = None,
+    require_signatures: bool | None = None,
+) -> tuple[bool, list[str]]:
+    """Verify the SHA-256 hash chain (and optional Ed25519 signatures) of an audit JSONL log."""
+    report = verify_audit_jsonl_detailed(
+        log_path,
+        pubkey_path=pubkey_path,
+        require_signatures=require_signatures,
+    )
+    return bool(report["valid"]), list(report["errors"])
 
 
 __all__ = [
@@ -1163,6 +1275,7 @@ __all__ = [
     "PolicyConfig",
     "PolicyDefaults",
     "ServerPolicy",
+    "SigningPolicy",
     "TaintPolicy",
     "harden_workspace",
     "init_policy",
@@ -1170,4 +1283,5 @@ __all__ = [
     "load_policy_dict",
     "tighten_policy",
     "verify_audit_jsonl",
+    "verify_audit_jsonl_detailed",
 ]
