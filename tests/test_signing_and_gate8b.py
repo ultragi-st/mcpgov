@@ -141,11 +141,13 @@ import json
 import sys
 
 def send(obj):
-    sys.stdout.write(json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    sys.stdout.buffer.write(
+        (json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+    )
+    sys.stdout.buffer.flush()
 
-for line in sys.stdin:
-    line = line.strip()
+for raw_line in sys.stdin.buffer:
+    line = raw_line.decode("utf-8", errors="replace").strip()
     if not line:
         continue
     msg = json.loads(line)
