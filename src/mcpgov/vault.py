@@ -674,6 +674,13 @@ if sys.platform == "win32":
         finally:
             if out_blob.pbData:
                 local_free(out_blob.pbData)
+else:
+
+    def _dpapi_protect(plaintext: bytes, entropy: bytes) -> bytes:
+        raise VaultLockedError("Windows DPAPI is only available on Windows")
+
+    def _dpapi_unprotect(ciphertext: bytes, entropy: bytes) -> bytes:
+        raise VaultLockedError("Windows DPAPI is only available on Windows")
 
 
 def _slot_aad(vault_id: str, slot_type: str) -> bytes:
