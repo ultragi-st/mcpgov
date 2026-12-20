@@ -2,10 +2,10 @@
 
 [![CI](https://github.com/ultragi-st/mcpgov/actions/workflows/ci.yml/badge.svg)](https://github.com/ultragi-st/mcpgov/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Release: v0.4.2](https://img.shields.io/badge/release-v0.4.2-0ea5e9.svg)](https://github.com/ultragi-st/mcpgov/releases/tag/v0.4.2)
+[![Release: v0.5.0](https://img.shields.io/badge/release-v0.5.0-0ea5e9.svg)](https://github.com/ultragi-st/mcpgov/releases/tag/v0.5.0)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776ab.svg)](pyproject.toml)
 
-Stop AI coding agents from leaking secrets, running poisoned skills or hijacked MCP tools, or exfiltrating private data across MCP servers — zero daemon, zero cloud, zero LLM calls, `+0.9 ms` steady-state stdio overhead (including Ed25519-signed receipts).
+Stop AI coding agents from leaking secrets, running poisoned skills or hijacked MCP tools, or exfiltrating private data across MCP servers — zero daemon, zero cloud, zero LLM calls, `~1 ms` steady-state stdio overhead (including Ed25519-signed receipts).
 
 Every check, score, cryptographic lockfile digest, vault AEAD check, and runtime firewall decision is deterministic and reproducible across Windows, macOS, and Linux.
 
@@ -15,7 +15,7 @@ Requires Python `>= 3.12` and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
 # Install mcpgov globally onto PATH (recommended so wrapped MCP configs resolve `mcpgov` directly)
-uv tool install git+https://github.com/ultragi-st/mcpgov@v0.4.2
+uv tool install git+https://github.com/ultragi-st/mcpgov@v0.5.0
 
 # 1. Watch 8 real attacks get neutralized live in under 1 second (zero repo edits)
 mcpgov demo
@@ -145,19 +145,19 @@ flowchart LR
 | **SQL CTE / stacked write smuggling** | Deterministic read-only SQL lexer blocks `WITH ... (DELETE/UPDATE/INSERT ...)`, stacked statements, dangerous `PRAGMA`, and file/RCE functions. | `wrap` Gate 5 (`sql_read_only`) |
 | **Shell & Git flag injection (`git -c`, `find -exec`)** | Blocks shell metacharacters, expansions, `git -c core.sshCommand=...`, `tar --checkpoint-action`, and hardens client permission deny lists. | `wrap` Gate 5 (`no_shell_meta`), `setup` |
 | **Cloud IMDS & WHATWG backslash SSRF** | Rejects backslashes, embedded credentials, non-public/decimal/hex/octal/IPv4-mapped IPv6 IPs, and enforces fail-closed domain allowlists. | `wrap` Gate 5 (`url_allow_domains`) |
-| **Over-permissive AI client configs** | Audits 10 client ecosystems (Claude Code, Cursor, VS Code, Codex, OpenCode, Gemini CLI / Antigravity, Cline, Roo Code, Windsurf, Kiro) plus `.github/mcp.json` and `.devcontainer`, and compiles least-privilege configs for Claude Code, VS Code, Codex, and OpenCode. | `mcpgov doctor`, `setup`, `audit`, `harden` |
+| **Over-permissive AI client configs** | Audits 12 client ecosystems and auto-detects, hardens, and wraps the **8 most popular harnesses** (**Claude Code, VS Code / GitHub Copilot, Cursor, Codex CLI, OpenCode JSON/JSONC, Gemini CLI, Antigravity, and OpenClaw** — strict Zod-safe) plus external global MCP configs via `--extra-mcp-config`. | `mcpgov doctor`, `setup`, `audit`, `harden` |
 | **Audit log tampering & genesis rewrite** | Sequential NFC-normalized SHA-256 hash-chained `.mcpgov/audit.jsonl` (cross-process locked) with optional **Ed25519 asymmetric signatures** (`run_nonce`, `policy_sha256`, `key_id`); `verify --pubkey` fails closed on stripped signatures. | `mcpgov keys`, `verify --pubkey` |
 
 ## Reproducible Head-to-Head Benchmark (`benchmarks/RESULTS.md`)
 
 Measured on Windows 10 (AMD64, Python 3.12.16) against real local binaries — **`pipelab-org/pipelock v3.8.0`** (Go) and **`snyk/agent-scan v0.7.4`** (Python) — using pinned case-ID acceptance checks (`benchmarks/acceptance.json`). See full methodology, configs, raw timings, and honest trade-offs in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
 
-| Suite / Metric | `mcpgov v0.4.2` | `pipelock v3.8.0` | `snyk/agent-scan v0.7.4` |
+| Suite / Metric | `mcpgov v0.5.0` | `pipelock v3.8.0` | `snyk/agent-scan v0.7.4` |
 | --- | --- | --- | --- |
 | **Suite 1: Live Stdio Firewall (16 attacks + 4 benign)** | **16/16 (100.0%)**, 0/4 FP | **6/14 (42.9%)**, 0/4 FP *(2 N/A no vault; standalone stdio)* | N/A (not a runtime proxy) |
-| **Suite 2: Adjacent-Pair Stdio RTT Overhead (p50)** | **+0.89 ms** unsigned / **+0.91 ms** Ed25519-signed | +2.92 ms (`balanced` preset) | N/A |
-| **Suite 2: Bare CLI Startup (`--version` median)** | 209.4 ms (Python) | **31.8 ms** (native Go binary) | N/A (not measured) |
-| **Suite 3: Offline Static Config + Skill Corpus (7 + 3)** | **7/7 (100%)**, 0/3 FP (10.4 ms in-process) | N/A (runtime proxy) | `scan`: exit `100` (`NO_AUTH`, 0/7 offline); `inspect`: 5 srv / 5 skills |
+| **Suite 2: Adjacent-Pair Stdio RTT Overhead (p50)** | **+0.94 ms** unsigned / **+1.03 ms** Ed25519-signed | +3.40 ms (`balanced` preset) | N/A |
+| **Suite 2: Bare CLI Startup (`--version` median)** | 220.7 ms (Python) | **38.1 ms** (native Go binary) | N/A (not measured) |
+| **Suite 3: Offline Static Config + Skill Corpus (7 + 3)** | **7/7 (100%)**, 0/3 FP (10.3 ms in-process) | N/A (runtime proxy) | `scan`: exit `100` (`NO_AUTH`, 0/7 offline); `inspect`: 5 srv / 5 skills |
 | **Suite 4: Real OSS Non-AI Repo FP Rate (6 repos)** | **0/6 (0.0% FP)** (`mcpgov`, `waiverctl`, `poetry-core`, `fickling`, `checkov`, `simdjson`) | N/A | N/A |
 
 **Where competitors win (disclosed transparently):** `pipelock` wins on bare native Go startup, broader 66+ pattern general DLP (incl. BIP-39 seeds & crypto addresses), hard-block adaptive lockout, HTTP/CONNECT/WebSocket/A2A multi-transport mediation, and Linux netns/Landlock/seccomp containment. `snyk/agent-scan` wins on authenticated cloud LLM semantic risk scoring and machine-wide enterprise MDM/IDE DB discovery.
@@ -170,7 +170,7 @@ uv run python benchmarks/run_benchmark.py --check-acceptance
 
 ## CLI Reference
 
-### Day-1 UX & Runtime Protection (`v0.4.x`)
+### Day-1 UX & Runtime Protection (`v0.5.x`)
 
 ```bash
 # Live 8-attack simulation (text or JSON; --keep-temp preserves temp workspace)
@@ -179,8 +179,8 @@ uv run mcpgov demo [--format text|json] [--keep-temp]
 # 0-100 workspace health score + Grade A-F (CI gate with --fail-below)
 uv run mcpgov doctor [TARGET] [--format text|json] [--fail-below 0..100] [--verbose]
 
-# Guided workspace setup (policy + smart client hardening + stdio wrap + lockfile + .gitignore)
-uv run mcpgov setup [TARGET] [--dry-run] [-y|--yes] [--client auto|all|none|claude,vscode,codex,opencode] [--no-wrap] [--probe] [--force] [--format text|json]
+# Guided workspace setup across the 8 popular harnesses (+ optional global MCP config like ~/.gemini/antigravity/mcp_config.json or ~/.openclaw/openclaw.json)
+uv run mcpgov setup [TARGET] [--dry-run] [-y|--yes] [--client auto|all|none|claude,vscode,cursor,codex,opencode,gemini,antigravity,openclaw] [--extra-mcp-config PATH]... [--no-wrap] [--probe] [--force] [--format text|json]
 
 # Encrypted blind-secret vault (handles only; no get/read/export/dump command exists)
 # Note: `wrap` reads OS-local keys from the default key dir; use --mode env-key or passphrase for custom key locations.
@@ -222,7 +222,7 @@ uv run mcpgov diff . [--probe] [--allow-narrowing] [--format text|json|sarif]
 
 # Lower-level policy compiler & observed-trace allowlist shrinker
 uv run mcpgov init-policy . [--force]
-uv run mcpgov harden . --client all --wrap [--write]
+uv run mcpgov harden . --client all --wrap [--extra-mcp-config PATH]... [--write]
 uv run mcpgov tighten --policy mcpgov.yaml --audit-log .mcpgov/audit.jsonl [--write]
 ```
 
@@ -240,7 +240,7 @@ steps:
       persist-credentials: false
 
   - name: Run MCP Governance Audit
-    uses: ultragi-st/mcpgov@v0.4.2
+    uses: ultragi-st/mcpgov@v0.5.0
     with:
       target: "."
       output-dir: "mcpgov-evidence"

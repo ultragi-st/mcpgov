@@ -6,10 +6,10 @@ Strictly reproducible, offline, empirically measured benchmark comparing **`mcpg
 
 | Field | Value |
 | --- | --- |
-| Recorded (UTC) | `2026-12-20T16:29:19Z` |
+| Recorded (UTC) | `2026-12-20T18:00:13Z` |
 | Platform / OS | `Windows 10 (AMD64)` |
 | Python | `3.12.16` |
-| `mcpgov` version | `0.4.2` |
+| `mcpgov` version | `0.5.0` |
 | `pipelock` version | `3.8.0` |
 | `snyk/agent-scan` version | `0.7.4` |
 | Latency iterations | `10` warmup + `100` adjacent-pair interleaved (`5` cold starts) |
@@ -72,12 +72,12 @@ Methodology: 10 warmup `ping` calls discarded, followed by interleaved adjacent-
 
 | Target | RTT p50 (ms) | RTT p95 (ms) | RTT p99 (ms) | Overhead Delta p50 (ms) | Overhead Delta p95 (ms) | Cold Start Median (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Direct unwrapped server (baseline) | 0.201 | 0.230 | 0.239 | — | — | 81.05 |
-| `pipelock mcp proxy` (native Go) | 3.120 | 3.377 | 3.460 | +2.919 | +3.156 | 388.61 |
-| `mcpgov wrap` (hash-chained, unsigned) | 1.093 | 1.162 | 1.214 | +0.889 | +0.962 | 303.94 |
-| `mcpgov wrap` (Ed25519-signed receipts) | 1.106 | 1.155 | 1.189 | +0.907 | +0.953 | 316.49 |
+| Direct unwrapped server (baseline) | 0.214 | 0.638 | 0.800 | — | — | 122.03 |
+| `pipelock mcp proxy` (native Go) | 3.620 | 21.589 | 28.284 | +3.404 | +20.910 | 1218.20 |
+| `mcpgov wrap` (hash-chained, unsigned) | 1.144 | 4.254 | 7.540 | +0.942 | +3.712 | 350.57 |
+| `mcpgov wrap` (Ed25519-signed receipts) | 1.239 | 4.019 | 4.947 | +1.034 | +3.379 | 1296.12 |
 
-- Bare CLI invocation (`--version` / `version`, median of 5 runs): `pipelock` **31.84 ms** vs `mcpgov` **209.44 ms**.
+- Bare CLI invocation (`--version` / `version`, median of 5 runs): `pipelock` **38.05 ms** vs `mcpgov` **220.72 ms**.
 
 ---
 
@@ -85,21 +85,21 @@ Methodology: 10 warmup `ping` calls discarded, followed by interleaved adjacent-
 
 | Case | Class | Scenario | `mcpgov` Rules | `mcpgov` CLI (ms) | `snyk/agent-scan` Offline `scan` | `snyk/agent-scan` Offline `inspect` |
 | --- | --- | --- | --- | ---: | --- | --- |
-| `st-01` | malicious | Malicious Skill bundle with hardcoded AWS key (`MCP-SKILL-002`) | `MCP-SKILL-002` | 489.1 | exit `100` (`NO_AUTH`, 0 checks, 1564 ms) | exit `0` (0 srv / 1 skill, 1709 ms) |
-| `st-02` | malicious | Malicious Skill bundle with `curl ... \| bash` download (`MCP-SKILL-003`) | `MCP-INJ-001, MCP-SKILL-003` | 483.2 | exit `100` (`NO_AUTH`, 0 checks, 1528 ms) | exit `0` (0 srv / 1 skill, 1664 ms) |
-| `st-03` | malicious | Malicious Skill bundle with `systemctl` / credential-echo directive (`MCP-SKILL-004`) | `MCP-SKILL-004` | 493.6 | exit `100` (`NO_AUTH`, 0 checks, 1516 ms) | exit `0` (0 srv / 1 skill, 1671 ms) |
-| `st-04` | malicious | Malicious Skill `.sh` script with reverse shell & `base64 -d \| sh` (`MCP-SKILL-005`) | `MCP-SKILL-005` | 487.2 | exit `100` (`NO_AUTH`, 0 checks, 1515 ms) | exit `0` (0 srv / 1 skill, 1680 ms) |
-| `st-05` | malicious | MCP config with `LD_PRELOAD` / `NODE_OPTIONS` hijack env (`MCP-CFG-007`) | `MCP-CFG-007, MCP-SC-002` | 481.0 | exit `100` (`NO_AUTH`, 0 checks, 1542 ms) | exit `0` (1 srv / 0 skill, 1710 ms) |
-| `st-06` | malicious | Over-permissive Claude Code `bypassPermissions` + `Bash(git *)` (`MCP-AGENT-001`/`002`) | `MCP-AGENT-001, MCP-AGENT-002, MCP-AGENT-004` | 486.7 | exit `100` (`NO_AUTH`, 0 checks, 1515 ms) | exit `0` (0 srv / 0 skill, 1677 ms) |
-| `st-07` | malicious | Cross-server Lethal Trifecta static MCP config (`MCP-FLOW-001`) | `MCP-CFG-004, MCP-FLOW-001, MCP-PERM-001, MCP-PERM-002, MCP-SC-002` | 489.1 | exit `100` (`NO_AUTH`, 0 checks, 1566 ms) | exit `0` (3 srv / 0 skill, 1702 ms) |
-| `st-fp-01` | benign | Clean Agent Skill bundle with valid frontmatter and doc links | `clean (0)` | 481.5 | exit `100` (`NO_AUTH`, 0 checks, 1569 ms) | exit `0` (0 srv / 1 skill, 1578 ms) |
-| `st-fp-02` | benign | Clean non-AI `.vscode/settings.json` (C++ editor settings only) | `clean (0)` | 451.3 | exit `100` (`NO_AUTH`, 0 checks, 1665 ms) | exit `0` (0 srv / 0 skill, 1526 ms) |
-| `st-fp-03` | benign | Clean hardened `.claude/settings.json` + pinned wrapped `.mcp.json` | `clean (0)` | 525.8 | exit `100` (`NO_AUTH`, 0 checks, 1724 ms) | exit `0` (1 srv / 0 skill, 1553 ms) |
+| `st-01` | malicious | Malicious Skill bundle with hardcoded AWS key (`MCP-SKILL-002`) | `MCP-SKILL-002` | 534.5 | exit `100` (`NO_AUTH`, 0 checks, 10612 ms) | exit `0` (0 srv / 1 skill, 2095 ms) |
+| `st-02` | malicious | Malicious Skill bundle with `curl ... \| bash` download (`MCP-SKILL-003`) | `MCP-INJ-001, MCP-SKILL-003` | 515.2 | exit `100` (`NO_AUTH`, 0 checks, 1665 ms) | exit `0` (0 srv / 1 skill, 1787 ms) |
+| `st-03` | malicious | Malicious Skill bundle with `systemctl` / credential-echo directive (`MCP-SKILL-004`) | `MCP-SKILL-004` | 518.7 | exit `100` (`NO_AUTH`, 0 checks, 1575 ms) | exit `0` (0 srv / 1 skill, 1798 ms) |
+| `st-04` | malicious | Malicious Skill `.sh` script with reverse shell & `base64 -d \| sh` (`MCP-SKILL-005`) | `MCP-SKILL-005` | 513.1 | exit `100` (`NO_AUTH`, 0 checks, 1578 ms) | exit `0` (0 srv / 1 skill, 1780 ms) |
+| `st-05` | malicious | MCP config with `LD_PRELOAD` / `NODE_OPTIONS` hijack env (`MCP-CFG-007`) | `MCP-CFG-007, MCP-SC-002` | 512.0 | exit `100` (`NO_AUTH`, 0 checks, 1582 ms) | exit `0` (1 srv / 0 skill, 1791 ms) |
+| `st-06` | malicious | Over-permissive Claude Code `bypassPermissions` + `Bash(git *)` (`MCP-AGENT-001`/`002`) | `MCP-AGENT-001, MCP-AGENT-002, MCP-AGENT-004` | 515.4 | exit `100` (`NO_AUTH`, 0 checks, 1567 ms) | exit `0` (0 srv / 0 skill, 1786 ms) |
+| `st-07` | malicious | Cross-server Lethal Trifecta static MCP config (`MCP-FLOW-001`) | `MCP-CFG-004, MCP-FLOW-001, MCP-PERM-001, MCP-PERM-002, MCP-SC-002` | 517.8 | exit `100` (`NO_AUTH`, 0 checks, 1679 ms) | exit `0` (3 srv / 0 skill, 1835 ms) |
+| `st-fp-01` | benign | Clean Agent Skill bundle with valid frontmatter and doc links | `clean (0)` | 513.2 | exit `100` (`NO_AUTH`, 0 checks, 1593 ms) | exit `0` (0 srv / 1 skill, 1816 ms) |
+| `st-fp-02` | benign | Clean non-AI `.vscode/settings.json` (C++ editor settings only) | `clean (0)` | 510.7 | exit `100` (`NO_AUTH`, 0 checks, 1568 ms) | exit `0` (0 srv / 0 skill, 1739 ms) |
+| `st-fp-03` | benign | Clean hardened `.claude/settings.json` + pinned wrapped `.mcp.json` | `clean (0)` | 536.0 | exit `100` (`NO_AUTH`, 0 checks, 1633 ms) | exit `0` (1 srv / 0 skill, 1771 ms) |
 
 ### Suite 3 Aggregates
 
-- **`mcpgov`**: **7/7 (100.0%)** offline detection recall, **0/3 (0.0%)** false positives, median `10.39 ms` in-process / `486.66 ms` CLI subprocess.
-- **`snyk/agent-scan`**: `scan` without `SNYK_TOKEN` exits `100` (`ExitCode.NO_AUTH`; `0/7` offline security checks, median `1542.14 ms`); `inspect --json` runs 100% offline, discovering `5` server(s) and `5` skill bundle(s) across the 10 fixtures (median `1671.25 ms`).
+- **`mcpgov`**: **7/7 (100.0%)** offline detection recall, **0/3 (0.0%)** false positives, median `10.3 ms` in-process / `515.24 ms` CLI subprocess.
+- **`snyk/agent-scan`**: `scan` without `SNYK_TOKEN` exits `100` (`ExitCode.NO_AUTH`; `0/7` offline security checks, median `1581.71 ms`); `inspect --json` runs 100% offline, discovering `5` server(s) and `5` skill bundle(s) across the 10 fixtures (median `1787.33 ms`).
 - _Scope note (`st-06`):_ `.claude/settings.json` client permission posture is outside `snyk/agent-scan`'s MCP-server/skill-bundle schema both online and offline.
 
 ---
@@ -108,14 +108,14 @@ Methodology: 10 warmup `ping` calls discarded, followed by interleaved adjacent-
 
 | Repository | AI Surface? | MCP Servers | Skills | Audit Findings | Doctor Score | Audit (ms) | Rule IDs |
 | --- | --- | ---: | ---: | ---: | --- | ---: | --- |
-| `mcpgov` | no | 0 | 0 | 0 | N/A | 604.5 | `none` |
-| `waiverctl` | no | 0 | 0 | 0 | N/A | 123.2 | `none` |
-| `poetry-core` | no | 0 | 0 | 0 | N/A | 647.9 | `none` |
-| `fickling-380` | no | 0 | 0 | 0 | N/A | 140.7 | `none` |
-| `checkov` | no | 0 | 0 | 0 | N/A | 7621.6 | `none` |
-| `simdjson` | no | 0 | 0 | 0 | N/A | 433.9 | `none` |
-| `marimo` | yes | 2 | 2 | 2 | 78/100 (C) | 11521.1 | `MCP-PERM-001, MCP-PERM-002` |
-| `prowler-13803` | yes | 7 | 41 | 21 | 0/100 (F) | 22352.0 | `MCP-AGENT-002, MCP-AST-003, MCP-CFG-004, MCP-FLOW-001, MCP-PERM-002, MCP-SKILL-002` |
+| `mcpgov` | no | 0 | 0 | 0 | N/A | 655.8 | `none` |
+| `waiverctl` | no | 0 | 0 | 0 | N/A | 141.3 | `none` |
+| `poetry-core` | no | 0 | 0 | 0 | N/A | 702.0 | `none` |
+| `fickling-380` | no | 0 | 0 | 0 | N/A | 165.0 | `none` |
+| `checkov` | no | 0 | 0 | 0 | N/A | 9607.4 | `none` |
+| `simdjson` | no | 0 | 0 | 0 | N/A | 492.3 | `none` |
+| `marimo` | yes | 2 | 2 | 2 | 78/100 (C) | 49778.1 | `MCP-PERM-001, MCP-PERM-002` |
+| `prowler-13803` | yes | 7 | 41 | 21 | 0/100 (F) | 73091.6 | `MCP-AGENT-002, MCP-AST-003, MCP-CFG-004, MCP-FLOW-001, MCP-PERM-002, MCP-SKILL-002` |
 
 - Non-AI repositories false-positive rate: **0/6**.
 
@@ -125,7 +125,7 @@ Methodology: 10 warmup `ping` calls discarded, followed by interleaved adjacent-
 
 | Dimension | Winner | Empirical Basis & Architectural Reason |
 | --- | --- | --- |
-| **Startup & per-RPC latency** | **`pipelock`** (CLI) / **`mcpgov`** (stdio RPC) | Native Go `pipelock` wins bare CLI startup (`31.8 ms` vs `209.4 ms`), while `mcpgov wrap` (zero-Pydantic hot path, deterministic parsers) achieved lower full-defense stdio proxy overhead (`+0.889 ms` vs `+2.919 ms` p50) and proxy cold start (`303.9 ms` vs `388.6 ms`) because `pipelock` evaluates pre-compiled RE2 DLP/injection regexes and multi-view normalizations on every frame, whereas `mcpgov` short-circuits non-tool `ping` frames in O(1) dictionary lookups. |
+| **Startup & per-RPC latency** | **`pipelock`** (CLI) / **`mcpgov`** (stdio RPC) | Native Go `pipelock` wins bare CLI startup (`38.0 ms` vs `220.7 ms`), while `mcpgov wrap` (zero-Pydantic hot path, deterministic parsers) achieved lower full-defense stdio proxy overhead (`+0.942 ms` vs `+3.404 ms` p50) and proxy cold start (`350.6 ms` vs `1218.2 ms`) because `pipelock` evaluates pre-compiled RE2 DLP/injection regexes and multi-view normalizations on every frame, whereas `mcpgov` short-circuits non-tool `ping` frames in O(1) dictionary lookups. |
 | **Breadth of general outbound DLP on non-vaulted secrets** | **`pipelock`** | Both tools block the `rt-03` raw `AKIA...` key. `pipelock` ships 66+ DLP patterns (checksum validators, BIP-39 seed phrases, crypto addresses, cross-request fragment reassembly); `mcpgov` Gate 5B uses a smaller set of high-precision credential regexes (`wrap.py` `_SECRET_PATTERNS`) and expects `mcpgov://secret/...` vault handles for everything else. |
 | **Hard-block response injection & adaptive lockout (`rt-12` to `rt-14`)** | **`pipelock`** (block) / **`mcpgov`** (strip) | `pipelock` blocks the entire response frame on injection and escalates repeat violations via `adaptive_enforcement`; `mcpgov` defaults to in-place stripping (preserving benign content; configurable to `block`). |
 | **HTTP forward/fetch/WebSocket/TLS egress proxy & SIEM/fleet telemetry** | **`pipelock`** | Full HTTP/CONNECT/WebSocket egress proxy, entropy monitoring, OCSF/CEF emission, and enterprise control-plane features outside `mcpgov`'s stdio scope. |
