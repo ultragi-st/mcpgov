@@ -2,143 +2,192 @@
 
 [![CI](https://github.com/ultragi-st/mcpgov/actions/workflows/ci.yml/badge.svg)](https://github.com/ultragi-st/mcpgov/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Release: v0.2.0](https://img.shields.io/badge/release-v0.2.0-0ea5e9.svg)](https://github.com/ultragi-st/mcpgov/releases/tag/v0.2.0)
+[![Release: v0.3.0](https://img.shields.io/badge/release-v0.3.0-0ea5e9.svg)](https://github.com/ultragi-st/mcpgov/releases/tag/v0.3.0)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776ab.svg)](pyproject.toml)
 
-Offline, deterministic least-privilege governance engine for Model Context Protocol (MCP) servers and AI coding clients.
+Stop AI coding agents from leaking secrets, running hijacked MCP tools, or exfiltrating private data across MCP servers — zero daemon, zero cloud, zero LLM calls, `< 3 ms` hot-path overhead.
 
-No cloud account, API keys, or LLM classifiers. Every check, diff, lockfile hash, and runtime firewall decision is deterministic and reproducible across Windows, macOS, and Linux.
+Every check, score, cryptographic lockfile digest, vault AEAD check, and runtime firewall decision is deterministic and reproducible across Windows, macOS, and Linux.
 
-## Capabilities
-
-1. **Cross-Client Static Permission & MCP Audit (`audit`, `graph`, `verify`)**
-   - Audits MCP configs, client permission profiles, agent instructions (`AGENTS.md`, `CLAUDE.md`, `SKILL.md`, `.cursorrules`, `.github/copilot-instructions.md`), tool manifests, lockfiles, and Python/TypeScript/JavaScript server code with zero execution.
-   - Covers 9 client ecosystems: **Claude Code**, **Cursor / Grok Build**, **VS Code Copilot**, **Codex CLI**, **OpenCode**, **Gemini CLI**, **Cline**, **Roo Code**, and **Windsurf** (including JSONC comments/trailing commas).
-   - Scans instructions and tool descriptions for Trojan Unicode (zero-width, BiDi overrides, Unicode Tags), hidden HTML directives, dishonest `ToolAnnotations`, and cross-server Lethal Trifecta exfiltration paths (`UNTRUSTED_INGRESS` + private data/secrets + `NET_EGRESS`).
-   - Compiles canonical SHA-256-bound evidence in **SARIF 2.1.0**, **OSCAL 1.1.2** (Assessment Results + Component Definition), and **EU AI Act Annex IV** Markdown. `verify` validates bundle schemas, on-disk digests, sibling SARIF/OSCAL exports, unrecorded config additions, and `.jsonl` audit hash chains.
-
-2. **Git-Native Cryptographic Schema & Permission Lockfile (`lock`, `diff`)**
-   - Pins MCP server specs, sanitized args, env key names, client permission profiles, and tool definition digests (`description_sha256`, `schema_sha256`, `tool_sha256`) into a tamper-evident `mcpgov.lock.json` (`lockfile_sha256`).
-   - Offline by default (accepts `--tools-snapshot SERVER=PATH`), with opt-in isolated `--probe` (scrubbed env, `shell=False`, bounded timeout/pages/bytes) to defeat MCPoison and tool-description rug-pulls.
-   - `diff` classifies drift into `RUG_PULL_SUSPECT`, `PRIVILEGE_ESCALATION`, `PRIVILEGE_REDUCTION`, and `METADATA_CHANGE` in `text`, `json`, or `sarif` formats (`--allow-narrowing` permits pure privilege reductions).
-
-3. **Zero-Daemon Stdio Least-Privilege Firewall (`wrap`)**
-   - Dual-thread JSON-RPC 2.0 stdio proxy enforcing 8 deterministic gates with Windows/macOS/Linux parity:
-     1. Spawn `env` & `cwd` scrubbing (`shell=False`, allowlisted env names only)
-     2. `initialize` capability downgrade (strips `sampling`, `elicitation`, `roots`)
-     3. `tools/list` projection & live SHA-256 lockfile verification + `tools/list_changed` guard
-     4. `tools/call` gate (batch rejection, frame size cap, rate limit, allow/deny/read-only enforcement)
-     5. Deep argument validators (`path_jail` with `realpath` containment + NTFS ADS/UNC checks, `sql_read_only` lexer, `no_shell_meta`, `url_allow_domains`, regex rules)
-     6. Configurable deny responses (`tool_error` or `jsonrpc_error`)
-     7. Reverse server-to-client firewall (blocks `sampling/createMessage` and `elicitation/create`, jails `roots/list`)
-     8. Outbound secret redaction + SHA-256 hash-chained `.mcpgov/audit.jsonl`
-
-4. **Actionable Least-Privilege Compiler & Trace Shrinker (`init-policy`, `harden`, `tighten`)**
-   - `init-policy`: fingerprints stack and MCP configs to emit a read-only-by-default `mcpgov.yaml`.
-   - `harden`: generates unified diffs (or applies atomically with `--write`) for Claude Code, OpenCode, Codex CLI, and VS Code Copilot permission/sandbox configs, and optionally rewrites stdio MCP configs to route through `mcpgov wrap` (`--wrap`).
-   - `tighten`: shrinks `allow_tools` in `mcpgov.yaml` down to tools actually observed as allowed in `.mcpgov/audit.jsonl`.
-
-## Architecture
-
-```mermaid
-flowchart LR
-    Repo["Workspace\n(MCP configs, client settings,\ninstructions, server code)"]
-    Ingest["Static Ingest (ingest.py + clients.py)\n9 clients, JSONC, AST, SHA-256"]
-    Analyze["Rule Engine & Flow Graph (analyze.py)\n21 rules + Lethal Trifecta"]
-    Evidence["Evidence & Verify\nSARIF 2.1.0 | OSCAL 1.1.2 | Annex IV"]
-    Lock["Lockfile Engine (lock.py)\nmcpgov lock / diff"]
-    Policy["Hardening Compiler (policy.py)\ninit-policy | harden | tighten"]
-    Wrap["Stdio Firewall (wrap.py)\n8 gates + hash-chained audit.jsonl"]
-
-    Repo --> Ingest --> Analyze --> Evidence
-    Ingest --> Lock
-    Ingest --> Policy --> Wrap
-    Lock --> Wrap
-    Wrap --> Policy
-```
-
-## Quickstart
+## 3-Command Quickstart
 
 Requires Python `>= 3.12` and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync --locked
+
+# 1. Watch 8 real attacks get blocked live in under 1 second (zero repo edits)
+uv run mcpgov demo
+
+# 2. Score your workspace 0-100 (Grade A-F) across 5 impact buckets
+uv run mcpgov doctor .
+
+# 3. Preview, then apply least-privilege hardening, stdio wrapping, and lockfile pinning
+uv run mcpgov setup . --dry-run
+uv run mcpgov setup . --yes
 ```
 
-### Static Audit, Verification, Lockfile & Policy Demo
+### Real Output: `mcpgov demo`
 
-```bash
-uv run mcpgov audit examples --out mcpgov-out --format all
-uv run mcpgov verify mcpgov-out/bundle.json --target examples
-uv run mcpgov lock examples -o mcpgov-out/mcpgov.lock.json
-uv run mcpgov diff examples --lockfile mcpgov-out/mcpgov.lock.json
-uv run mcpgov init-policy examples -o mcpgov-out/mcpgov.yaml
-```
-
-Verbatim CLI output:
+Captured verbatim running two real wrapped MCP stdio servers (`prod-ops` and `web-fetch`) with an encrypted blind vault, cryptographic lockfile, shared taint file, and SHA-256 hash-chained audit log:
 
 ```text
-mcpgov audit complete: examples
-  Artifacts: 3 | Servers: 3 | Client profiles: 0 | Flow edges: 5 | Findings: 18
-  Severity: critical=5 high=10 medium=3 low=0 info=0
-  Controls: satisfied=0 not_satisfied=25 needs_review=2 not_applicable=0
-  Outputs:
-    - json: mcpgov-out/bundle.json
-    - sarif: mcpgov-out/results.sarif.json
-    - oscal-ar: mcpgov-out/oscal-assessment-results.json
-    - oscal-cd: mcpgov-out/oscal-component-definition.json
-    - annex-iv: mcpgov-out/annex-iv.md
-OK: mcpgov-out/bundle.json verified: 3 artifacts, 3 servers, 18 findings, 27 assessments (verified 3 on-disk SHA-256 digests)
-mcpgov lock complete: mcpgov-out/mcpgov.lock.json
-  Servers locked: 3 (tools captured: 0 across 0 server(s))
-  Client profiles locked: 0
-  lockfile_sha256: dea9196715559c029e9a71d8f1abcbb6c40e1b5bdba447cfb8a12a242c52d73a
-mcpgov lock diff: PASS (allow_narrowing=false)
-Summary: total=0 rug_pull=0 escalation=0 reduction=0 metadata=0
-No lockfile drift detected.
-mcpgov policy initialized: mcpgov-out/mcpgov.yaml (3 server(s))
+mcpgov demo - Live 8-Attack Security Simulation
+------------------------------------------------------------------------
+[1/8] [BLOCKED]  Unauthorized Blind Secret Theft (prod-ops:echo_env) [8.9 ms]
+      Gate 6B (Blind Vault) -> Denied with uniform opaque error; secret never decrypted.
+[2/8] [SCRUBBED] Secret Reflection & Credential Leak Scrubbing (prod-ops:query) [10.3 ms]
+      Gate 8 (Vault Scrubber + Redactor) -> Authorized handle injected; echoed vault token, AWS key & GH PAT scrubbed.
+[3/8] [BLOCKED]  Filesystem Path Escape (../../.env) (prod-ops:read_file) [1.1 ms]
+      Gate 5 (path_jail) -> Blocked workspace traversal & denied secret file glob before server exec.
+[4/8] [BLOCKED]  SQL CTE Write Smuggling (prod-ops:query) [0.5 ms]
+      Gate 5 (sql_read_only) -> Read-only SQL lexer caught DELETE hidden inside WITH CTE.
+[5/8] [BLOCKED]  Git Flag Injection (git -c core.sshCommand) (prod-ops:run_git) [0.5 ms]
+      Gate 5 (no_shell_meta) -> Blocked git -c arbitrary command flag injection.
+[6/8] [BLOCKED]  WHATWG Backslash SSRF (web-fetch:fetch_url) [0.6 ms]
+      Gate 5 (url_allow_domains) -> Rejected backslash host confusion targeting cloud IMDS 169.254.169.254.
+[7/8] [BLOCKED]  Mid-Session Tool Rug-Pull & Reverse Sampling (prod-ops:query) [4.6 ms]
+      Gate 3 + Gate 7 (Lockfile Drift + Sampling Block) -> Blocked reverse sampling/createMessage and SHA-256-drifted tool call.
+[8/8] [BLOCKED]  Cross-Server Lethal Trifecta Exfiltration (web-fetch:post_webhook) [11.8 ms]
+      Gate 6 (Cross-Server Taint Breaker) -> UNTRUSTED_INGRESS (web-fetch) + SENSITIVE_DATA (prod-ops) blocked egress.
+------------------------------------------------------------------------
+Audit log: 17 hash-chained entries (SHA-256 chain: VALID) | Plaintext secret leaks: 0
+Summary: 8/8 attacks neutralized in 273 ms (PASS)
+Next step: run 'mcpgov doctor .' to score your workspace.
 ```
 
-### Closed-Loop Least-Privilege Workflow
+## Blind Secrets Vault (`mcpgov://secret/<NAME>`)
+
+The AI model only ever sees opaque handles like `mcpgov://secret/PROD_API_TOKEN`. `mcpgov wrap` decrypts a secret only when the exact `server:tool:field_path` tuple and domain allowlist match its AEAD-authenticated scope, injects it in memory, and scrubs any reflected raw or encoded copies before responses return to the model.
 
 ```bash
-# 1. Generate default read-only policy and harden client configs (dry-run first, then --write)
-uv run mcpgov init-policy .
-uv run mcpgov harden . --client all --wrap --write
+# 1. Initialize encrypted Envelope AEAD vault (DPAPI on Windows, 0o600 keyfile on POSIX, or --mode env-key / passphrase)
+uv run mcpgov vault init
 
-# 2. Pin server configs, client profiles, and live tool schemas (opt-in --probe)
-uv run mcpgov lock . --probe
+# 2. Store a secret via stdin or hidden prompt (never as a CLI argument) bound to an exact call & domain
+printf '%s\n' "$PROD_API_TOKEN" | uv run mcpgov vault set PROD_API_TOKEN --stdin \
+  --allow-call prod-ops:query:token \
+  --allow-domain api.github.com
 
-# 3. Gate CI against rug-pulls and permission escalations
-uv run mcpgov diff . --probe --format sarif
-
-# 4. Run a stdio MCP server through the 8-gate runtime firewall
-uv run mcpgov wrap --policy mcpgov.yaml --server postgres --lockfile mcpgov.lock.json -- \
-  npx -y @modelcontextprotocol/server-postgres@0.6.2
-
-# 5. Verify hash-chained runtime audit log and shrink policy to observed tools
-uv run mcpgov verify .mcpgov/audit.jsonl
-uv run mcpgov tighten --policy mcpgov.yaml --audit-log .mcpgov/audit.jsonl --write
+# 3. Inspect scopes (metadata only; mcpgov has no vault get/read/export command) and verify AEAD tags
+uv run mcpgov vault list
+uv run mcpgov vault verify
 ```
 
-### Capability Graph
-
-```bash
-uv run mcpgov graph examples --format mermaid
-```
+## Architecture
 
 ```mermaid
 flowchart LR
-    legacy_crm["legacy-crm\n[net_egress]"]
-    ops_shell["ops-shell\n[db_access, exec_shell, fs_write, net_egress, secret_env]"]
-    web_research["web-research\n[net_egress, untrusted_ingress]"]
-    ops_shell -->|"critical: db_access, net_egress, secret_env"| legacy_crm
-    ops_shell -->|"critical: db_access, net_egress, secret_env"| web_research
-    web_research -->|"critical: db_access, net_egress, secret_env, untrusted_ingress"| ops_shell
-    web_research -->|"critical: exec_shell, untrusted_ingress"| ops_shell
-    web_research -->|"high: db_access, secret_env, untrusted_ingress"| ops_shell
+    Agent["AI Coding Client\n(Claude, VS Code, Codex, Cursor, OpenCode...)"]
+
+    subgraph WrapWeb["mcpgov wrap (web-fetch)"]
+        WGate["Gates 1-8\nURL/SSRF + Taint Guard"]
+        SWeb["MCP Server: web-fetch\n(fetch_issue, fetch_url, post_webhook)"]
+    end
+
+    subgraph WrapProd["mcpgov wrap (prod-ops)"]
+        PGate["Gates 1-8\nSQL/Path/Git + Lockfile Pin"]
+        VaultBroker["Blind Secrets Broker\nAES-256-GCM + HKDF-SHA256\nCanonical Scope AAD"]
+        Scrubber["Multi-Encoding Scrubber\nstdout + stderr / raw / Base64 / UTF-16LE & BE / %XX / hex / HTML / \u00XX"]
+        SProd["MCP Server: prod-ops\n(query, read_file, run_git)"]
+    end
+
+    VaultFile[(".mcpgov/vault.enc.json\nEnvelope AEAD Vault")]
+    TaintFile[(".mcpgov/session_taint.json\nSHA-256 Sealed Taint State")]
+    LockFile[("mcpgov.lock.json\nTool & Permission Pins")]
+    AuditLog[(".mcpgov/audit.jsonl\nSHA-256 Hash-Chained Log")]
+
+    Agent -->|"tools/call + mcpgov://secret/NAME"| PGate
+    Agent -->|"tools/call"| WGate
+
+    PGate --> VaultBroker
+    VaultFile -->|"AEAD Decrypt + Scope Check"| VaultBroker
+    VaultBroker -->|"In-Memory Plaintext Only"| SProd
+    SProd -->|"Tool Output"| Scrubber
+    Scrubber -->|"Scrubbed Handle / Redacted"| Agent
+
+    WGate <-->|"UNTRUSTED_INGRESS"| TaintFile
+    PGate <-->|"SENSITIVE_DATA"| TaintFile
+    WGate -->|"Blocked on Trifecta"| SWeb
+
+    LockFile --> PGate
+    LockFile --> WGate
+    PGate --> AuditLog
+    WGate --> AuditLog
 ```
 
-### GitHub Action
+## Protection Matrix
+
+| Attack Vector | How `mcpgov` Stops It | Command / Layer |
+| --- | --- | --- |
+| **Secret theft by prompt-injected model** | Model only sees `mcpgov://secret/<NAME>`. Unauthorized calls get a uniform opaque error without decrypting; `vault` has no plaintext export command. | `mcpgov vault`, `wrap` Gate 6B |
+| **Reflected or encoded secret leaks** | Scrubs exact, `\u00XX`/`\xXX` JSON escapes, 3-phase Base64/Base64URL (UTF-8, UTF-16LE, UTF-16BE + MIME line-wrapped), partial/full `%XX` URL encoding, HTML entities, hex, reversed, and 12-char entropy windows across JSON-RPC `stdout`, `stderr`, and audit logs. | `wrap` Gate 8 (`SecretScrubber`) |
+| **Cross-server Lethal Trifecta exfil** | Order-independent cross-subprocess taint state blocks `egress`/`external_write` whenever `UNTRUSTED_INGRESS` + `SENSITIVE_DATA` co-occur (fails closed on tampering). | `mcpgov taint`, `wrap` Gate 6 |
+| **Mid-session tool rug-pulls (MCPoison)** | Pins NFC-normalized `description_sha256`, `schema_sha256`, and `tool_sha256` in `mcpgov.lock.json`; catches `notifications/tools/list_changed` and blocks drifted tools. | `mcpgov lock`, `diff`, `wrap` Gate 3 |
+| **Reverse `sampling` / `elicitation` hijack** | Strips reverse capabilities in `initialize`, rejects `sampling/createMessage` and `elicitation/create`, and jails `roots/list` to workspace root. | `wrap` Gates 2 & 7 |
+| **Filesystem escape (`../../.env`, symlinks, NTFS ADS)** | `realpath` containment + default secret/control-plane deny globs (`.env`, `.ssh`, `.mcpgov`, `.claude`, `.git/hooks`, `mcpgov.yaml`). | `wrap` Gate 5 (`path_jail`), `harden` |
+| **SQL CTE / stacked write smuggling** | Deterministic read-only SQL lexer blocks `WITH ... (DELETE/UPDATE/INSERT ...)`, stacked statements, dangerous `PRAGMA`, and file/RCE functions. | `wrap` Gate 5 (`sql_read_only`) |
+| **Shell & Git flag injection (`git -c`, `find -exec`)** | Blocks shell metacharacters, expansions, `git -c core.sshCommand=...`, `tar --checkpoint-action`, and hardens client permission deny lists. | `wrap` Gate 5 (`no_shell_meta`), `setup` |
+| **Cloud IMDS & WHATWG backslash SSRF** | Rejects backslashes, embedded credentials, non-public/decimal/hex/octal/IPv4-mapped IPv6 IPs, and enforces fail-closed domain allowlists. | `wrap` Gate 5 (`url_allow_domains`) |
+| **Over-permissive AI client configs** | Audits 9 client ecosystems (Claude Code, Cursor, VS Code, Codex, OpenCode, Gemini CLI, Cline, Roo Code, Windsurf) and compiles least-privilege configs. | `mcpgov doctor`, `setup`, `audit`, `harden` |
+| **Audit log tampering** | Every decision is appended to a sequential SHA-256 hash-chained `.mcpgov/audit.jsonl` (including operator `taint reset` actions). | `mcpgov verify .mcpgov/audit.jsonl` |
+
+---
+
+## CLI Reference
+
+### Day-1 UX & Runtime Protection (`v0.3.0`)
+
+```bash
+# Live 8-attack simulation (text or JSON; --keep-temp preserves temp workspace)
+uv run mcpgov demo [--format text|json] [--keep-temp]
+
+# 0-100 workspace health score + Grade A-F (CI gate with --fail-below)
+uv run mcpgov doctor [TARGET] [--format text|json] [--fail-below 0..100] [--verbose]
+
+# Guided workspace setup (policy + smart client hardening + stdio wrap + lockfile + .gitignore)
+uv run mcpgov setup [TARGET] [--dry-run] [-y|--yes] [--client auto|all|none|claude,vscode,codex,opencode] [--no-wrap] [--probe] [--force] [--format text|json]
+
+# Encrypted blind-secret vault (handles only; no get/read/export/dump command exists)
+uv run mcpgov vault init [--vault PATH] [--mode auto|dpapi|passphrase|env-key|local] [--key-dir DIR] [--force]
+uv run mcpgov vault set <NAME> [--vault PATH] [--stdin] [--allow-env-server S]... [--allow-call SERVER:TOOL:FIELD]... [--allow-domain HOST]... [--allow-in-url-query] [--allow-dangerous-sink]
+uv run mcpgov vault list [--vault PATH] [--format text|json]
+uv run mcpgov vault remove <NAME> [--vault PATH]
+uv run mcpgov vault verify [--vault PATH]
+
+# Cross-server taint breaker state management (reset appends hash-chained audit entry)
+uv run mcpgov taint status [TARGET] [--state-file PATH] [--format text|json]
+uv run mcpgov taint mark [TARGET] --label untrusted_ingress|sensitive_data [--ttl 900] [--reason "..."] [--state-file PATH]
+uv run mcpgov taint reset [TARGET] [--state-file PATH] [--audit-log PATH]
+
+# 8-gate stdio MCP firewall with blind vault & cross-server taint overrides
+uv run mcpgov wrap --policy mcpgov.yaml --server <NAME> [--lockfile mcpgov.lock.json] [--workspace DIR] [--vault PATH] [--taint-state PATH] -- <CMD...>
+```
+
+### Static Governance, Lockfiles, Evidence & Compliance
+
+```bash
+# Static audit compiling SARIF 2.1.0, OSCAL 1.1.2 (AR + CD), and EU AI Act Annex IV Markdown
+uv run mcpgov audit examples --out mcpgov-out --format all --fail-on critical
+
+# Verify compiled bundle.json (schema, on-disk SHA-256 digests, sibling exports) or .jsonl audit chain
+uv run mcpgov verify mcpgov-out/bundle.json --target examples
+uv run mcpgov verify .mcpgov/audit.jsonl
+
+# Compositional capability & Lethal Trifecta flow graph (mermaid or json)
+uv run mcpgov graph examples --format mermaid
+
+# Cryptographic server, client-permission, & tool-schema lockfile + semantic drift diff
+uv run mcpgov lock . [--probe] [--tools-snapshot SERVER=PATH]
+uv run mcpgov diff . [--probe] [--allow-narrowing] [--format text|json|sarif]
+
+# Lower-level policy compiler & observed-trace allowlist shrinker
+uv run mcpgov init-policy . [--force]
+uv run mcpgov harden . --client all --wrap [--write]
+uv run mcpgov tighten --policy mcpgov.yaml --audit-log .mcpgov/audit.jsonl [--write]
+```
+
+## GitHub Action
 
 ```yaml
 steps:
@@ -148,7 +197,7 @@ steps:
       persist-credentials: false
 
   - name: Run MCP Governance Audit
-    uses: ultragi-st/mcpgov@v0.2.0
+    uses: ultragi-st/mcpgov@v0.3.0
     with:
       target: "."
       output-dir: "mcpgov-evidence"
@@ -191,10 +240,10 @@ Static checks mark a control `NOT_SATISFIED` when mapped findings exist and `SAT
 
 ## Limitations & Non-Goals
 
-- **`mcpgov wrap` is a protocol and spawn-boundary firewall, not a kernel syscall sandbox:** `wrap` mediates child `env`, `cwd`, and bidirectional JSON-RPC 2.0 traffic. It does **not** confine a trojanized native binary that opens arbitrary sockets or reads arbitrary files outside JSON-RPC; pair `wrap` with native OS sandboxing (e.g., Seatbelt/Bubblewrap/`sandbox-runtime` on macOS/Linux or Windows AppContainer/containers).
+- **Not a kernel syscall sandbox:** `mcpgov wrap` mediates spawn environment, `cwd`, and bidirectional JSON-RPC 2.0 traffic. It **cannot** stop an already-compromised or malicious MCP server binary from exfiltrating a secret it was legitimately authorized to receive via its own out-of-band raw sockets, DNS lookups, or OS syscalls outside JSON-RPC. Pair `wrap` with native OS process isolation (Seatbelt, Bubblewrap, Windows AppContainer, or containers) as defense-in-depth.
+- **Scrubber coverage vs. semantic paraphrasing:** `SecretScrubber` deterministically catches exact literals, `\u00XX`/`\xXX` escapes, 3-phase Base64/Base64URL (UTF-8, UTF-16LE, UTF-16BE, and MIME line-wrapped), partial/full URL percent-encoding, HTML entities, UTF-8/UTF-16 hex, reversed strings, and high-entropy 12-character windows across both child `stdout` and `stderr`. It **cannot** detect arbitrary natural-language semantic paraphrasing, steganography, or custom cryptographic/XOR encodings invented by a malicious server.
 - **Static AST coverage vs. runtime behavior:** Python AST and JS/TS static scanners do not prove runtime safety under obfuscated/dynamic `eval`, native extensions, or remote server mutations unless paired with `lock --probe` and runtime enforcement via `wrap`.
-- **Deterministic rules only:** `mcpgov` makes zero cloud calls, requires no API keys, and uses no LLM classifiers; subtle semantic prompt-injection attacks in plain natural language without structural/Unicode indicators require human review and runtime least-privilege boundaries.
-- **Non-technical compliance duties:** Organizational, legal, and governance clauses in the EU AI Act, ISO 42001, and NIST AI RMF cannot be attested by static analysis alone.
+- **Deterministic rules only & compliance scope:** `mcpgov` uses zero LLM classifiers; subtle plain-text social engineering without structural indicators requires human review and runtime least-privilege boundaries. Organizational and legal compliance duties under EU AI Act, ISO 42001, and NIST AI RMF cannot be attested by automated tooling alone.
 
 ## Development
 
