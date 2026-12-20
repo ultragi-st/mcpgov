@@ -4,21 +4,48 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcpgov"
-version = "0.4.1"
-description = "Offline AI agent & MCP security suite: blind-secret vault, cross-server taint firewall, cryptographic schema lockfiles, and 9-client least-privilege auditor."
+version = "0.4.2"
+description = "Offline AI agent & MCP security suite: blind-secret vault, cross-server taint firewall, Ed25519-signed audit receipts, Agent Skill scanner, and multi-client least-privilege auditor."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
+authors = [{ name = "ultragi-st" }]
+keywords = [
+    "mcp",
+    "model-context-protocol",
+    "ai-agents",
+    "agent-skills",
+    "security",
+    "least-privilege",
+    "secrets",
+    "sarif",
+    "oscal",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Typing :: Typed",
+]
 dependencies = [
     "cryptography>=43.0",
     "pydantic>=2.8",
-    "pyyaml>=6.0",
+    "pyyaml>=6.0.1",
 ]
 
 [project.urls]
+Homepage = "https://github.com/ultragi-st/mcpgov"
 Repository = "https://github.com/ultragi-st/mcpgov"
 Issues = "https://github.com/ultragi-st/mcpgov/issues"
+Changelog = "https://github.com/ultragi-st/mcpgov/releases"
 
 [project.scripts]
 mcpgov = "mcpgov.cli:main"
@@ -32,6 +59,17 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mcpgov"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/mcpgov",
+    "tests",
+    "examples",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md",
+    "pyproject.toml",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

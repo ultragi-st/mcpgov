@@ -13,3 +13,9 @@ build/
 htmlcov/
 .DS_Store
 Thumbs.db
+
+# mcpgov runtime state and generated evidence
+.mcpgov/
+mcpgov-out/
+mcpgov-demo/
+mcpgov-evidence/

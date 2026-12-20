@@ -11,8 +11,13 @@ permissions:
 
 jobs:
   lint-type-test:
-    name: Lint, Typecheck & Test
-    runs-on: ubuntu-latest
+    name: Test (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.12", "3.13"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -23,15 +28,15 @@ jobs:
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           enable-cache: true
-
-      - name: Set up Python 3.12
-        run: uv python install 3.12
+          python-version: ${{ matrix.python }}
 
       - name: Install dependencies
-        run: uv sync --dev
+        run: uv sync --locked --dev
 
       - name: Lint with ruff
-        run: uv run ruff check .
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
 
       - name: Typecheck with mypy
         run: uv run mypy src
@@ -39,8 +44,9 @@ jobs:
       - name: Run pytest
         run: uv run pytest
 
-      - name: Live mcpgov audit & verify demo
+      - name: Live mcpgov demo, audit & verify
         run: |
+          uv run mcpgov demo
           uv run mcpgov audit examples --out mcpgov-demo --format all
           uv run mcpgov verify mcpgov-demo/bundle.json --target examples
           uv run mcpgov graph examples --format mermaid
@@ -48,6 +54,6 @@ jobs:
       - name: Upload demo governance bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: mcpgov-demo-evidence
+          name: mcpgov-demo-evidence-${{ matrix.os }}-py${{ matrix.python }}
           path: mcpgov-demo/
           retention-days: 14

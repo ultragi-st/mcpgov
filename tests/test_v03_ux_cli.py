@@ -594,7 +594,7 @@ def test_zero_pydantic_hot_path_imports_and_cli_wrap_entrypoint(tmp_path: Path) 
             "-c",
             (
                 "from mcpgov import Finding, __version__; "
-                "assert __version__ == '0.4.1'; "
+                "assert __version__ == '0.4.2'; "
                 "assert Finding.__name__ == 'Finding'"
             ),
         ],
