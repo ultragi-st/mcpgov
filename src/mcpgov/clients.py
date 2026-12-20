@@ -45,6 +45,26 @@ _SKIP_DIRS: frozenset[str] = frozenset(
     }
 )
 
+_EXAMPLE_FIXTURE_DIRS: frozenset[str] = frozenset(
+    {"examples", "example", "fixtures", "testdata", "benchmarks"}
+)
+
+_VSCODE_AI_KEY_PREFIXES: tuple[str, ...] = (
+    "chat.",
+    "github.copilot.",
+    "mcp.",
+    "copilot.",
+    "agent.",
+    "claude.",
+    "cursor.",
+    "roo.",
+    "cline.",
+    "windsurf.",
+    "continue.",
+)
+
+_VSCODE_AI_EXACT_KEYS: frozenset[str] = frozenset({"mcp", "chat", "copilot", "github.copilot"})
+
 _CLIENT_SUFFIX_MAP: tuple[tuple[str, ClientKind], ...] = (
     (".claude/settings.local.json", ClientKind.CLAUDE_CODE),
     (".claude/managed-settings.json", ClientKind.CLAUDE_CODE),
@@ -742,12 +762,22 @@ def _parse_cursor(
     )
 
 
+def _has_vscode_ai_settings(data: Mapping[str, Any]) -> bool:
+    for key in data:
+        if not isinstance(key, str):
+            continue
+        low = key.strip().lower()
+        if low in _VSCODE_AI_EXACT_KEYS or low.startswith(_VSCODE_AI_KEY_PREFIXES):
+            return True
+    return False
+
+
 def _parse_vscode(
     data: Mapping[str, Any],
     rel_posix: str,
     raw_text: str,
     scope: ConfigScope,
-) -> ClientPermissionProfile:
+) -> ClientPermissionProfile | None:
     rules: list[NormalizedPermissionRule] = []
     warnings: list[str] = []
     default_mode = "ask"
@@ -775,6 +805,9 @@ def _parse_vscode(
             sandbox=SandboxPosture(enabled=sandbox_enabled, enforced_on_windows=False),
             warnings=tuple(warnings),
         )
+
+    if not _has_vscode_ai_settings(data):
+        return None
 
     perm_default = data.get("chat.permissions.default")
     if isinstance(perm_default, str) and perm_default.strip():
@@ -1688,6 +1721,7 @@ def _iter_files_with_escapes(
     if root.is_file():
         return [root], []
     resolved_root = base_root.resolve()
+    skip_example_dirs = resolved_root.name.lower() not in _EXAMPLE_FIXTURE_DIRS
     files: list[Path] = []
     escapes: list[tuple[str, str]] = []
     stack: list[tuple[Path, frozenset[Path], int]] = [(root, frozenset({resolved_root}), 0)]
@@ -1719,7 +1753,12 @@ def _iter_files_with_escapes(
                     escapes.append((rel_posix, "Symlink escapes target root and was rejected"))
                     continue
                 if strict_target.is_dir():
-                    if entry.name.lower() in _SKIP_DIRS or strict_target in ancestors:
+                    entry_low = entry.name.lower()
+                    if (
+                        entry_low in _SKIP_DIRS
+                        or (skip_example_dirs and entry_low in _EXAMPLE_FIXTURE_DIRS)
+                        or strict_target in ancestors
+                    ):
                         continue
                     stack.append((entry, ancestors | {strict_target}, depth + 1))
                 elif strict_target.is_file():
@@ -1727,7 +1766,10 @@ def _iter_files_with_escapes(
                 continue
 
             if entry.is_dir():
-                if entry.name.lower() in _SKIP_DIRS:
+                entry_low = entry.name.lower()
+                if entry_low in _SKIP_DIRS or (
+                    skip_example_dirs and entry_low in _EXAMPLE_FIXTURE_DIRS
+                ):
                     continue
                 try:
                     resolved_dir = entry.resolve()

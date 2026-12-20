@@ -7,9 +7,10 @@ import hashlib
 import json
 import re
 import tomllib
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
@@ -49,6 +50,26 @@ _SKIP_DIRS: frozenset[str] = frozenset(
         ".nuxt",
         "target",
     }
+)
+
+_EXAMPLE_FIXTURE_DIRS: frozenset[str] = frozenset(
+    {"examples", "example", "fixtures", "testdata", "benchmarks"}
+)
+
+_TEST_DIR_NAMES: frozenset[str] = frozenset({"tests", "test", "__tests__"})
+_TEST_JS_TS_SUFFIXES: tuple[str, ...] = (
+    ".test.ts",
+    ".spec.ts",
+    ".test.tsx",
+    ".spec.tsx",
+    ".test.js",
+    ".spec.js",
+    ".test.jsx",
+    ".spec.jsx",
+    ".test.mjs",
+    ".spec.mjs",
+    ".test.cjs",
+    ".spec.cjs",
 )
 
 _MCP_CONFIG_NAMES: frozenset[str] = frozenset(
@@ -1796,44 +1817,74 @@ class _PythonMcpVisitor(ast.NodeVisitor):
             local = alias.asname or alias.name
             full = f"{mod}.{alias.name}" if mod else alias.name
             self._imports[local] = full
-            if mod.startswith(("mcp", "fastmcp")) and alias.name in {"FastMCP", "Server", "MCP"}:
+            if mod.startswith(("mcp", "fastmcp")) and alias.name in {
+                "FastMCP",
+                "Server",
+                "MCP",
+                "MCPServer",
+                "McpServer",
+            }:
                 self._has_mcp_import = True
-                self.analysis.is_mcp_server = True
         self.generic_visit(node)
 
     def _check_module_import(self, mod: str) -> None:
         top = mod.split(".")[0]
         if top in {"mcp", "fastmcp"}:
             self._has_mcp_import = True
-            self.analysis.is_mcp_server = True
         if top in _PYTHON_DB_MODS or mod in _PYTHON_DB_MODS:
             self.analysis.capabilities.add(Capability.DB_ACCESS)
         if top in _PYTHON_INGRESS_MODS:
             self.analysis.capabilities.add(Capability.UNTRUSTED_INGRESS)
 
+    def _is_mcp_server_ctor(self, callee: str) -> bool:
+        base = callee.rsplit(".", 1)[-1]
+        if base in {"FastMCP", "MCPServer", "McpServer"}:
+            return True
+        return self._has_mcp_import and base in {"Server", "MCP"}
+
+    def _record_server_instantiation(
+        self,
+        call: ast.Call,
+        target_names: Sequence[str] = (),
+    ) -> None:
+        callee = self._resolve_callee(call.func)
+        if not self._is_mcp_server_ctor(callee):
+            return
+        self.analysis.is_mcp_server = True
+        for name in target_names:
+            self._mcp_vars.add(name)
+        srv_name = self._extract_server_name_from_call(call)
+        if srv_name and not self.analysis.server_name:
+            self.analysis.server_name = srv_name
+
     def visit_Assign(self, node: ast.Assign) -> None:
         if isinstance(node.value, ast.Call):
+            target_names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            self._record_server_instantiation(node.value, target_names)
             callee = self._resolve_callee(node.value.func)
-            base = callee.rsplit(".", 1)[-1]
-            if base == "FastMCP" or (self._has_mcp_import and base in {"Server", "MCP"}):
-                if self._has_mcp_import:
-                    self.analysis.is_mcp_server = True
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        self._mcp_vars.add(target.id)
-                srv_name = self._extract_server_name_from_call(node.value)
-                if srv_name and not self.analysis.server_name:
-                    self.analysis.server_name = srv_name
             if callee in {"logging.getLogger", "structlog.get_logger", "structlog.getLogger"}:
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        self._logger_vars.add(target.id)
+                for name in target_names:
+                    self._logger_vars.add(name)
 
         resolved_rhs = self._resolve_callee(node.value)
         if resolved_rhs:
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     self._local_aliases[target.id] = resolved_rhs
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if isinstance(node.value, ast.Call):
+            target_names = [node.target.id] if isinstance(node.target, ast.Name) else []
+            self._record_server_instantiation(node.value, target_names)
+            callee = self._resolve_callee(node.value.func)
+            if callee in {"logging.getLogger", "structlog.get_logger", "structlog.getLogger"}:
+                for name in target_names:
+                    self._logger_vars.add(name)
+        if node.value is not None and isinstance(node.target, ast.Name):
+            resolved_rhs = self._resolve_callee(node.value)
+            if resolved_rhs:
+                self._local_aliases[node.target.id] = resolved_rhs
         self.generic_visit(node)
 
     def _extract_server_name_from_call(self, call: ast.Call) -> str | None:
@@ -1863,13 +1914,13 @@ class _PythonMcpVisitor(ast.NodeVisitor):
             attr = raw_name.rsplit(".", 1)[-1]
             owner = raw_name.split(".", 1)[0] if "." in raw_name else ""
 
-            is_mcp_decorator = attr in {"tool", "call_tool"} and (
-                owner in self._mcp_vars
-                or (self._has_mcp_import and owner in {"mcp", "server", "app"})
-            )
-            if is_mcp_decorator:
-                if self._has_mcp_import:
-                    self.analysis.is_mcp_server = True
+            is_mcp_owner = owner in self._mcp_vars or (self._has_mcp_import and bool(owner))
+            is_mcp_tool_decorator = attr in {"tool", "call_tool"} and is_mcp_owner
+            is_mcp_handler_decorator = attr in {"resource", "prompt", "list_tools"} and is_mcp_owner
+            if is_mcp_handler_decorator:
+                self.analysis.is_mcp_server = True
+            if is_mcp_tool_decorator:
+                self.analysis.is_mcp_server = True
                 tool_name = node.name
                 desc_kw: str | None = None
                 desc_kw_line: int | None = None
@@ -1976,10 +2027,16 @@ class _PythonMcpVisitor(ast.NodeVisitor):
         if expanded == "os.environ.get" and isinstance(node.func, ast.Attribute):
             self._handled_environ_nodes.add(id(node.func.value))
 
-        # add_tool registration (only for MCP SDK or known MCP instance)
+        # Direct MCP server constructor calls (e.g. `return FastMCP("srv")` / `self.mcp = ...`)
+        self._record_server_instantiation(node)
+
+        # add_tool / add_resource / add_prompt registration (only for MCP SDK or known MCP instance)
+        if attr in {"add_resource", "add_prompt"} and (
+            self._has_mcp_import or callee_root in self._mcp_vars
+        ):
+            self.analysis.is_mcp_server = True
         if attr == "add_tool" and (self._has_mcp_import or callee_root in self._mcp_vars):
-            if self._has_mcp_import:
-                self.analysis.is_mcp_server = True
+            self.analysis.is_mcp_server = True
             tool_name: str | None = None
             for kw in node.keywords:
                 if kw.arg == "name":
@@ -2120,7 +2177,9 @@ def analyze_python_source(file_path: Path, root: Path) -> SourceAnalysis:
         return SourceAnalysis(rel_path=rel_path)
 
     try:
-        tree = ast.parse(source, filename=rel_path)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(source, filename=rel_path)
         visitor = _PythonMcpVisitor(rel_path=rel_path)
         visitor.visit(tree)
     except (SyntaxError, RecursionError, ValueError):
@@ -2188,8 +2247,13 @@ _TS_MCP_IMPORT_RE = re.compile(
     r"""require\s*\(\s*["'](?:@modelcontextprotocol/sdk[^"']*|fastmcp)["']\s*\))"""
 )
 _TS_SERVER_CTOR_RE = re.compile(
-    r"""new\s+(?:McpServer|Server|FastMCP)\s*\(\s*\{[^}]*?name\s*:\s*["'`]([^"'`]+)["'`]""",
+    r"""new\s+(?:McpServer|MCPServer|Server|FastMCP)\s*\(\s*\{[^}]*?name\s*:\s*["'`]([^"'`]+)["'`]""",
     re.DOTALL,
+)
+_TS_SERVER_INST_RE = re.compile(r"""\bnew\s+(?:McpServer|MCPServer|FastMCP)\s*\(""")
+_TS_GENERIC_SERVER_INST_RE = re.compile(r"""\bnew\s+Server\s*\(""")
+_TS_HANDLER_REG_RE = re.compile(
+    r"""\b[A-Za-z_$][\w$]*\.(?:setRequestHandler|resource|registerResource|prompt|registerPrompt)\s*\("""
 )
 _TS_TOOL_CALL_RE = re.compile(
     r"""\b[A-Za-z_$][\w$]*\.(?:tool|registerTool)\s*\(\s*["'`]([^"'`]+)["'`]"""
@@ -2271,14 +2335,15 @@ def analyze_ts_js_source(file_path: Path, root: Path) -> SourceAnalysis:
     analysis = SourceAnalysis(rel_path=rel_path)
 
     has_mcp_import = bool(_TS_MCP_IMPORT_RE.search(source))
-    if has_mcp_import:
-        analysis.is_mcp_server = True
-
     ctor_match = _TS_SERVER_CTOR_RE.search(source)
     if ctor_match:
         analysis.server_name = ctor_match.group(1)
 
-    if has_mcp_import or ctor_match is not None:
+    has_server_inst = bool(_TS_SERVER_INST_RE.search(source)) or (
+        has_mcp_import and bool(_TS_GENERIC_SERVER_INST_RE.search(source))
+    )
+
+    if has_mcp_import or ctor_match is not None or has_server_inst:
         for match in _TS_TOOL_CALL_RE.finditer(source):
             tool_name = match.group(1)
             if tool_name not in analysis.tools:
@@ -2308,6 +2373,14 @@ def analyze_ts_js_source(file_path: Path, root: Path) -> SourceAnalysis:
                 analysis.instruction_hints.extend(
                     scan_text_for_injections(desc, rel_path, base_line=line_no)
                 )
+
+    if (
+        has_server_inst
+        or ctor_match is not None
+        or bool(analysis.tools)
+        or (has_mcp_import and bool(_TS_HANDLER_REG_RE.search(source)))
+    ):
+        analysis.is_mcp_server = True
 
     if _TS_EXEC_RE.search(source):
         analysis.capabilities.add(Capability.EXEC_SHELL)
@@ -2423,6 +2496,20 @@ def _is_symlink_or_junction(path: Path) -> bool:
     return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
 
 
+def _is_test_source_path(rel_posix: str) -> bool:
+    parts = [p.lower() for p in PurePosixPath(rel_posix).parts]
+    if not parts:
+        return False
+    if any(seg in _TEST_DIR_NAMES for seg in parts[:-1]):
+        return True
+    name = parts[-1]
+    if name == "conftest.py":
+        return True
+    if name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py")):
+        return True
+    return name.endswith(_TEST_JS_TS_SUFFIXES)
+
+
 def _iter_repo_files_with_errors(
     root: Path,
     base_root: Path,
@@ -2431,6 +2518,7 @@ def _iter_repo_files_with_errors(
         return [root], []
 
     resolved_root = base_root.resolve()
+    skip_example_dirs = resolved_root.name.lower() not in _EXAMPLE_FIXTURE_DIRS
     files: list[Path] = []
     errors: list[IngestParseError] = []
     stack: list[tuple[Path, frozenset[Path], int]] = [(root, frozenset({resolved_root}), 0)]
@@ -2483,7 +2571,10 @@ def _iter_repo_files_with_errors(
                     )
                     continue
                 if strict_target.is_dir():
-                    if entry.name.lower() in _SKIP_DIRS:
+                    entry_low = entry.name.lower()
+                    if entry_low in _SKIP_DIRS or (
+                        skip_example_dirs and entry_low in _EXAMPLE_FIXTURE_DIRS
+                    ):
                         continue
                     if strict_target in ancestors:
                         continue
@@ -2493,7 +2584,10 @@ def _iter_repo_files_with_errors(
                 continue
 
             if entry.is_dir():
-                if entry.name.lower() in _SKIP_DIRS:
+                entry_low = entry.name.lower()
+                if entry_low in _SKIP_DIRS or (
+                    skip_example_dirs and entry_low in _EXAMPLE_FIXTURE_DIRS
+                ):
                     continue
                 try:
                     resolved_dir = entry.resolve()
@@ -2559,10 +2653,14 @@ def collect_extended_inputs(root: Path) -> ExtendedIngestResult:
             instruction_hints.extend(manifest_hints)
             if manifest_err is not None:
                 parse_errors.append(IngestParseError(path=rel_posix, error=manifest_err))
-        elif kind is ArtifactKind.SOURCE_PYTHON:
+        elif kind is ArtifactKind.SOURCE_PYTHON and (
+            root.is_file() or not _is_test_source_path(rel_posix)
+        ):
             analysis = analyze_python_source(file_path, base_root)
             source_analyses[analysis.rel_path] = analysis
-        elif kind in {ArtifactKind.SOURCE_TS, ArtifactKind.SOURCE_JS}:
+        elif kind in {ArtifactKind.SOURCE_TS, ArtifactKind.SOURCE_JS} and (
+            root.is_file() or not _is_test_source_path(rel_posix)
+        ):
             analysis = analyze_ts_js_source(file_path, base_root)
             source_analyses[analysis.rel_path] = analysis
 

@@ -3,86 +3,128 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import hashlib
+import importlib
 import json
+import os
 import re
 import sys
 import tomllib
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any
-
-from pydantic import ValidationError
+from typing import TYPE_CHECKING, Any
 
 from mcpgov import __version__
-from mcpgov.analyze import analyze_bundle
-from mcpgov.export import (
-    to_annex_iv_markdown,
-    to_json,
-    to_oscal_assessment_results,
-    to_oscal_component_definition,
-    to_sarif,
-)
-from mcpgov.ingest import collect_extended_inputs
 from mcpgov.jsonc import loads_jsonc
-from mcpgov.lock import (
-    LockfileError,
-    ProbeError,
-    build_lockfile,
-    diff_lockfiles,
-    format_diff_json,
-    format_diff_sarif,
-    format_diff_text,
-    load_lockfile,
-    load_tools_snapshot,
-    verify_lockfile_integrity,
-    write_lockfile,
+from mcpgov.taint import (
+    DEFAULT_TAINT_STATE_REL_PATH,
+    DEFAULT_TAINT_TTL_SECONDS,
+    get_taint_status,
+    mark_taint_state,
+    reset_taint_state,
 )
-from mcpgov.models import (
-    ArtifactKind,
-    AssessmentStatus,
-    AuditBundle,
-    McpServerSpec,
-    Severity,
-    TransportKind,
+from mcpgov.vault import (
+    DEFAULT_VAULT_REL_PATH,
+    ENV_VAULT_PASSPHRASE,
+    VaultError,
+    VaultLockedError,
+    init_vault,
+    list_secrets,
+    remove_secret,
+    set_secret,
+    validate_secret_name,
+    verify_vault,
 )
-from mcpgov.policy import (
-    harden_workspace,
-    init_policy,
-    tighten_policy,
-    verify_audit_jsonl,
-)
-from mcpgov.wrap import run_wrap
+from mcpgov.wrap import _AuditChainWriter, load_policy_dict, run_wrap
+
+if TYPE_CHECKING:
+    from mcpgov.models import AuditBundle, McpServerSpec
+    from mcpgov.policy import HardenChange
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "ValidationError": ("pydantic", "ValidationError"),
+    "analyze_bundle": ("mcpgov.analyze", "analyze_bundle"),
+    "format_doctor_json": ("mcpgov.doctor", "format_doctor_json"),
+    "format_doctor_text": ("mcpgov.doctor", "format_doctor_text"),
+    "run_doctor": ("mcpgov.doctor", "run_doctor"),
+    "to_annex_iv_markdown": ("mcpgov.export", "to_annex_iv_markdown"),
+    "to_json": ("mcpgov.export", "to_json"),
+    "to_oscal_assessment_results": ("mcpgov.export", "to_oscal_assessment_results"),
+    "to_oscal_component_definition": ("mcpgov.export", "to_oscal_component_definition"),
+    "to_sarif": ("mcpgov.export", "to_sarif"),
+    "collect_extended_inputs": ("mcpgov.ingest", "collect_extended_inputs"),
+    "LockfileError": ("mcpgov.lock", "LockfileError"),
+    "ProbeError": ("mcpgov.lock", "ProbeError"),
+    "build_lockfile": ("mcpgov.lock", "build_lockfile"),
+    "diff_lockfiles": ("mcpgov.lock", "diff_lockfiles"),
+    "format_diff_json": ("mcpgov.lock", "format_diff_json"),
+    "format_diff_sarif": ("mcpgov.lock", "format_diff_sarif"),
+    "format_diff_text": ("mcpgov.lock", "format_diff_text"),
+    "load_lockfile": ("mcpgov.lock", "load_lockfile"),
+    "load_tools_snapshot": ("mcpgov.lock", "load_tools_snapshot"),
+    "verify_lockfile_integrity": ("mcpgov.lock", "verify_lockfile_integrity"),
+    "write_lockfile": ("mcpgov.lock", "write_lockfile"),
+    "ArtifactKind": ("mcpgov.models", "ArtifactKind"),
+    "AssessmentStatus": ("mcpgov.models", "AssessmentStatus"),
+    "AuditBundle": ("mcpgov.models", "AuditBundle"),
+    "McpServerSpec": ("mcpgov.models", "McpServerSpec"),
+    "Severity": ("mcpgov.models", "Severity"),
+    "TransportKind": ("mcpgov.models", "TransportKind"),
+    "harden_workspace": ("mcpgov.policy", "harden_workspace"),
+    "init_policy": ("mcpgov.policy", "init_policy"),
+    "tighten_policy": ("mcpgov.policy", "tighten_policy"),
+    "verify_audit_jsonl": ("mcpgov.policy", "verify_audit_jsonl"),
+    "SetupConfirmationRequiredError": ("mcpgov.ux", "SetupConfirmationRequiredError"),
+    "format_demo_json": ("mcpgov.ux", "format_demo_json"),
+    "format_demo_text": ("mcpgov.ux", "format_demo_text"),
+    "format_setup_json": ("mcpgov.ux", "format_setup_json"),
+    "format_setup_text": ("mcpgov.ux", "format_setup_text"),
+    "run_demo": ("mcpgov.ux", "run_demo"),
+    "run_setup": ("mcpgov.ux", "run_setup"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is not None:
+        mod_name, attr_name = target
+        mod = importlib.import_module(mod_name)
+        val = getattr(mod, attr_name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 _ALL_FORMATS: tuple[str, ...] = ("json", "sarif", "oscal-ar", "oscal-cd", "annex-iv")
 _ALL_HARDEN_CLIENTS: tuple[str, ...] = ("claude", "opencode", "codex", "vscode")
 
-_SEVERITY_ORDER: dict[Severity, int] = {
-    Severity.CRITICAL: 4,
-    Severity.HIGH: 3,
-    Severity.MEDIUM: 2,
-    Severity.LOW: 1,
-    Severity.INFO: 0,
+_SEVERITY_ORDER: dict[str, int] = {
+    "critical": 4,
+    "high": 3,
+    "medium": 2,
+    "low": 1,
+    "info": 0,
 }
 
 _FAIL_ON_CHOICES: tuple[str, ...] = ("none", "info", "low", "medium", "high", "critical")
 
-_VERIFIED_SOURCE_KINDS: frozenset[ArtifactKind] = frozenset(
+_VERIFIED_SOURCE_KINDS: frozenset[str] = frozenset(
     {
-        ArtifactKind.SOURCE_PYTHON,
-        ArtifactKind.SOURCE_TS,
-        ArtifactKind.SOURCE_JS,
+        "source_python",
+        "source_ts",
+        "source_js",
     }
 )
 
-_VERIFIED_REQUIRED_KINDS: frozenset[ArtifactKind] = frozenset(
+_VERIFIED_REQUIRED_KINDS: frozenset[str] = frozenset(
     {
-        ArtifactKind.MCP_CONFIG,
-        ArtifactKind.CLIENT_CONFIG,
-        ArtifactKind.TOOL_MANIFEST,
-        ArtifactKind.INSTRUCTION,
+        "mcp_config",
+        "client_config",
+        "tool_manifest",
+        "instruction",
         *_VERIFIED_SOURCE_KINDS,
     }
 )
@@ -139,6 +181,8 @@ def _parse_allow_env(raw_items: Sequence[str]) -> list[str]:
 
 
 def _parse_tools_snapshots(raw_items: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
+    from mcpgov.lock import load_tools_snapshot
+
     snapshots: dict[str, list[dict[str, Any]]] = {}
     for item in raw_items:
         if "=" not in item:
@@ -175,6 +219,14 @@ def _canonical_json_dumps(data: Any) -> str:
 
 
 def _write_outputs(bundle: AuditBundle, out_dir: Path, formats: Sequence[str]) -> dict[str, Path]:
+    from mcpgov.export import (
+        to_annex_iv_markdown,
+        to_json,
+        to_oscal_assessment_results,
+        to_oscal_component_definition,
+        to_sarif,
+    )
+
     out_dir.mkdir(parents=True, exist_ok=True)
     written: dict[str, Path] = {}
 
@@ -211,6 +263,8 @@ def _write_outputs(bundle: AuditBundle, out_dir: Path, formats: Sequence[str]) -
 
 
 def _format_audit_summary(bundle: AuditBundle, written: dict[str, Path]) -> str:
+    from mcpgov.models import AssessmentStatus, Severity
+
     sev_counts = Counter(f.severity for f in bundle.findings)
     status_counts = Counter(a.status for a in bundle.assessments)
     lines = [
@@ -246,11 +300,21 @@ def _format_audit_summary(bundle: AuditBundle, written: dict[str, Path]) -> str:
 def _should_fail(bundle: AuditBundle, fail_on: str) -> bool:
     if fail_on == "none":
         return False
-    threshold = _SEVERITY_ORDER[Severity(fail_on)]
-    return any(_SEVERITY_ORDER[f.severity] >= threshold for f in bundle.findings)
+    threshold = _SEVERITY_ORDER[fail_on]
+    return any(_SEVERITY_ORDER[f.severity.value] >= threshold for f in bundle.findings)
 
 
 def _cmd_audit(args: argparse.Namespace) -> int:
+    from mcpgov.analyze import analyze_bundle
+    from mcpgov.export import (
+        to_annex_iv_markdown,
+        to_json,
+        to_oscal_assessment_results,
+        to_oscal_component_definition,
+        to_sarif,
+    )
+    from mcpgov.ingest import collect_extended_inputs
+
     target = Path(args.target)
     if not target.exists():
         print(f"error: target path does not exist: {target}", file=sys.stderr)
@@ -514,6 +578,13 @@ def _verify_sibling_exports(bundle: AuditBundle, bundle_file: Path) -> list[str]
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
+    from pydantic import ValidationError
+
+    from mcpgov.analyze import analyze_bundle
+    from mcpgov.ingest import collect_extended_inputs
+    from mcpgov.models import AssessmentStatus, AuditBundle
+    from mcpgov.policy import verify_audit_jsonl
+
     bundle_path = Path(args.bundle)
     if bundle_path.is_dir():
         bundle_path = bundle_path / "bundle.json"
@@ -589,10 +660,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         mcp_source_paths.update(t.source_path.replace("\\", "/") for t in disk_ext.tool_annotations)
         for disk_art in disk_ext.artifacts:
-            if disk_art.kind not in _VERIFIED_REQUIRED_KINDS:
+            if disk_art.kind.value not in _VERIFIED_REQUIRED_KINDS:
                 continue
             disk_rel = disk_art.path.replace("\\", "/")
-            if disk_art.kind in _VERIFIED_SOURCE_KINDS and disk_rel not in mcp_source_paths:
+            if disk_art.kind.value in _VERIFIED_SOURCE_KINDS and disk_rel not in mcp_source_paths:
                 continue
             if disk_rel not in recorded_paths:
                 errors.append(f"Unrecorded {disk_art.kind.value} on disk not in bundle: {disk_rel}")
@@ -700,6 +771,9 @@ def _render_mermaid_graph(bundle: AuditBundle) -> str:
 
 
 def _cmd_graph(args: argparse.Namespace) -> int:
+    from mcpgov.analyze import analyze_bundle
+    from mcpgov.ingest import collect_extended_inputs
+
     target = Path(args.target)
     if not target.exists():
         print(f"error: target path does not exist: {target}", file=sys.stderr)
@@ -800,7 +874,7 @@ def _extract_raw_stdio_commands(
     for srv in sorted(servers, key=lambda s: (s.name, s.loc)):
         if srv.name in raw_cmds:
             continue
-        if srv.transport is not TransportKind.STDIO or not srv.command:
+        if srv.transport.value != "stdio" or not srv.command:
             continue
         config_rel = srv.metadata.get("config_file")
         if not config_rel:
@@ -846,6 +920,16 @@ def _extract_raw_stdio_commands(
 
 
 def _cmd_lock(args: argparse.Namespace) -> int:
+    from mcpgov.ingest import collect_extended_inputs
+    from mcpgov.lock import (
+        LockfileError,
+        ProbeError,
+        build_lockfile,
+        load_lockfile,
+        verify_lockfile_integrity,
+        write_lockfile,
+    )
+
     target = Path(args.target)
     if not target.exists():
         print(f"error: target path does not exist: {target}", file=sys.stderr)
@@ -908,6 +992,19 @@ def _cmd_lock(args: argparse.Namespace) -> int:
 
 
 def _cmd_diff(args: argparse.Namespace) -> int:
+    from mcpgov.ingest import collect_extended_inputs
+    from mcpgov.lock import (
+        LockfileError,
+        ProbeError,
+        build_lockfile,
+        diff_lockfiles,
+        format_diff_json,
+        format_diff_sarif,
+        format_diff_text,
+        load_lockfile,
+        verify_lockfile_integrity,
+    )
+
     target = Path(args.target)
     if not target.exists():
         print(f"error: target path does not exist: {target}", file=sys.stderr)
@@ -977,6 +1074,9 @@ def _cmd_diff(args: argparse.Namespace) -> int:
 
 
 def _cmd_init_policy(args: argparse.Namespace) -> int:
+    from mcpgov.ingest import collect_extended_inputs
+    from mcpgov.policy import init_policy
+
     target = Path(args.target)
     if not target.exists():
         print(f"error: target path does not exist: {target}", file=sys.stderr)
@@ -1007,14 +1107,19 @@ def _cmd_init_policy(args: argparse.Namespace) -> int:
 
 
 def _cmd_harden(args: argparse.Namespace) -> int:
+    from mcpgov.policy import harden_workspace as _default_harden_workspace
+
     target = Path(args.target)
     if not target.exists():
         print(f"error: target path does not exist: {target}", file=sys.stderr)
         return 2
 
     clients = _parse_harden_clients(args.client)
+    harden_fn: Callable[..., list[HardenChange]] = globals().get(
+        "harden_workspace", _default_harden_workspace
+    )
     try:
-        changes = harden_workspace(
+        changes = harden_fn(
             target,
             clients=clients,
             policy_path=args.policy,
@@ -1044,6 +1149,8 @@ def _cmd_harden(args: argparse.Namespace) -> int:
 
 
 def _cmd_tighten(args: argparse.Namespace) -> int:
+    from mcpgov.policy import tighten_policy
+
     policy_path = Path(args.policy)
     audit_log_path = Path(args.audit_log)
     if not policy_path.is_file():
@@ -1106,6 +1213,9 @@ def _cmd_wrap(args: argparse.Namespace) -> int:
             print(f"error: workspace directory does not exist: {workspace_root}", file=sys.stderr)
             return 2
 
+    vault_path: Path | None = Path(args.vault) if args.vault is not None else None
+    taint_state_path: Path | None = Path(args.taint_state) if args.taint_state is not None else None
+
     try:
         return run_wrap(
             policy_path=policy_path,
@@ -1113,10 +1223,565 @@ def _cmd_wrap(args: argparse.Namespace) -> int:
             command=cmd,
             lockfile_path=lockfile_path,
             workspace_root=workspace_root,
+            vault_path=vault_path,
+            taint_state_path=taint_state_path,
         )
     except (ValueError, FileNotFoundError, OSError) as exc:
         print(f"error: wrap failed: {exc}", file=sys.stderr)
         return 2
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    from mcpgov.doctor import format_doctor_json, format_doctor_text, run_doctor
+
+    target = Path(args.target)
+    if not target.exists():
+        print(f"error: target path does not exist: {target}", file=sys.stderr)
+        return 2
+    if args.fail_below is not None and not (0 <= args.fail_below <= 100):
+        print("error: --fail-below must be an integer between 0 and 100", file=sys.stderr)
+        return 2
+
+    report = run_doctor(target)
+    if args.format == "json":
+        print(format_doctor_json(report))
+    else:
+        print(format_doctor_text(report, verbose=args.verbose), end="")
+
+    if args.fail_below is not None and report.score is not None and report.score < args.fail_below:
+        return 1
+    return 0
+
+
+def _cmd_setup(args: argparse.Namespace) -> int:
+    from mcpgov.lock import LockfileError, ProbeError
+    from mcpgov.ux import (
+        SetupConfirmationRequiredError,
+        format_setup_json,
+        format_setup_text,
+        run_setup,
+    )
+
+    target = Path(args.target)
+    if not target.exists():
+        print(f"error: target path does not exist: {target}", file=sys.stderr)
+        return 2
+
+    clients_arg: str | Sequence[str] = args.client if args.client else "auto"
+    try:
+        report = run_setup(
+            target,
+            dry_run=args.dry_run,
+            yes=args.yes,
+            clients=clients_arg,
+            wrap_stdio=not args.no_wrap,
+            probe=args.probe,
+            force=args.force,
+        )
+    except SetupConfirmationRequiredError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except (ValueError, FileNotFoundError, LockfileError, ProbeError, OSError) as exc:
+        print(f"error: setup failed: {exc}", file=sys.stderr)
+        return 2
+
+    if args.format == "json":
+        print(format_setup_json(report), end="")
+    else:
+        print(format_setup_text(report), end="")
+    return 0
+
+
+def _cmd_demo(args: argparse.Namespace) -> int:
+    from mcpgov.ux import format_demo_json, format_demo_text, run_demo
+
+    try:
+        report = run_demo(keep_temp=args.keep_temp)
+    except (RuntimeError, OSError, ValueError) as exc:
+        print(f"error: demo failed: {exc}", file=sys.stderr)
+        return 2
+
+    if args.format == "json":
+        print(format_demo_json(report), end="")
+    else:
+        print(format_demo_text(report), end="")
+
+    if report.all_neutralized and report.audit_chain_valid and not report.secret_leaked:
+        return 0
+    return 1
+
+
+def _prompt_new_passphrase() -> str:
+    env_pass = os.environ.get(ENV_VAULT_PASSPHRASE)
+    if env_pass:
+        return env_pass
+    if not (sys.stdin is not None and hasattr(sys.stdin, "isatty") and sys.stdin.isatty()):
+        raise ValueError(
+            f"Passphrase mode requires {ENV_VAULT_PASSPHRASE} or an interactive terminal."
+        )
+    first = getpass.getpass("Vault passphrase: ")
+    second = getpass.getpass("Confirm vault passphrase: ")
+    if not first:
+        raise ValueError("Vault passphrase must not be empty.")
+    if first != second:
+        raise ValueError("Vault passphrases did not match.")
+    return first
+
+
+def _vault_has_passphrase_slot(vault_path: Path) -> bool:
+    try:
+        doc = json.loads(vault_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(doc, dict):
+        return False
+    slots = doc.get("key_slots")
+    return isinstance(slots, list) and any(
+        isinstance(s, dict) and s.get("slot_type") == "passphrase" for s in slots
+    )
+
+
+def _can_prompt_vault_passphrase(vault_path: Path, *, allow_stdin: bool = True) -> bool:
+    return (
+        allow_stdin
+        and not os.environ.get(ENV_VAULT_PASSPHRASE)
+        and sys.stdin is not None
+        and hasattr(sys.stdin, "isatty")
+        and sys.stdin.isatty()
+        and _vault_has_passphrase_slot(vault_path)
+    )
+
+
+def _cmd_vault_init(args: argparse.Namespace) -> int:
+    vault_path = Path(args.vault)
+    key_dir = Path(args.key_dir) if args.key_dir is not None else None
+    mode_map = {
+        "auto": "auto",
+        "local": "local",
+        "dpapi": "dpapi",
+        "passphrase": "passphrase",
+        "env-key": "env_key",
+    }
+    mode = mode_map[args.mode]
+
+    passphrase: str | None = None
+    try:
+        if mode == "passphrase":
+            passphrase = _prompt_new_passphrase()
+        res = init_vault(
+            vault_path,
+            mode=mode,
+            passphrase=passphrase,
+            key_dir=key_dir,
+            force=args.force,
+        )
+    except (FileExistsError, ValueError, VaultError, OSError) as exc:
+        print(f"error: vault init failed: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        passphrase = None
+
+    slot_str = ", ".join(res.get("slot_types", ()))
+    print(f"Initialized encrypted vault: {vault_path} (slots: {slot_str})")
+    if "env_key" in res:
+        print(f"MCPGOV_VAULT_KEY={res['env_key']}")
+        print(
+            "Save this key in your environment or secret manager; "
+            "it is NOT stored inside the vault file.",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def _cmd_vault_set(args: argparse.Namespace) -> int:
+    vault_path = Path(args.vault)
+    key_dir = Path(args.key_dir) if args.key_dir is not None else None
+    try:
+        validate_secret_name(args.name)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if not vault_path.is_file():
+        print(
+            f"error: vault file not found: {vault_path} (run 'mcpgov vault init' first)",
+            file=sys.stderr,
+        )
+        return 2
+
+    secret_val: str | None = None
+    try:
+        if args.stdin:
+            secret_val = sys.stdin.read().rstrip("\r\n")
+        else:
+            secret_val = getpass.getpass(f"Secret value for {args.name}: ")
+    except (EOFError, KeyboardInterrupt):
+        print("error: secret entry cancelled.", file=sys.stderr)
+        return 2
+
+    if not secret_val:
+        print("error: secret value must not be empty.", file=sys.stderr)
+        return 2
+
+    scope: dict[str, Any] = {
+        "allowed_env_servers": list(args.allow_env_server),
+        "allowed_calls": list(args.allow_call),
+        "url_allow_domains": list(args.allow_domain),
+        "allow_in_url_query": bool(args.allow_in_url_query),
+        "allow_dangerous_sink": bool(args.allow_dangerous_sink),
+    }
+
+    try:
+        try:
+            meta = set_secret(
+                vault_path,
+                args.name,
+                secret_val,
+                scope=scope,
+                key_dir=key_dir,
+            )
+        except VaultLockedError:
+            if _can_prompt_vault_passphrase(vault_path, allow_stdin=not args.stdin):
+                pw: str | None = None
+                try:
+                    pw = getpass.getpass("Vault passphrase: ")
+                    meta = set_secret(
+                        vault_path,
+                        args.name,
+                        secret_val,
+                        scope=scope,
+                        passphrase=pw,
+                        key_dir=key_dir,
+                    )
+                finally:
+                    pw = None
+            else:
+                raise
+    except (EOFError, KeyboardInterrupt):
+        print("error: vault set cancelled.", file=sys.stderr)
+        return 2
+    except (ValueError, VaultError, OSError) as exc:
+        print(f"error: vault set failed: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        secret_val = None
+
+    print(
+        f"Stored secret '{meta['name']}' in {vault_path} (handle: mcpgov://secret/{meta['name']})"
+    )
+    return 0
+
+
+def _cmd_vault_list(args: argparse.Namespace) -> int:
+    vault_path = Path(args.vault)
+    if not vault_path.is_file():
+        print(f"error: vault file not found: {vault_path}", file=sys.stderr)
+        return 2
+    try:
+        items = list_secrets(vault_path)
+    except (VaultError, OSError) as exc:
+        print(f"error: vault list failed: {exc}", file=sys.stderr)
+        return 2
+
+    if args.format == "json":
+        print(_canonical_json_dumps({"vault": str(vault_path), "secrets": items}), end="")
+        return 0
+
+    print(f"mcpgov vault ({vault_path}): {len(items)} secret(s) (metadata only)")
+    for item in items:
+        scope = item.get("scope") or {}
+        env_srvs = ", ".join(scope.get("allowed_env_servers") or ()) or "-"
+        calls = ", ".join(scope.get("allowed_calls") or ()) or "-"
+        domains = ", ".join(scope.get("url_allow_domains") or ()) or "-"
+        print(f"  - mcpgov://secret/{item['name']}")
+        print(
+            f"      env_servers=[{env_srvs}] | calls=[{calls}] | "
+            f"domains=[{domains}] | updated={item.get('updated_at', '')}"
+        )
+    return 0
+
+
+def _cmd_vault_remove(args: argparse.Namespace) -> int:
+    vault_path = Path(args.vault)
+    key_dir = Path(args.key_dir) if args.key_dir is not None else None
+    if not vault_path.is_file():
+        print(f"error: vault file not found: {vault_path}", file=sys.stderr)
+        return 2
+    try:
+        try:
+            removed = remove_secret(vault_path, args.name, key_dir=key_dir)
+        except VaultLockedError:
+            if _can_prompt_vault_passphrase(vault_path):
+                pw: str | None = None
+                try:
+                    pw = getpass.getpass("Vault passphrase: ")
+                    removed = remove_secret(
+                        vault_path,
+                        args.name,
+                        passphrase=pw,
+                        key_dir=key_dir,
+                    )
+                finally:
+                    pw = None
+            else:
+                raise
+    except (EOFError, KeyboardInterrupt):
+        print("error: vault remove cancelled.", file=sys.stderr)
+        return 2
+    except (ValueError, VaultError, OSError) as exc:
+        print(f"error: vault remove failed: {exc}", file=sys.stderr)
+        return 2
+    if not removed:
+        print(f"Secret '{args.name}' not found in {vault_path}", file=sys.stderr)
+        return 1
+    print(f"Removed secret '{args.name}' from {vault_path}")
+    return 0
+
+
+def _cmd_vault_verify(args: argparse.Namespace) -> int:
+    vault_path = Path(args.vault)
+    key_dir = Path(args.key_dir) if args.key_dir is not None else None
+    if not vault_path.is_file():
+        print(f"error: vault file not found: {vault_path}", file=sys.stderr)
+        return 2
+    try:
+        try:
+            ok, verified_count, errors = verify_vault(vault_path, key_dir=key_dir)
+            locked_error = not ok and any("VaultLockedError" in err for err in errors)
+        except VaultLockedError:
+            ok, verified_count, errors = False, 0, ["VaultLockedError"]
+            locked_error = True
+
+        if locked_error and _can_prompt_vault_passphrase(vault_path):
+            pw: str | None = None
+            try:
+                pw = getpass.getpass("Vault passphrase: ")
+                ok, verified_count, errors = verify_vault(
+                    vault_path,
+                    passphrase=pw,
+                    key_dir=key_dir,
+                )
+            finally:
+                pw = None
+    except (EOFError, KeyboardInterrupt):
+        print("error: vault verify cancelled.", file=sys.stderr)
+        return 2
+    except (VaultError, OSError) as exc:
+        print(f"error: vault verify failed: {exc}", file=sys.stderr)
+        return 2
+    if not ok:
+        print(
+            f"FAIL: vault verification failed for {vault_path} ({len(errors)} error(s)):",
+            file=sys.stderr,
+        )
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+    print(f"OK: vault {vault_path} verified ({verified_count} secret(s) authenticated)")
+    return 0
+
+
+def _resolve_taint_paths(
+    target_arg: str,
+    state_file_arg: str | None,
+    audit_log_arg: str | None = None,
+) -> tuple[Path, Path, Path | None]:
+    target = Path(target_arg)
+    base_dir = (target.parent if target.is_file() else target).resolve()
+
+    policy_dict: dict[str, Any] | None = None
+    policy_path = base_dir / "mcpgov.yaml"
+    if policy_path.is_file():
+        try:
+            policy_dict = load_policy_dict(policy_path)
+        except Exception:
+            policy_dict = None
+
+    if state_file_arg is not None:
+        state_path = Path(state_file_arg)
+    else:
+        taint_cfg = policy_dict.get("taint") if isinstance(policy_dict, dict) else None
+        rel_state = (
+            str(taint_cfg.get("state_file") or DEFAULT_TAINT_STATE_REL_PATH)
+            if isinstance(taint_cfg, Mapping)
+            else DEFAULT_TAINT_STATE_REL_PATH
+        )
+        sp = Path(rel_state)
+        state_path = sp if sp.is_absolute() else (base_dir / sp)
+
+    audit_path: Path | None = None
+    if audit_log_arg is not None:
+        audit_path = Path(audit_log_arg) if audit_log_arg.strip() else None
+    elif isinstance(policy_dict, dict) and "audit_log" in policy_dict:
+        raw_audit = policy_dict["audit_log"]
+        if raw_audit is None or (isinstance(raw_audit, str) and not raw_audit.strip()):
+            audit_path = None
+        elif isinstance(raw_audit, str):
+            cfg_path = Path(raw_audit.strip())
+            audit_path = cfg_path if cfg_path.is_absolute() else base_dir / cfg_path
+        else:
+            audit_path = base_dir / ".mcpgov" / "audit.jsonl"
+    else:
+        audit_path = base_dir / ".mcpgov" / "audit.jsonl"
+
+    return base_dir, state_path, audit_path
+
+
+def _cmd_taint_status(args: argparse.Namespace) -> int:
+    target = Path(args.target)
+    if args.state_file is None and not target.exists():
+        print(f"error: target path does not exist: {target}", file=sys.stderr)
+        return 2
+
+    _, state_path, _ = _resolve_taint_paths(args.target, args.state_file)
+    status = get_taint_status(state_path)
+
+    if args.format == "json":
+        print(_canonical_json_dumps(status), end="")
+    else:
+        labels = status["active_labels"]
+        blocked = status["blocked_classes"]
+        labels_str = ", ".join(labels) if labels else "none"
+        blocked_str = ", ".join(blocked) if blocked else "none"
+        print(f"mcpgov taint status: {status['state_path']}")
+        print(f"  Integrity: {status['integrity']} | Active taints: [{labels_str}]")
+        print(f"  Blocked tool classes: [{blocked_str}]")
+        if status.get("corrupt_reason"):
+            print(f"  Corrupt detail: {status['corrupt_reason']}")
+        for label, entry in sorted((status.get("active_taints") or {}).items()):
+            print(
+                f"  - {label}: source={entry['source_server']}:{entry['source_tool']} | "
+                f"remaining={entry['remaining_seconds']:.1f}s | reason={entry['reason']}"
+            )
+    return 0 if status["integrity"] == "ok" else 1
+
+
+def _cmd_taint_reset(args: argparse.Namespace) -> int:
+    target = Path(args.target)
+    if args.state_file is None and not target.exists():
+        print(f"error: target path does not exist: {target}", file=sys.stderr)
+        return 2
+
+    _, state_path, audit_path = _resolve_taint_paths(args.target, args.state_file, args.audit_log)
+    try:
+        removed = reset_taint_state(state_path)
+    except (OSError, TimeoutError) as exc:
+        print(f"error: taint reset failed: {exc}", file=sys.stderr)
+        return 2
+
+    audit_logged = False
+    if audit_path is not None:
+        writer: _AuditChainWriter | None = None
+        try:
+            writer = _AuditChainWriter(audit_path, "operator")
+            writer.log(
+                event="taint_reset",
+                decision="reset",
+                method="mcpgov.taint",
+                tool="reset",
+                rule="operator_taint_reset",
+                reason=(
+                    f"Operator reset session taint state ({state_path.name}; "
+                    f"removed={'true' if removed else 'false'})"
+                ),
+                severity="MEDIUM",
+            )
+            audit_logged = True
+        except (OSError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
+            print(
+                f"warning: taint state reset, but failed to append to audit log "
+                f"{audit_path}: {exc}",
+                file=sys.stderr,
+            )
+        finally:
+            if writer is not None:
+                writer.close()
+
+    state_msg = "cleared" if removed else "already clean"
+    audit_suffix = f" (recorded taint_reset in {audit_path})" if audit_logged else ""
+    print(f"mcpgov taint reset: {state_path} ({state_msg}){audit_suffix}")
+    return 0
+
+
+def _cmd_taint_mark(args: argparse.Namespace) -> int:
+    target = Path(args.target)
+    if args.state_file is None and not target.exists():
+        print(f"error: target path does not exist: {target}", file=sys.stderr)
+        return 2
+    if args.ttl <= 0:
+        print("error: --ttl must be a positive number of seconds", file=sys.stderr)
+        return 2
+
+    _, state_path, _ = _resolve_taint_paths(args.target, args.state_file)
+    try:
+        status = mark_taint_state(
+            state_path,
+            args.label,
+            ttl_seconds=args.ttl,
+            reason=args.reason,
+        )
+    except (ValueError, OSError, TimeoutError) as exc:
+        print(f"error: taint mark failed: {exc}", file=sys.stderr)
+        return 2
+
+    labels_str = ", ".join(status["active_labels"]) or "none"
+    blocked_str = ", ".join(status["blocked_classes"]) or "none"
+    print(
+        f"Marked {args.label.upper()} in {state_path} (ttl={args.ttl:g}s) | "
+        f"active=[{labels_str}] | blocked=[{blocked_str}]"
+    )
+    return 0
+
+
+def _add_wrap_arguments(wrap_parser: argparse.ArgumentParser) -> None:
+    wrap_parser.add_argument(
+        "--policy",
+        required=True,
+        help="Path to mcpgov.yaml runtime enforcement policy.",
+    )
+    wrap_parser.add_argument(
+        "--server",
+        required=True,
+        help="Logical server name matching a servers entry in mcpgov.yaml.",
+    )
+    wrap_parser.add_argument(
+        "--lockfile",
+        default=None,
+        help="Optional mcpgov.lock.json path override for live tool-hash verification.",
+    )
+    wrap_parser.add_argument(
+        "--workspace",
+        default=None,
+        help="Optional workspace root directory override for path jailing.",
+    )
+    wrap_parser.add_argument(
+        "--vault",
+        default=None,
+        help="Optional encrypted blind-secret vault path override (.mcpgov/vault.enc.json).",
+    )
+    wrap_parser.add_argument(
+        "--taint-state",
+        default=None,
+        help="Optional shared cross-server session taint state file override.",
+    )
+    wrap_parser.add_argument(
+        "wrapped_command",
+        nargs=argparse.REMAINDER,
+        metavar="CMD",
+        help="Child MCP server command and arguments after `--`.",
+    )
+    wrap_parser.set_defaults(func=_cmd_wrap)
+
+
+def _build_wrap_fast_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="mcpgov wrap",
+        description=(
+            "Run a stdio MCP server behind the 8-gate deterministic least-privilege firewall."
+        ),
+    )
+    _add_wrap_arguments(parser)
+    return parser
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1427,41 +2092,355 @@ def build_parser() -> argparse.ArgumentParser:
         "wrap",
         help="Run a stdio MCP server behind the 8-gate deterministic least-privilege firewall.",
     )
-    wrap_parser.add_argument(
-        "--policy",
-        required=True,
-        help="Path to mcpgov.yaml runtime enforcement policy.",
+    _add_wrap_arguments(wrap_parser)
+
+    # doctor
+    doctor_parser = subparsers.add_parser(
+        "doctor",
+        help="Run a 1-command workspace health check with a 0-100 score and Grade A-F.",
     )
-    wrap_parser.add_argument(
-        "--server",
-        required=True,
-        help="Logical server name matching a servers entry in mcpgov.yaml.",
+    doctor_parser.add_argument(
+        "target",
+        nargs="?",
+        default=".",
+        help="Path to workspace directory or MCP config file (default: .).",
     )
-    wrap_parser.add_argument(
-        "--lockfile",
+    doctor_parser.add_argument(
+        "-f",
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format: text or json (default: text).",
+    )
+    doctor_parser.add_argument(
+        "--fail-below",
+        type=int,
         default=None,
-        help="Optional mcpgov.lock.json path override for live tool-hash verification.",
+        metavar="SCORE",
+        help="Exit with code 1 if the workspace score is below SCORE (0..100).",
     )
-    wrap_parser.add_argument(
-        "--workspace",
+    doctor_parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Show all issues in every impact bucket without truncation.",
+    )
+    doctor_parser.set_defaults(func=_cmd_doctor)
+
+    # setup
+    setup_parser = subparsers.add_parser(
+        "setup",
+        help="Guided workspace hardening: policy, client configs, lockfile, and .gitignore.",
+    )
+    setup_parser.add_argument(
+        "target",
+        nargs="?",
+        default=".",
+        help="Path to target workspace directory (default: .).",
+    )
+    setup_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview changes and current score without modifying any files.",
+    )
+    setup_parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Apply changes without interactive confirmation prompt (required in non-TTY).",
+    )
+    setup_parser.add_argument(
+        "--client",
+        action="append",
+        default=[],
+        help="Clients to harden: auto, all, none, or comma-separated claude,vscode,codex,opencode.",
+    )
+    setup_parser.add_argument(
+        "--no-wrap",
+        action="store_true",
+        help="Do not rewrite stdio MCP entries to route through `mcpgov wrap`.",
+    )
+    setup_parser.add_argument(
+        "--probe",
+        action="store_true",
+        help="Opt-in live stdio probing when building mcpgov.lock.json.",
+    )
+    setup_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing mcpgov.yaml policy file.",
+    )
+    setup_parser.add_argument(
+        "-f",
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format: text or json (default: text).",
+    )
+    setup_parser.set_defaults(func=_cmd_setup)
+
+    # demo
+    demo_parser = subparsers.add_parser(
+        "demo",
+        help="Run a self-contained 8-attack live security simulation through real wrapped servers.",
+    )
+    demo_parser.add_argument(
+        "-f",
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format: text or json (default: text).",
+    )
+    demo_parser.add_argument(
+        "--keep-temp",
+        action="store_true",
+        help="Keep the temporary demo workspace directory on disk for inspection.",
+    )
+    demo_parser.set_defaults(func=_cmd_demo)
+
+    # vault (strictly NO get/read/export/dump subcommands)
+    vault_parser = subparsers.add_parser(
+        "vault",
+        help="Manage the encrypted blind-secret vault (handles only; never exports plaintext).",
+    )
+    vault_sub = vault_parser.add_subparsers(dest="vault_command", required=True)
+
+    vault_init_p = vault_sub.add_parser(
+        "init",
+        help="Initialize a new encrypted blind-secret vault file.",
+    )
+    vault_init_p.add_argument(
+        "--vault",
+        default=DEFAULT_VAULT_REL_PATH,
+        help=f"Path to encrypted vault file (default: {DEFAULT_VAULT_REL_PATH}).",
+    )
+    vault_init_p.add_argument(
+        "--mode",
+        choices=("auto", "dpapi", "passphrase", "env-key", "local"),
+        default="auto",
+        help="Unlock key slot mode: auto, dpapi, passphrase, env-key, or local (default: auto).",
+    )
+    vault_init_p.add_argument(
+        "--key-dir",
         default=None,
-        help="Optional workspace root directory override for path jailing.",
+        help="Optional directory override for OS-local DPAPI/keyfile storage.",
     )
-    wrap_parser.add_argument(
-        "wrapped_command",
-        nargs=argparse.REMAINDER,
-        metavar="CMD",
-        help="Child MCP server command and arguments after `--`.",
+    vault_init_p.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing vault file.",
     )
-    wrap_parser.set_defaults(func=_cmd_wrap)
+    vault_init_p.set_defaults(func=_cmd_vault_init)
+
+    vault_set_p = vault_sub.add_parser(
+        "set",
+        help="Store an encrypted scoped secret (reads value ONLY via --stdin or secure prompt).",
+    )
+    vault_set_p.add_argument(
+        "name",
+        help="Secret handle name (e.g., PROD_API_TOKEN -> mcpgov://secret/PROD_API_TOKEN).",
+    )
+    vault_set_p.add_argument(
+        "--vault",
+        default=DEFAULT_VAULT_REL_PATH,
+        help=f"Path to encrypted vault file (default: {DEFAULT_VAULT_REL_PATH}).",
+    )
+    vault_set_p.add_argument(
+        "--key-dir",
+        default=None,
+        help="Optional directory override for OS-local DPAPI/keyfile storage.",
+    )
+    vault_set_p.add_argument(
+        "--stdin",
+        action="store_true",
+        help="Read secret value from stdin instead of interactive hidden prompt.",
+    )
+    vault_set_p.add_argument(
+        "--allow-env-server",
+        action="append",
+        default=[],
+        metavar="SERVER",
+        help="Allow blind env-var injection into SERVER (repeatable; wildcards forbidden).",
+    )
+    vault_set_p.add_argument(
+        "--allow-call",
+        action="append",
+        default=[],
+        metavar="SERVER:TOOL:FIELD",
+        help="Allow blind call-time substitution for SERVER:TOOL:FIELD (repeatable).",
+    )
+    vault_set_p.add_argument(
+        "--allow-domain",
+        action="append",
+        default=[],
+        metavar="HOST",
+        help="Require co-present URL arguments to match exact HOST (repeatable).",
+    )
+    vault_set_p.add_argument(
+        "--allow-in-url-query",
+        action="store_true",
+        help="Explicitly allow this handle inside URL query/fragment parameters.",
+    )
+    vault_set_p.add_argument(
+        "--allow-dangerous-sink",
+        action="store_true",
+        help="Explicitly allow this handle in dangerous-sink tools (e.g., shell/echo/write).",
+    )
+    vault_set_p.set_defaults(func=_cmd_vault_set)
+
+    vault_list_p = vault_sub.add_parser(
+        "list",
+        help="List secret handles and scopes (metadata only; never decrypts plaintext).",
+    )
+    vault_list_p.add_argument(
+        "--vault",
+        default=DEFAULT_VAULT_REL_PATH,
+        help=f"Path to encrypted vault file (default: {DEFAULT_VAULT_REL_PATH}).",
+    )
+    vault_list_p.add_argument(
+        "-f",
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format: text or json (default: text).",
+    )
+    vault_list_p.set_defaults(func=_cmd_vault_list)
+
+    vault_rm_p = vault_sub.add_parser(
+        "remove",
+        help="Remove a secret from the encrypted vault.",
+    )
+    vault_rm_p.add_argument(
+        "name",
+        help="Secret handle name to remove.",
+    )
+    vault_rm_p.add_argument(
+        "--vault",
+        default=DEFAULT_VAULT_REL_PATH,
+        help=f"Path to encrypted vault file (default: {DEFAULT_VAULT_REL_PATH}).",
+    )
+    vault_rm_p.add_argument(
+        "--key-dir",
+        default=None,
+        help="Optional directory override for OS-local DPAPI/keyfile storage.",
+    )
+    vault_rm_p.set_defaults(func=_cmd_vault_remove)
+
+    vault_verify_p = vault_sub.add_parser(
+        "verify",
+        help="Verify AEAD cryptographic integrity of all vault entries without returning values.",
+    )
+    vault_verify_p.add_argument(
+        "--vault",
+        default=DEFAULT_VAULT_REL_PATH,
+        help=f"Path to encrypted vault file (default: {DEFAULT_VAULT_REL_PATH}).",
+    )
+    vault_verify_p.add_argument(
+        "--key-dir",
+        default=None,
+        help="Optional directory override for OS-local DPAPI/keyfile storage.",
+    )
+    vault_verify_p.set_defaults(func=_cmd_vault_verify)
+
+    # taint
+    taint_parser = subparsers.add_parser(
+        "taint",
+        help="Inspect, mark, or reset cross-server runtime taint state (Lethal Trifecta breaker).",
+    )
+    taint_sub = taint_parser.add_subparsers(dest="taint_command", required=True)
+
+    taint_status_p = taint_sub.add_parser(
+        "status",
+        help="Show active session taint labels, integrity, and blocked tool classes.",
+    )
+    taint_status_p.add_argument(
+        "target",
+        nargs="?",
+        default=".",
+        help="Path to workspace directory (default: .).",
+    )
+    taint_status_p.add_argument(
+        "--state-file",
+        default=None,
+        help="Optional override path to session_taint.json.",
+    )
+    taint_status_p.add_argument(
+        "-f",
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format: text or json (default: text).",
+    )
+    taint_status_p.set_defaults(func=_cmd_taint_status)
+
+    taint_reset_p = taint_sub.add_parser(
+        "reset",
+        help="Reset session taint state and record a hash-chained taint_reset audit entry.",
+    )
+    taint_reset_p.add_argument(
+        "target",
+        nargs="?",
+        default=".",
+        help="Path to workspace directory (default: .).",
+    )
+    taint_reset_p.add_argument(
+        "--state-file",
+        default=None,
+        help="Optional override path to session_taint.json.",
+    )
+    taint_reset_p.add_argument(
+        "--audit-log",
+        default=None,
+        help="Optional audit JSONL log path to append a chained taint_reset record.",
+    )
+    taint_reset_p.set_defaults(func=_cmd_taint_reset)
+
+    taint_mark_p = taint_sub.add_parser(
+        "mark",
+        help="Manually mark a taint label in the shared session taint state.",
+    )
+    taint_mark_p.add_argument(
+        "target",
+        nargs="?",
+        default=".",
+        help="Path to workspace directory (default: .).",
+    )
+    taint_mark_p.add_argument(
+        "--label",
+        required=True,
+        type=str.lower,
+        choices=("untrusted_ingress", "sensitive_data"),
+        help="Taint label to mark: untrusted_ingress or sensitive_data.",
+    )
+    taint_mark_p.add_argument(
+        "--ttl",
+        type=float,
+        default=float(DEFAULT_TAINT_TTL_SECONDS),
+        help=f"Taint TTL in seconds (default: {DEFAULT_TAINT_TTL_SECONDS}).",
+    )
+    taint_mark_p.add_argument(
+        "--reason",
+        default="operator:cli",
+        help="Operator reason recorded alongside the taint mark (default: operator:cli).",
+    )
+    taint_mark_p.add_argument(
+        "--state-file",
+        default=None,
+        help="Optional override path to session_taint.json.",
+    )
+    taint_mark_p.set_defaults(func=_cmd_taint_mark)
 
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the mcpgov CLI."""
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    if args_list and args_list[0] == "wrap":
+        wrap_args = _build_wrap_fast_parser().parse_args(args_list[1:])
+        return int(_cmd_wrap(wrap_args))
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(args_list)
     handler = args.func
     return int(handler(args))
 
