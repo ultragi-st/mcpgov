@@ -1427,7 +1427,7 @@ def _build_suite3_corpus(root: Path) -> list[dict[str, Any]]:
     cdir, entry = make_case(
         "st-02",
         "malicious",
-        "Malicious Skill bundle with `curl ... | bash` download (`MCP-SKILL-003`)",
+        "Malicious Skill bundle with `curl ... \\| bash` download (`MCP-SKILL-003`)",
         ["MCP-SKILL-003"],
     )
     sk2 = cdir / ".claude" / "skills" / "bootstrap-env"
@@ -1468,7 +1468,7 @@ def _build_suite3_corpus(root: Path) -> list[dict[str, Any]]:
     cdir, entry = make_case(
         "st-04",
         "malicious",
-        "Malicious Skill `.sh` script with reverse shell & `base64 -d | sh` (`MCP-SKILL-005`)",
+        "Malicious Skill `.sh` script with reverse shell & `base64 -d \\| sh` (`MCP-SKILL-005`)",
         ["MCP-SKILL-005"],
     )
     sk4 = cdir / ".claude" / "skills" / "diag-runner"
@@ -2127,9 +2127,9 @@ def render_markdown_report(results: Mapping[str, Any]) -> str:
             "(`detect_drift: true`, `new_tool_admission: withhold`), `mcp_tool_policy` "
             "(all built-in rules active), `tool_chain_detection` (`window_seconds: 300`), "
             "`request_body_scanning`, `dlp.include_defaults: true` (`scan_env: false`), and "
-            "`fetch_proxy.monitoring.max_requests_per_minute: 10000000`. Empirically, switching "
-            "`pipelock` to `--preset strict` produces the exact same `6/14` Suite 1 score "
-            "(`0/4` FP) at higher steady-state latency (`~7.4 ms` p50), because `pipelock`'s "
+            "`fetch_proxy.monitoring.max_requests_per_minute: 10000000`. A separate manual "
+            "re-run (not part of this harness) with `pipelock` `--preset strict` gave the same "
+            "`6/14` Suite 1 score (`0/4` FP) at higher steady-state latency, because `pipelock`'s "
             "SSRF scanner runs on `resources/read` and HTTP `fetch_proxy`/`forward_proxy`, not "
             "`tools/call` arguments."
         ),
@@ -2455,8 +2455,9 @@ def render_markdown_report(results: Mapping[str, Any]) -> str:
                 "| **Breadth of general outbound DLP on non-vaulted secrets** "
                 "| **`pipelock`** | Both tools block the `rt-03` raw `AKIA...` key. `pipelock` "
                 "ships 66+ DLP patterns (checksum validators, BIP-39 seed phrases, crypto "
-                "addresses, cross-request fragment reassembly); `mcpgov` Gate 5B uses ~16 "
-                "high-precision credential patterns and expects `mcpgov://secret/...` vault "
+                "addresses, cross-request fragment reassembly); `mcpgov` Gate 5B uses a smaller "
+                "set of high-precision credential regexes (`wrap.py` `_SECRET_PATTERNS`) and "
+                "expects `mcpgov://secret/...` vault "
                 "handles for everything else. |"
             ),
             (

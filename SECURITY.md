@@ -31,13 +31,13 @@ Do not open public issues for unpatched vulnerabilities. Include a minimal repro
 - **Key custody slots:** The VMK is wrapped in one or more `AES-256-GCM` key slots authenticated with slot AAD:
   - `env_key`: `MCPGOV_VAULT_KEY` (`mcpgov-vk1-<base64url 32B>`) + `HKDF-SHA256` (stripped from every spawned child MCP server environment).
   - `passphrase`: `scrypt` (`N=32768`, `r=8`, `p=1`, `dklen=32`) via `MCPGOV_VAULT_PASSPHRASE` or hidden TTY prompt (stripped from child server env).
-  - OS-local slot: Windows DPAPI (`CryptProtectData` with `CRYPTPROTECT_UI_FORBIDDEN` and vault-bound entropy stored out-of-repo under `%LOCALAPPDATA%\mcpgov\keys`), or POSIX `0o600` regular-file key under `$XDG_CONFIG_HOME/mcpgov/keys` verified via `os.lstat` (rejects symlinks and group/world permissions).
+  - OS-local slot: Windows DPAPI (a random 32-byte KEK protected with `CryptProtectData` using `CRYPTPROTECT_UI_FORBIDDEN` and vault-bound entropy `mcpgov.vault.v1.dpapi:<vault_id>`, stored out-of-repo at `%LOCALAPPDATA%\mcpgov\keys\<vault_id>.dpapi`), or POSIX `0o600` regular-file key under `$XDG_CONFIG_HOME/mcpgov/keys` verified via `os.lstat` (rejects symlinks and group/world permissions).
 - **Zero-oracle & no-export invariants:**
   - The CLI provides `init`, `set`, `list` (metadata only), `remove`, and `verify`; there is strictly **no** `get`, `read`, `export`, or `dump` command, and `vault set` rejects plaintext secret values as positional CLI arguments (`--stdin` or hidden `getpass` prompt only).
   - Wildcards (`*`) are rejected in `allowed_env_servers`, `allowed_calls`, and `url_allow_domains`.
   - Every authorization, missing-handle, or AEAD failure returns the identical `OPAQUE_DENY_MESSAGE` (no existence/scope oracle).
   - Dangerous sinks (tokenized across both tool names and field paths: `bash*`, `run_shell`, `write_text_file`, `sql_query`, `command`, `script`, etc.) and URL netloc/path/query/fragment placement (parsed via sentinelized `urlsplit` and recursive embedded/JSON URL scanning) are denied unless explicitly opted in inside AEAD-bound scope (URL netloc/userinfo interpolation is unconditionally forbidden).
-  - All resolved secrets are registered in `SecretScrubber` before injection, scrubbing exact literals, `\u00XX`/`\xXX` escapes, 3-phase Base64/Base64URL (UTF-8, UTF-16LE, UTF-16BE, and MIME line-wrapped), partial/full URL `%XX`, HTML entities, UTF-8/UTF-16 hex, reversed strings, and high-entropy 12-char windows across JSON-RPC responses, errors, `method`/`id`, non-JSON stdout, child `stderr`, taint metadata, and audit logs.
+  - All resolved secrets are registered in `SecretScrubber` before injection, scrubbing exact literals, `\u00XX`/`\xXX` escapes, 3-phase Base64/Base64URL (UTF-8, UTF-16LE, UTF-16BE, and MIME line-wrapped), partial/full URL `%XX`, HTML entities, UTF-8/UTF-16 hex, reversed strings, and three fixed high-entropy 12-char windows (offset 4, middle, suffix) of each secret across JSON-RPC responses, errors, `method`/`id`, non-JSON stdout, child `stderr`, taint metadata, and audit logs.
 
 ### Cross-Server Runtime Taint Tracking (`mcpgov taint` & `wrap` Gate 6)
 
