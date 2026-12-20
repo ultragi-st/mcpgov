@@ -1,4 +1,4 @@
-"""mcpgov: Zero-execution MCP & Agent Governance Evidence Compiler."""
+"""mcpgov: Offline MCP & AI agent least-privilege governance engine."""
 
 from mcpgov.models import (
     ArtifactDigest,
@@ -6,19 +6,29 @@ from mcpgov.models import (
     AssessmentStatus,
     AuditBundle,
     Capability,
+    ClientKind,
+    ClientPermissionProfile,
+    ConfigScope,
     ControlAssessment,
     ControlRef,
     Finding,
     FlowEdge,
     Framework,
+    InstructionFindingHint,
+    MatchKind,
     McpServerSpec,
+    NormalizedPermissionRule,
     ObligationType,
+    PermissionDecision,
+    PermissionSurface,
     RiskClass,
+    SandboxPosture,
     Severity,
+    ToolAnnotationHint,
     TransportKind,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "ArtifactDigest",
@@ -26,15 +36,25 @@ __all__ = [
     "AssessmentStatus",
     "AuditBundle",
     "Capability",
+    "ClientKind",
+    "ClientPermissionProfile",
+    "ConfigScope",
     "ControlAssessment",
     "ControlRef",
     "Finding",
     "FlowEdge",
     "Framework",
+    "InstructionFindingHint",
+    "MatchKind",
     "McpServerSpec",
+    "NormalizedPermissionRule",
     "ObligationType",
+    "PermissionDecision",
+    "PermissionSurface",
     "RiskClass",
+    "SandboxPosture",
     "Severity",
+    "ToolAnnotationHint",
     "TransportKind",
     "__version__",
 ]

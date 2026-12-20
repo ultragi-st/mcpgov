@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcpgov"
-version = "0.1.0"
-description = "Zero-execution, offline MCP & Agent Governance Evidence Compiler emitting OSCAL 1.1.2, SARIF 2.1.0, and EU AI Act Annex IV artifacts."
+version = "0.2.0"
+description = "Offline MCP & AI agent least-privilege governance engine: static audit, cryptographic schema lockfiles, stdio runtime firewall, and hardening compiler."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -13,7 +13,6 @@ requires-python = ">=3.12"
 dependencies = [
     "pydantic>=2.8",
     "pyyaml>=6.0",
-    "jsonschema>=4.23",
 ]
 
 [project.urls]
