@@ -24,6 +24,7 @@ from mcpgov.policy import (
     _is_already_wrapped,
     harden_workspace,
     init_policy,
+    mcpgov_launcher,
     mcpgov_on_user_path,
 )
 from mcpgov.ux import format_setup_text, run_setup
@@ -88,7 +89,7 @@ def test_setup_falls_back_to_sys_executable_and_stays_idempotent(
 
     report = run_setup(ws, yes=True, clients="claude")
     servers = _mcp_servers(ws)
-    expected_cmd = str(Path(sys.executable).resolve())
+    expected_cmd = os.path.abspath(sys.executable)
     for name in ("filesystem", "fetch"):
         entry = servers[name]
         assert entry["command"] == expected_cmd
@@ -118,7 +119,7 @@ def test_setup_repairs_previous_bare_mcpgov_entries_when_not_on_path(
     )
     harden_workspace(ws, clients=(), wrap_stdio=True, write=True)
     entry = _mcp_servers(ws)["fs"]
-    assert entry["command"] == str(Path(sys.executable).resolve())
+    assert entry["command"] == os.path.abspath(sys.executable)
     assert entry["args"] == ["-m", "mcpgov", *wrapped_args]
 
 
@@ -142,6 +143,28 @@ def test_mcpgov_only_in_active_venv_is_not_on_user_path(monkeypatch: pytest.Monk
     assert mcpgov_on_user_path() is False
     monkeypatch.setenv("PATH", os.pathsep.join([scripts_dir, str(Path(scripts_dir).parent)]))
     assert mcpgov_on_user_path() is False
+
+
+def test_mcpgov_launcher_preserves_posix_venv_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POSIX virtualenvs symlink .venv/bin/python -> base python; do not dereference it."""
+    _no_mcpgov_on_path(monkeypatch)
+    base_py = tmp_path / "base" / "python3"
+    base_py.parent.mkdir(parents=True)
+    base_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    venv_py = tmp_path / ".venv" / "bin" / "python"
+    venv_py.parent.mkdir(parents=True)
+    try:
+        venv_py.symlink_to(base_py)
+    except OSError as exc:
+        pytest.skip(f"symlink creation unavailable on this OS/user: {exc}")
+
+    monkeypatch.setattr("mcpgov.policy.sys.executable", str(venv_py))
+    launcher = mcpgov_launcher()
+    assert launcher == [os.path.abspath(str(venv_py)), "-m", "mcpgov"]
+    assert Path(launcher[0]).resolve() == base_py.resolve()
+    assert launcher[0] != str(base_py.resolve())
 
 
 # --- P0-6 / P0-4: posture defaults and guidance -------------------------------------------

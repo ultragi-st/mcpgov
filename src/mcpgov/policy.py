@@ -1881,10 +1881,14 @@ def mcpgov_launcher() -> list[str]:
 
     Bare ``mcpgov`` when it is installed on the user's PATH (e.g. ``uv tool install``);
     otherwise the absolute interpreter running setup with ``-m mcpgov``.
+
+    Note: deliberately uses ``os.path.abspath`` rather than ``Path.resolve()`` so
+    POSIX virtualenv symlinks (``.venv/bin/python -> /usr/bin/python3``) are
+    preserved and Python still locates the adjacent ``pyvenv.cfg``.
     """
     if mcpgov_on_user_path():
         return ["mcpgov"]
-    return [str(Path(sys.executable).resolve()), "-m", "mcpgov"]
+    return [os.path.abspath(sys.executable), "-m", "mcpgov"]
 
 
 def _repair_wrapped_launcher(
