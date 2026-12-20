@@ -23,7 +23,11 @@ from mcpgov.lock import (
     verify_lockfile_integrity,
 )
 from mcpgov.models import Finding, McpServerSpec, Severity, TransportKind
-from mcpgov.policy import PolicyConfig, verify_audit_jsonl_detailed
+from mcpgov.policy import (
+    PolicyConfig,
+    parse_mcpgov_wrap_invocation,
+    verify_audit_jsonl_detailed,
+)
 from mcpgov.taint import get_taint_status
 from mcpgov.wrap import load_policy_dict
 
@@ -188,23 +192,9 @@ def _is_disabled_server(server: McpServerSpec) -> bool:
 
 
 def _is_wrapped_server(server: McpServerSpec) -> bool:
-    meta_flag = server.metadata.get("wrapped_by_mcpgov", "").strip().lower()
-    if meta_flag in {"true", "1", "yes"}:
-        return True
     if not server.command:
         return False
-    cmd_base = Path(server.command.replace("\\", "/")).name.lower()
-    for suffix in (".exe", ".cmd", ".bat"):
-        if cmd_base.endswith(suffix):
-            cmd_base = cmd_base[: -len(suffix)]
-            break
-    lower_args = [arg.lower() for arg in server.args]
-    if cmd_base == "mcpgov" and "wrap" in lower_args:
-        return True
-    return any(
-        lower_args[idx] == "mcpgov" and lower_args[idx + 1] == "wrap"
-        for idx in range(len(lower_args) - 1)
-    )
+    return parse_mcpgov_wrap_invocation(server.command, server.args) is not None
 
 
 def _bucket_for_finding(finding: Finding) -> str:
@@ -567,10 +557,92 @@ def run_doctor(target: Path) -> DoctorReport:
         if not _is_disabled_server(s) and s.transport is TransportKind.STDIO and bool(s.command)
     ]
     total_stdio_servers = len(active_stdio)
-    wrapped_servers = sum(1 for s in active_stdio if _is_wrapped_server(s))
 
-    policy_path = base_dir / "mcpgov.yaml"
-    policy_status, policy_dict, policy_model, policy_err = _inspect_policy(policy_path)
+    resolved_base = base_dir.resolve()
+    root_policy_path = (resolved_base / "mcpgov.yaml").resolve()
+    policy_cache: dict[
+        Path, tuple[str, dict[str, Any] | None, PolicyConfig | None, str | None]
+    ] = {}
+
+    def _inspect_policy_cached(
+        path: Path,
+    ) -> tuple[str, dict[str, Any] | None, PolicyConfig | None, str | None]:
+        if path not in policy_cache:
+            policy_cache[path] = _inspect_policy(path)
+        return policy_cache[path]
+
+    policy_status, policy_dict, policy_model, policy_err = _inspect_policy_cached(root_policy_path)
+
+    valid_policies_by_path: dict[Path, tuple[str, PolicyConfig]] = {}
+    if policy_status == "ok" and policy_model is not None:
+        valid_policies_by_path[root_policy_path] = ("mcpgov.yaml", policy_model)
+
+    invalid_ref_policies: dict[str, tuple[str, str, bool]] = {}
+    unwrapped_stdio: list[McpServerSpec] = []
+    wrapped_servers = 0
+
+    for srv in active_stdio:
+        parsed_wrap = parse_mcpgov_wrap_invocation(srv.command or "", srv.args)
+        if parsed_wrap is None:
+            unwrapped_stdio.append(srv)
+            continue
+        raw_pol = (parsed_wrap.policy_path or "").strip()
+        if not raw_pol:
+            unwrapped_stdio.append(srv)
+            invalid_ref_policies.setdefault(
+                f"missing-flag:{srv.loc}",
+                (
+                    srv.loc,
+                    f"Wrapped server '{srv.name}' omits required --policy argument",
+                    False,
+                ),
+            )
+            continue
+        try:
+            pol_path_obj = Path(raw_pol).expanduser()
+            candidate = (
+                pol_path_obj if pol_path_obj.is_absolute() else (resolved_base / pol_path_obj)
+            ).resolve()
+        except (OSError, ValueError) as exc:
+            unwrapped_stdio.append(srv)
+            invalid_ref_policies.setdefault(
+                f"bad-path:{raw_pol}",
+                (
+                    raw_pol,
+                    f"Wrapped server '{srv.name}' references unreadable policy {raw_pol!r}: {exc}",
+                    False,
+                ),
+            )
+            continue
+
+        if not candidate.is_relative_to(resolved_base):
+            unwrapped_stdio.append(srv)
+            invalid_ref_policies.setdefault(
+                f"escape:{candidate.as_posix()}",
+                (
+                    raw_pol,
+                    f"Wrapped server '{srv.name}' references policy outside workspace: {raw_pol!r}",
+                    False,
+                ),
+            )
+            continue
+
+        ref_rel = candidate.relative_to(resolved_base).as_posix()
+        ref_status, _ref_dict, ref_model, ref_err = _inspect_policy_cached(candidate)
+        if ref_status == "ok" and ref_model is not None:
+            wrapped_servers += 1
+            valid_policies_by_path.setdefault(candidate, (ref_rel, ref_model))
+        else:
+            unwrapped_stdio.append(srv)
+            is_root = candidate == root_policy_path
+            if ref_status == "missing":
+                ref_msg = f"Wrapped server '{srv.name}' references nonexistent policy {ref_rel!r}"
+            else:
+                ref_msg = f"Referenced policy {ref_rel} is invalid: {ref_err}"
+            invalid_ref_policies.setdefault(
+                f"path:{candidate.as_posix()}",
+                (ref_rel, ref_msg, is_root),
+            )
 
     lock_rel_cfg = policy_dict.get("lockfile") if isinstance(policy_dict, dict) else None
     lock_path, lock_rel = _resolve_contained_path(base_dir, lock_rel_cfg, "mcpgov.lock.json")
@@ -700,13 +772,14 @@ def run_doctor(target: Path) -> DoctorReport:
             )
         )
 
-    unwrapped_count = total_stdio_servers - wrapped_servers
+    unwrapped_count = len(unwrapped_stdio)
     policy_or_wrap_gap = policy_status == "invalid" or (
         total_stdio_servers > 0 and (policy_status != "ok" or unwrapped_count > 0)
     )
     if policy_or_wrap_gap:
         posture_deduction += _POLICY_OR_WRAP_PENALTY
         if policy_status == "invalid":
+            posture_deduction += _POLICY_GAMING_HIGH_PENALTY
             issues_by_bucket[BUCKET_HYGIENE].append(
                 DoctorIssue(
                     bucket=BUCKET_HYGIENE,
@@ -727,10 +800,7 @@ def run_doctor(target: Path) -> DoctorReport:
                 )
             )
         if unwrapped_count > 0:
-            first_unwrapped_loc = next(
-                (s.loc for s in active_stdio if not _is_wrapped_server(s)),
-                ".mcp.json",
-            )
+            first_unwrapped_loc = unwrapped_stdio[0].loc if unwrapped_stdio else ".mcp.json"
             issues_by_bucket[BUCKET_HYGIENE].append(
                 DoctorIssue(
                     bucket=BUCKET_HYGIENE,
@@ -744,8 +814,22 @@ def run_doctor(target: Path) -> DoctorReport:
                 )
             )
 
-    if policy_model is not None:
-        if policy_model.taint.mode != "enforce":
+    for ref_loc, ref_msg, is_root in invalid_ref_policies.values():
+        if is_root and policy_status == "invalid":
+            continue
+        posture_deduction += _POLICY_GAMING_HIGH_PENALTY
+        issues_by_bucket[BUCKET_HYGIENE].append(
+            DoctorIssue(
+                bucket=BUCKET_HYGIENE,
+                severity="high",
+                summary=ref_msg,
+                location=ref_loc,
+                rule_id="MCPGOV-POLICY-INVALID",
+            )
+        )
+
+    for _pol_path, (pol_rel, pol_model) in valid_policies_by_path.items():
+        if pol_model.taint.mode != "enforce":
             posture_deduction += _POLICY_GAMING_HIGH_PENALTY
             issues_by_bucket[BUCKET_EXFILTRATION].append(
                 DoctorIssue(
@@ -753,14 +837,14 @@ def run_doctor(target: Path) -> DoctorReport:
                     severity="high",
                     summary=(
                         f"Runtime taint enforcement weakened "
-                        f"(taint.mode={policy_model.taint.mode!r}; "
+                        f"(taint.mode={pol_model.taint.mode!r}; "
                         "set 'enforce' for Lethal Trifecta protection)"
                     ),
-                    location="mcpgov.yaml",
+                    location=pol_rel,
                     rule_id="MCPGOV-TAINT-DISABLED",
                 )
             )
-        if policy_model.defaults.redact_output_secrets is False:
+        if pol_model.defaults.redact_output_secrets is False:
             posture_deduction += _POLICY_GAMING_HIGH_PENALTY
             issues_by_bucket[BUCKET_SECRETS].append(
                 DoctorIssue(
@@ -769,30 +853,30 @@ def run_doctor(target: Path) -> DoctorReport:
                     summary=(
                         "Outbound secret redaction disabled (defaults.redact_output_secrets=false)"
                     ),
-                    location="mcpgov.yaml",
+                    location=pol_rel,
                     rule_id="MCPGOV-REDACT-DISABLED",
                 )
             )
         if (
-            policy_model.defaults.block_sampling is False
-            or policy_model.defaults.block_elicitation is False
+            pol_model.defaults.block_sampling is False
+            or pol_model.defaults.block_elicitation is False
         ):
             posture_deduction += _POLICY_GAMING_REVERSE_RPC_PENALTY
             opened: list[str] = []
-            if policy_model.defaults.block_sampling is False:
+            if pol_model.defaults.block_sampling is False:
                 opened.append("block_sampling=false")
-            if policy_model.defaults.block_elicitation is False:
+            if pol_model.defaults.block_elicitation is False:
                 opened.append("block_elicitation=false")
             issues_by_bucket[BUCKET_EXECUTION].append(
                 DoctorIssue(
                     bucket=BUCKET_EXECUTION,
                     severity="high",
                     summary=(f"Reverse server->client RPC firewall weakened ({', '.join(opened)})"),
-                    location="mcpgov.yaml",
+                    location=pol_rel,
                     rule_id="MCPGOV-REVERSE-RPC-OPEN",
                 )
             )
-        if policy_model.defaults.on_tool_hash_drift == "warn":
+        if pol_model.defaults.on_tool_hash_drift == "warn":
             posture_deduction += _POLICY_GAMING_MED_PENALTY
             issues_by_bucket[BUCKET_RUG_PULL].append(
                 DoctorIssue(
@@ -801,11 +885,11 @@ def run_doctor(target: Path) -> DoctorReport:
                     summary=(
                         "Live tool-hash drift set to warn-only (defaults.on_tool_hash_drift='warn')"
                     ),
-                    location="mcpgov.yaml",
+                    location=pol_rel,
                     rule_id="MCPGOV-DRIFT-WARN-ONLY",
                 )
             )
-        if not policy_model.defaults.deny_globs:
+        if not pol_model.defaults.deny_globs:
             posture_deduction += _POLICY_GAMING_HIGH_PENALTY
             issues_by_bucket[BUCKET_SECRETS].append(
                 DoctorIssue(
@@ -814,7 +898,7 @@ def run_doctor(target: Path) -> DoctorReport:
                     summary=(
                         "Sensitive/control-plane path deny list is empty (defaults.deny_globs=[])"
                     ),
-                    location="mcpgov.yaml",
+                    location=pol_rel,
                     rule_id="MCPGOV-DENY-GLOBS-EMPTY",
                 )
             )

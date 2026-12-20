@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcpgov"
-version = "0.4.2"
+version = "0.5.0"
 description = "Offline AI agent & MCP security suite: blind-secret vault, cross-server taint firewall, Ed25519-signed audit receipts, Agent Skill scanner, and multi-client least-privilege auditor."
 readme = "README.md"
 license = "Apache-2.0"

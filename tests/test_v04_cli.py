@@ -541,7 +541,7 @@ def test_zero_pydantic_hot_path_with_signing_and_cli_wrap_help(tmp_path: Path) -
             (
                 "import sys, mcpgov, mcpgov.wrap, mcpgov.vault, mcpgov.taint, "
                 "mcpgov.signing, mcpgov.cli; "
-                "assert mcpgov.__version__ == '0.4.2'; "
+                "assert mcpgov.__version__ == '0.5.0'; "
                 "pyd = [m for m in sys.modules if m == 'pydantic' or m.startswith('pydantic.')]; "
                 "assert not pyd, f'pydantic loaded: {pyd}'"
             ),

@@ -34,10 +34,15 @@ from mcpgov.lock import (
 )
 from mcpgov.models import McpServerSpec, TransportKind
 from mcpgov.policy import (
+    ALL_HARNESS_CLIENTS,
+    CORE_HARDEN_CLIENTS,
     describe_server_posture,
+    detect_workspace_clients,
+    discover_extra_config_servers,
     harden_workspace,
     init_policy,
     mcpgov_launcher,
+    parse_mcpgov_wrap_invocation,
     plan_client_rule_additions,
     verify_audit_jsonl,
 )
@@ -62,7 +67,8 @@ __all__ = [
     "run_setup",
 ]
 
-_ALL_SETUP_CLIENTS: tuple[str, ...] = ("claude", "opencode", "codex", "vscode")
+_CORE_SETUP_CLIENTS: tuple[str, ...] = CORE_HARDEN_CLIENTS
+_ALL_SETUP_CLIENTS: tuple[str, ...] = ALL_HARNESS_CLIENTS
 _SUPPORTED_CLIENT_SET: frozenset[str] = frozenset(_ALL_SETUP_CLIENTS)
 _GITIGNORE_HEADER = "# mcpgov runtime state"
 _GITIGNORE_ENTRIES: tuple[str, ...] = (
@@ -203,20 +209,7 @@ def _atomic_write_text(path: Path, content: str) -> None:
 
 
 def _detect_workspace_clients(base_dir: Path) -> tuple[str, ...]:
-    detected: list[str] = []
-    if (base_dir / ".claude").exists() or (base_dir / "CLAUDE.md").is_file():
-        detected.append("claude")
-    if (base_dir / ".vscode").exists():
-        detected.append("vscode")
-    if (base_dir / ".codex").exists():
-        detected.append("codex")
-    if (
-        (base_dir / "opencode.json").is_file()
-        or (base_dir / "opencode.jsonc").is_file()
-        or (base_dir / ".opencode").exists()
-    ):
-        detected.append("opencode")
-    return tuple(detected)
+    return detect_workspace_clients(base_dir)
 
 
 def _resolve_setup_clients(
@@ -249,7 +242,10 @@ def _resolve_setup_clients(
                 if client not in selected:
                     selected.append(client)
         elif tok == "all":
-            for client in _ALL_SETUP_CLIENTS:
+            for client in _CORE_SETUP_CLIENTS:
+                if client not in selected:
+                    selected.append(client)
+            for client in detected:
                 if client not in selected:
                     selected.append(client)
         elif tok in _SUPPORTED_CLIENT_SET:
@@ -297,9 +293,20 @@ def _extract_raw_stdio_commands(
             keys: tuple[str, ...] = ("mcp_servers", "mcpServers")
         elif name_lower in {"opencode.json", "opencode.jsonc"}:
             keys = ("mcp", "mcpServers")
+        elif name_lower == "openclaw.json" or rel_lower.endswith(
+            (".openclaw/openclaw.json", ".openclaw/mcp.json")
+        ):
+            mcp_obj = data.get("mcp")
+            nested_servers = mcp_obj.get("servers") if isinstance(mcp_obj, Mapping) else None
+            if isinstance(nested_servers, Mapping):
+                parsed_sections[config_rel] = nested_servers
+                return nested_servers
+            keys = ("mcpServers", "servers")
         elif rel_lower.endswith(".zed/settings.json"):
             keys = ("context_servers", "mcpServers")
-        elif rel_lower.endswith(".vscode/mcp.json"):
+        elif rel_lower.endswith(
+            (".vscode/mcp.json", ".github/mcp.json", ".github/copilot-mcp.json")
+        ):
             keys = ("servers", "mcpServers")
         else:
             keys = ("mcpServers", "servers", "context_servers")
@@ -380,6 +387,17 @@ def _plan_gitignore_update(gitignore_path: Path) -> tuple[bool, bool, str]:
     return True, existed, prefix + block
 
 
+def _unwrap_probe_command(argv: Sequence[str]) -> list[str]:
+    """Return the unwrapped child command when ``argv`` is already a ``mcpgov wrap`` invocation."""
+    items = [str(tok) for tok in argv]
+    if not items:
+        return items
+    parsed = parse_mcpgov_wrap_invocation(items[0], items[1:])
+    if parsed is not None:
+        return list(parsed.child_command)
+    return items
+
+
 def _record_unique(bucket: list[str], rel_path: str) -> None:
     if rel_path not in bucket:
         bucket.append(rel_path)
@@ -395,6 +413,7 @@ def run_setup(
     probe: bool = False,
     force: bool = False,
     interactive: bool | None = None,
+    extra_mcp_configs: Sequence[Path] = (),
 ) -> SetupReport:
     """Guided workspace hardening: policy, smart client hardening, lockfile, & `.gitignore`."""
     target_path = Path(target)
@@ -430,20 +449,75 @@ def run_setup(
     warnings: list[str] = []
 
     ext_before = collect_extended_inputs(base_dir)
+    extra_server_infos: list[dict[str, Any]] = (
+        discover_extra_config_servers(extra_mcp_configs) if extra_mcp_configs else []
+    )
+    workspace_srv_names = {s.name for s in ext_before.servers}
+    workspace_srv_sources: dict[str, set[Path]] = {}
+    for srv in ext_before.servers:
+        cfg_rel = srv.metadata.get("config_file")
+        if cfg_rel:
+            with contextlib.suppress(OSError):
+                workspace_srv_sources.setdefault(srv.name, set()).add(
+                    (base_dir / cfg_rel).resolve()
+                )
+
+    policy_servers: list[Any] = list(ext_before.servers)
+    if extra_server_infos:
+        seen_srv_names = set(workspace_srv_names)
+        for info in extra_server_infos:
+            srv_name = str(info.get("name") or "")
+            if not srv_name:
+                continue
+            if srv_name in seen_srv_names:
+                raw_loc = info.get("loc")
+                extra_resolved: Path | None = None
+                if isinstance(raw_loc, str) and raw_loc:
+                    with contextlib.suppress(OSError):
+                        extra_resolved = Path(raw_loc).resolve()
+                if extra_resolved is None or extra_resolved not in workspace_srv_sources.get(
+                    srv_name, set()
+                ):
+                    warnings.append(
+                        f"Extra MCP config server {srv_name!r} collides with a workspace server "
+                        "of the same name; workspace definition takes precedence."
+                    )
+                continue
+            policy_servers.append(info)
+            seen_srv_names.add(srv_name)
+
+    # Capture raw unwrapped child stdio commands BEFORE harden_workspace wraps them so
+    # `--probe` captures the full tool catalog (not a `read_only: true` filtered view).
+    pre_wrap_probe_commands: dict[str, list[str]] = {}
+    if probe:
+        for srv_name, raw_cmd in _extract_raw_stdio_commands(base_dir, ext_before.servers).items():
+            pre_wrap_probe_commands[srv_name] = _unwrap_probe_command(raw_cmd)
+        for info in extra_server_infos:
+            srv_name = str(info.get("name") or "")
+            if (
+                not srv_name
+                or srv_name in pre_wrap_probe_commands
+                or srv_name in workspace_srv_names
+            ):
+                continue
+            cmd = str(info.get("command") or "").strip()
+            if cmd:
+                args = [str(a) for a in (info.get("args") or ())]
+                pre_wrap_probe_commands[srv_name] = _unwrap_probe_command([cmd, *args])
 
     # 1. Policy file (mcpgov.yaml): create if missing, preserve unless force=True
     policy_file = base_dir / "mcpgov.yaml"
     policy_existed = policy_file.is_file()
     effective_policy_text: str | None = None
     if not policy_existed:
-        policy_text = init_policy(base_dir, ext_before.servers)
+        policy_text = init_policy(base_dir, policy_servers)
         effective_policy_text = policy_text
         if not dry_run:
             _atomic_write_text(policy_file, policy_text)
         _record_unique(created_files, "mcpgov.yaml")
     elif force:
         old_policy = policy_file.read_text(encoding="utf-8")
-        policy_text = init_policy(base_dir, ext_before.servers)
+        policy_text = init_policy(base_dir, policy_servers)
         effective_policy_text = policy_text
         if old_policy != policy_text:
             if not dry_run:
@@ -458,16 +532,36 @@ def run_setup(
     known_harden_rels = (
         ".claude/settings.json",
         "opencode.json",
+        "opencode.jsonc",
         ".codex/config.toml",
+        "codex.toml",
         ".vscode/settings.json",
+        ".vscode/mcp.json",
+        ".github/mcp.json",
+        ".github/copilot-mcp.json",
         ".mcp.json",
         "mcp.json",
+        ".cursor/permissions.json",
+        ".cursor/cli.json",
+        ".cursor/cli-config.json",
         ".cursor/mcp.json",
-        ".vscode/mcp.json",
-        ".roo/mcp.json",
         ".gemini/settings.json",
+        ".gemini/antigravity/mcp_config.json",
+        ".agent/mcp.json",
+        "openclaw.json",
+        ".openclaw/openclaw.json",
+        ".openclaw/mcp.json",
+        ".roo/mcp.json",
     )
-    existed_before = {rel: (base_dir / rel).exists() for rel in known_harden_rels}
+    existed_before_paths: set[Path] = set()
+    for rel in known_harden_rels:
+        candidate = base_dir / rel
+        if candidate.exists():
+            existed_before_paths.add(candidate.resolve())
+    for extra_cfg in extra_mcp_configs:
+        exp_extra = Path(extra_cfg).expanduser()
+        if exp_extra.exists():
+            existed_before_paths.add(exp_extra.resolve())
 
     rule_plan = plan_client_rule_additions(base_dir, applied_clients)
     launcher = mcpgov_launcher() if wrap_stdio else ["mcpgov"]
@@ -478,19 +572,28 @@ def run_setup(
         wrap_stdio=wrap_stdio,
         write=not dry_run,
         launcher=launcher,
+        extra_mcp_configs=extra_mcp_configs if wrap_stdio else (),
     )
     any_harden_changed = False
     any_wrap_changed = False
+    path_change_state: dict[str, tuple[bool, bool]] = {}
     for change in harden_changes:
+        resolved_change = change.path.resolve()
         try:
-            rel = change.path.resolve().relative_to(base_dir).as_posix()
+            rel = resolved_change.relative_to(base_dir).as_posix()
         except ValueError:
             rel = change.path.as_posix()
         if change.changed:
             any_harden_changed = True
             if change.client == "mcp-wrap":
                 any_wrap_changed = True
-            if existed_before.get(rel, False):
+        existed = resolved_change in existed_before_paths
+        prev_changed, prev_existed = path_change_state.get(rel, (False, existed))
+        path_change_state[rel] = (prev_changed or change.changed, prev_existed or existed)
+
+    for rel, (was_changed, existed) in path_change_state.items():
+        if was_changed:
+            if existed:
                 _record_unique(updated_files, rel)
             else:
                 _record_unique(created_files, rel)
@@ -512,9 +615,26 @@ def run_setup(
     lockfile_written = False
     if not dry_run:
         ext_after = collect_extended_inputs(base_dir)
-        probe_commands = _extract_raw_stdio_commands(base_dir, ext_after.servers) if probe else None
+        probe_commands: dict[str, list[str]] | None = None
+        if probe:
+            probe_commands = dict(pre_wrap_probe_commands)
+            for srv_name, raw_cmd in _extract_raw_stdio_commands(
+                base_dir, ext_after.servers
+            ).items():
+                if srv_name not in probe_commands:
+                    probe_commands[srv_name] = _unwrap_probe_command(raw_cmd)
+
+        lock_servers: list[Any] = list(ext_after.servers)
+        if extra_mcp_configs:
+            after_workspace_names = {s.name for s in ext_after.servers}
+            for info in discover_extra_config_servers(extra_mcp_configs):
+                srv_name = str(info.get("name") or "")
+                if srv_name and srv_name not in after_workspace_names:
+                    lock_servers.append(info)
+                    after_workspace_names.add(srv_name)
+
         lock_data = build_lockfile(
-            ext_after.servers,
+            lock_servers,
             ext_after.client_profiles,
             existing_lock=existing_lock,
             probe=probe,

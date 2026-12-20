@@ -107,7 +107,17 @@ def __getattr__(name: str) -> Any:
 
 
 _ALL_FORMATS: tuple[str, ...] = ("json", "sarif", "oscal-ar", "oscal-cd", "annex-iv")
-_ALL_HARDEN_CLIENTS: tuple[str, ...] = ("claude", "opencode", "codex", "vscode")
+_CORE_HARDEN_CLIENTS: tuple[str, ...] = ("claude", "opencode", "codex", "vscode")
+_ALL_HARDEN_CLIENTS: tuple[str, ...] = (
+    "claude",
+    "opencode",
+    "codex",
+    "vscode",
+    "cursor",
+    "gemini",
+    "antigravity",
+    "openclaw",
+)
 
 _SEVERITY_ORDER: dict[str, int] = {
     "critical": 4,
@@ -208,20 +218,16 @@ def _parse_tools_snapshots(raw_items: Sequence[str]) -> dict[str, list[dict[str,
 
 def _parse_harden_clients(raw_items: Sequence[str]) -> tuple[str, ...]:
     if not raw_items:
-        return _ALL_HARDEN_CLIENTS
+        return ("all",)
     selected: list[str] = []
     for item in raw_items:
         for token in item.split(","):
             name = token.strip().lower()
             if not name:
                 continue
-            if name == "all":
-                for client in _ALL_HARDEN_CLIENTS:
-                    if client not in selected:
-                        selected.append(client)
-            elif name not in selected:
+            if name not in selected:
                 selected.append(name)
-    return tuple(selected) if selected else _ALL_HARDEN_CLIENTS
+    return tuple(selected) if selected else ("all",)
 
 
 def _canonical_json_dumps(data: Any) -> str:
@@ -966,9 +972,20 @@ def _extract_raw_stdio_commands(
             keys: tuple[str, ...] = ("mcp_servers", "mcpServers")
         elif name_lower in {"opencode.json", "opencode.jsonc"}:
             keys = ("mcp", "mcpServers")
+        elif name_lower == "openclaw.json" or rel_lower.endswith(
+            (".openclaw/openclaw.json", ".openclaw/mcp.json")
+        ):
+            mcp_obj = data.get("mcp")
+            nested_servers = mcp_obj.get("servers") if isinstance(mcp_obj, Mapping) else None
+            if isinstance(nested_servers, Mapping):
+                parsed_sections[config_rel] = nested_servers
+                return nested_servers
+            keys = ("mcpServers", "servers")
         elif rel_lower.endswith(".zed/settings.json"):
             keys = ("context_servers", "mcpServers")
-        elif rel_lower.endswith(".vscode/mcp.json"):
+        elif rel_lower.endswith(
+            (".vscode/mcp.json", ".github/mcp.json", ".github/copilot-mcp.json")
+        ):
             keys = ("servers", "mcpServers")
         else:
             keys = ("mcpServers", "servers", "context_servers")
@@ -1226,17 +1243,20 @@ def _cmd_harden(args: argparse.Namespace) -> int:
         return 2
 
     clients = _parse_harden_clients(args.client)
+    extra_configs = tuple(Path(p) for p in (getattr(args, "extra_mcp_config", None) or ()))
     harden_fn: Callable[..., list[HardenChange]] = globals().get(
         "harden_workspace", _default_harden_workspace
     )
+    harden_kwargs: dict[str, Any] = {
+        "clients": clients,
+        "policy_path": args.policy,
+        "wrap_stdio": args.wrap,
+        "write": args.write,
+    }
+    if extra_configs:
+        harden_kwargs["extra_mcp_configs"] = extra_configs
     try:
-        changes = harden_fn(
-            target,
-            clients=clients,
-            policy_path=args.policy,
-            wrap_stdio=args.wrap,
-            write=args.write,
-        )
+        changes = harden_fn(target, **harden_kwargs)
     except (ValueError, TypeError, OSError) as exc:
         print(f"error: harden failed: {exc}", file=sys.stderr)
         return 2
@@ -1386,16 +1406,19 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         return 2
 
     clients_arg: str | Sequence[str] = args.client if args.client else "auto"
+    extra_configs = tuple(Path(p) for p in (getattr(args, "extra_mcp_config", None) or ()))
+    setup_kwargs: dict[str, Any] = {
+        "dry_run": args.dry_run,
+        "yes": args.yes,
+        "clients": clients_arg,
+        "wrap_stdio": not args.no_wrap,
+        "probe": args.probe,
+        "force": args.force,
+    }
+    if extra_configs:
+        setup_kwargs["extra_mcp_configs"] = extra_configs
     try:
-        report = run_setup(
-            target,
-            dry_run=args.dry_run,
-            yes=args.yes,
-            clients=clients_arg,
-            wrap_stdio=not args.no_wrap,
-            probe=args.probe,
-            force=args.force,
-        )
+        report = run_setup(target, **setup_kwargs)
     except SetupConfirmationRequiredError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -2313,7 +2336,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--client",
         action="append",
         default=[],
-        help="Clients to harden: claude,opencode,codex,vscode or all (default: all).",
+        help=(
+            "Clients to harden: "
+            "claude,opencode,codex,vscode,cursor,gemini,antigravity,openclaw "
+            "or all (default: all)."
+        ),
     )
     harden_parser.add_argument(
         "--policy",
@@ -2324,6 +2351,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--wrap",
         action="store_true",
         help="Rewrite stdio MCP server entries to route through `mcpgov wrap`.",
+    )
+    harden_parser.add_argument(
+        "--extra-mcp-config",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help=(
+            "Additional MCP config file outside or inside the workspace to wrap "
+            "(repeatable, e.g. ~/.gemini/antigravity/mcp_config.json)."
+        ),
     )
     harden_parser.add_argument(
         "--write",
@@ -2420,12 +2457,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--client",
         action="append",
         default=[],
-        help="Clients to harden: auto, all, none, or comma-separated claude,vscode,codex,opencode.",
+        help=(
+            "Clients to harden: auto, all, none, or comma-separated harness names "
+            "(claude,vscode,cursor,codex,opencode,gemini,antigravity,openclaw)."
+        ),
     )
     setup_parser.add_argument(
         "--no-wrap",
         action="store_true",
         help="Do not rewrite stdio MCP entries to route through `mcpgov wrap`.",
+    )
+    setup_parser.add_argument(
+        "--extra-mcp-config",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help=(
+            "Additional MCP config file outside or inside the workspace to wrap "
+            "(repeatable, e.g. ~/.gemini/antigravity/mcp_config.json)."
+        ),
     )
     setup_parser.add_argument(
         "--probe",
