@@ -231,8 +231,10 @@ class _WrappedSubprocess:
 
     def __exit__(self, *_: object) -> None:
         if self.proc is not None:
-            if self.proc.stdin and not self.proc.stdin.closed:
-                self.proc.stdin.close()
+            if self.proc.stdin is not None:
+                if not self.proc.stdin.closed:
+                    self.proc.stdin.close()
+                self.proc.stdin = None
             try:
                 _, err_bytes = self.proc.communicate(timeout=5.0)
                 self.stderr_text = err_bytes.decode("utf-8", errors="replace")
