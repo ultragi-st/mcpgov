@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/ultragi-st/mcpgov/actions/workflows/ci.yml/badge.svg)](https://github.com/ultragi-st/mcpgov/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Release: v0.4.0](https://img.shields.io/badge/release-v0.4.0-0ea5e9.svg)](https://github.com/ultragi-st/mcpgov/releases/tag/v0.4.0)
+[![Release: v0.4.0](https://img.shields.io/badge/release-v0.4.1-0ea5e9.svg)](https://github.com/ultragi-st/mcpgov/releases/tag/v0.4.1)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776ab.svg)](pyproject.toml)
 
 Stop AI coding agents from leaking secrets, running poisoned skills or hijacked MCP tools, or exfiltrating private data across MCP servers — zero daemon, zero cloud, zero LLM calls, `+0.9 ms` steady-state stdio overhead (including Ed25519-signed receipts).
@@ -138,7 +138,7 @@ flowchart LR
 
 Measured on Windows 10 (AMD64, Python 3.12.16) against real local binaries — **`pipelab-org/pipelock v3.8.0`** (Go) and **`snyk/agent-scan v0.7.4`** (Python) — using pinned case-ID acceptance checks (`benchmarks/acceptance.json`). See full methodology, configs, raw timings, and honest trade-offs in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
 
-| Suite / Metric | `mcpgov v0.4.0` | `pipelock v3.8.0` | `snyk/agent-scan v0.7.4` |
+| Suite / Metric | `mcpgov v0.4.1` | `pipelock v3.8.0` | `snyk/agent-scan v0.7.4` |
 | --- | --- | --- | --- |
 | **Suite 1: Live Stdio Firewall (16 attacks + 4 benign)** | **16/16 (100.0%)**, 0/4 FP | **6/14 (42.9%)**, 0/4 FP *(2 N/A no vault; standalone stdio)* | N/A (not a runtime proxy) |
 | **Suite 2: Adjacent-Pair Stdio RTT Overhead (p50)** | **+0.90 ms** unsigned / **+0.89 ms** Ed25519-signed | +2.93 ms (`balanced` preset; +7.37 ms `strict`) | N/A |
@@ -221,7 +221,7 @@ steps:
       persist-credentials: false
 
   - name: Run MCP Governance Audit
-    uses: ultragi-st/mcpgov@v0.4.0
+    uses: ultragi-st/mcpgov@v0.4.1
     with:
       target: "."
       output-dir: "mcpgov-evidence"
