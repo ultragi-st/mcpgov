@@ -55,7 +55,7 @@ def test_init_policy_fingerprints_stack_and_never_embeds_secrets(tmp_path: Path)
 
     parsed = yaml.safe_load(yaml_text)
     cfg = PolicyConfig.model_validate(parsed)
-    assert cfg.schema_version == "0.2.0"
+    assert cfg.schema_version == "0.3.0"
     assert "postgres" in cfg.servers
     assert "fs" in cfg.servers
     assert cfg.servers["postgres"].read_only is True
@@ -163,7 +163,10 @@ def test_harden_workspace_dry_run_then_write_all_clients(tmp_path: Path) -> None
     # Verify OpenCode settings
     oc_cfg = json.loads((tmp_path / "opencode.json").read_text(encoding="utf-8"))
     assert oc_cfg["permission"]["*"] == "ask"
-    assert oc_cfg["permission"]["bash"] == "ask"
+    assert oc_cfg["permission"]["bash"]["*"] == "ask"
+    assert oc_cfg["permission"]["bash"]["*mcpgov*taint*reset*"] == "deny"
+    assert oc_cfg["permission"]["bash"]["*mcpgov*vault*"] == "deny"
+    assert oc_cfg["permission"]["bash"]["*.mcpgov*"] == "deny"
     assert oc_cfg["permission"]["external_directory"] == "deny"
     assert oc_cfg["permission"]["read"][".env"] == "deny"
     assert oc_cfg["permission"]["edit"][".claude/**"] == "deny"
@@ -439,3 +442,222 @@ def test_p0_1_init_policy_fetch_rule_fails_closed_explicitly(tmp_path: Path) -> 
     url_rule = parsed["servers"]["fetcher"]["arg_rules"]["*"]["url_allow_domains"]
     assert url_rule["allowed_domains"] == []
     assert url_rule["allow_any_public_domain"] is False
+
+
+def test_load_policy_backward_compatible_with_v02_schema(tmp_path: Path) -> None:
+    policy_file = tmp_path / "mcpgov.yaml"
+    policy_file.write_text(
+        "schema_version: '0.2.0'\n"
+        "workspace_root: '.'\n"
+        "lockfile: 'mcpgov.lock.json'\n"
+        "audit_log: '.mcpgov/audit.jsonl'\n"
+        "servers:\n"
+        "  postgres:\n"
+        "    read_only: true\n"
+        "    allow_env: ['PGHOST']\n"
+        "    allow_tools: ['query']\n",
+        encoding="utf-8",
+    )
+    cfg = load_policy(policy_file)
+    assert cfg.schema_version == "0.2.0"
+    assert cfg.vault == ".mcpgov/vault.enc.json"
+    assert cfg.taint.mode == "enforce"
+    assert cfg.servers["postgres"].allow_tools == ["query"]
+
+
+# ---------------------------------------------------------------------------
+# Wave 4D Regressions: B[P1-3] & B[P2-1]
+# ---------------------------------------------------------------------------
+
+
+def test_harden_claude_shell_bypass_denies_and_opencode_nested_bash_map(tmp_path: Path) -> None:
+    """B[P1-3]: Expanded Claude shell denies and OpenCode nested permission.bash map."""
+    from mcpgov.analyze import analyze_bundle
+    from mcpgov.ingest import collect_extended_inputs
+
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "settings.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "opencode.json").write_text(
+        json.dumps(
+            {
+                "permission": {
+                    "bash": {
+                        "*": "allow",
+                        "pytest": "allow",
+                    }
+                }
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    changes = harden_workspace(tmp_path, clients=("claude", "opencode"), write=True)
+    assert all(c.changed and c.applied for c in changes)
+
+    claude_deny = json.loads((tmp_path / ".claude" / "settings.json").read_text(encoding="utf-8"))[
+        "permissions"
+    ]["deny"]
+    for rule in (
+        "Bash(*mcpgov*taint*reset*)",
+        "Bash(*mcpgov*vault*)",
+        "Bash(rm *.mcpgov*)",
+        "Bash(del *.mcpgov*)",
+        "Bash(Remove-Item *.mcpgov*)",
+    ):
+        assert rule in claude_deny
+
+    oc_cfg = json.loads((tmp_path / "opencode.json").read_text(encoding="utf-8"))
+    bash_map = oc_cfg["permission"]["bash"]
+    assert bash_map["*"] == "ask"
+    assert bash_map["pytest"] == "allow"
+    assert bash_map["*mcpgov*taint*reset*"] == "deny"
+    assert bash_map["*mcpgov*vault*"] == "deny"
+    assert bash_map["*.mcpgov*"] == "deny"
+    # Deny rules must come AFTER earlier entries (last-match-wins in OpenCode)
+    keys_order = list(bash_map.keys())
+    assert keys_order[-3:] == ["*mcpgov*taint*reset*", "*mcpgov*vault*", "*.mcpgov*"]
+
+    # Hardened OpenCode + Claude workspace parses cleanly with 0 findings
+    ext = collect_extended_inputs(tmp_path)
+    bundle = analyze_bundle(
+        str(tmp_path),
+        ext.artifacts,
+        ext.servers,
+        client_profiles=ext.client_profiles,
+        target_root=tmp_path,
+    )
+    assert bundle.findings == ()
+
+    # Re-running harden_workspace is 100% idempotent
+    second = harden_workspace(tmp_path, clients=("claude", "opencode"), write=False)
+    assert all(not c.changed for c in second)
+
+
+def test_harden_codex_full_auto_and_modern_permissions_no_legacy_conflict(tmp_path: Path) -> None:
+    """B[P2-1]: Codex full-auto + [permissions.*] hardens cleanly with 0 MCP-AGENT-005."""
+    from mcpgov.analyze import analyze_bundle
+    from mcpgov.ingest import collect_extended_inputs
+
+    (tmp_path / ".codex").mkdir()
+    (tmp_path / ".codex" / "config.toml").write_text(
+        'approval_policy = "full-auto"\n\n'
+        "[permissions.shell]\n"
+        'allow = ["pytest"]\n'
+        "network = true\n",
+        encoding="utf-8",
+    )
+
+    changes = harden_workspace(tmp_path, clients=("codex",), write=True)
+    assert len(changes) == 1 and changes[0].changed and changes[0].applied
+
+    parsed = tomllib.loads((tmp_path / ".codex" / "config.toml").read_text(encoding="utf-8"))
+    assert parsed["approval_policy"] == "on-request"
+    assert "sandbox_mode" not in parsed
+    assert "sandbox_workspace_write" not in parsed
+    assert parsed["permissions"]["shell"]["network"] is False
+    assert parsed["permissions"]["shell"]["allow"] == ["pytest"]
+
+    ext = collect_extended_inputs(tmp_path)
+    bundle = analyze_bundle(
+        str(tmp_path),
+        ext.artifacts,
+        ext.servers,
+        client_profiles=ext.client_profiles,
+        target_root=tmp_path,
+    )
+    assert not any(f.rule_id in {"MCP-AGENT-001", "MCP-AGENT-005"} for f in bundle.findings)
+
+    # Idempotent
+    second = harden_workspace(tmp_path, clients=("codex",), write=False)
+    assert all(not c.changed for c in second)
+
+
+def test_wrap_stdio_configs_covers_all_client_config_formats(tmp_path: Path) -> None:
+    """B[P2-1]: Wrap stdio servers in mcp.json, .roo, .gemini, opencode.json, and .codex."""
+    (tmp_path / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"root_srv": {"command": "python", "args": ["a.py"]}}}),
+        encoding="utf-8",
+    )
+    (tmp_path / ".roo").mkdir()
+    (tmp_path / ".roo" / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"roo_srv": {"command": "node", "args": ["b.js"]}}}),
+        encoding="utf-8",
+    )
+    (tmp_path / ".gemini").mkdir()
+    (tmp_path / ".gemini" / "settings.json").write_text(
+        json.dumps(
+            {
+                "approvalMode": "default",
+                "mcpServers": {"gem_srv": {"command": "uvx", "args": ["mcp-server-git==0.6.2"]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "opencode.json").write_text(
+        json.dumps(
+            {
+                "permission": {"*": "ask"},
+                "mcp": {"oc_srv": {"type": "local", "command": ["python", "oc.py"]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / ".codex").mkdir()
+    (tmp_path / ".codex" / "config.toml").write_text(
+        'approval_policy = "on-request"\n\n'
+        "[mcp_servers.codex_srv]\n"
+        'command = "python"\n'
+        'args = ["codex_srv.py"]\n',
+        encoding="utf-8",
+    )
+
+    changes = harden_workspace(
+        tmp_path, clients=(), policy_path="mcpgov.yaml", wrap_stdio=True, write=True
+    )
+    changed_rels = {c.path.relative_to(tmp_path).as_posix() for c in changes if c.changed}
+    assert changed_rels == {
+        "mcp.json",
+        ".roo/mcp.json",
+        ".gemini/settings.json",
+        "opencode.json",
+        ".codex/config.toml",
+    }
+
+    assert (
+        json.loads((tmp_path / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]["root_srv"][
+            "command"
+        ]
+        == "mcpgov"
+    )
+    assert (
+        json.loads((tmp_path / ".roo" / "mcp.json").read_text(encoding="utf-8"))["mcpServers"][
+            "roo_srv"
+        ]["command"]
+        == "mcpgov"
+    )
+    gem = json.loads((tmp_path / ".gemini" / "settings.json").read_text(encoding="utf-8"))
+    assert gem["approvalMode"] == "default"
+    assert gem["mcpServers"]["gem_srv"]["command"] == "mcpgov"
+    oc = json.loads((tmp_path / "opencode.json").read_text(encoding="utf-8"))
+    assert oc["mcp"]["oc_srv"]["command"] == [
+        "mcpgov",
+        "wrap",
+        "--policy",
+        "mcpgov.yaml",
+        "--server",
+        "oc_srv",
+        "--",
+        "python",
+        "oc.py",
+    ]
+    codex = tomllib.loads((tmp_path / ".codex" / "config.toml").read_text(encoding="utf-8"))
+    assert codex["mcp_servers"]["codex_srv"]["command"] == "mcpgov"
+    assert codex["mcp_servers"]["codex_srv"]["args"][-2:] == ["python", "codex_srv.py"]
+
+    # Idempotent on second run
+    second = harden_workspace(
+        tmp_path, clients=(), policy_path="mcpgov.yaml", wrap_stdio=True, write=True
+    )
+    assert all(not c.changed for c in second)

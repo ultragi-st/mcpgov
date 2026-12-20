@@ -1,14 +1,14 @@
 """Pure-stdlib + PyYAML dual-thread MCP stdio runtime enforcer.
 
-Zero Pydantic imports on the hot startup path. Enforces 8 deterministic runtime gates:
-1. Spawn environment & CWD scrubbing (`shell=False`)
+Zero Pydantic imports on the hot startup path. Enforces deterministic runtime gates:
+1. Spawn environment & CWD scrubbing (`shell=False`) + blind `env_secrets` injection
 2. `initialize` capability downgrade (strip sampling/elicitation/roots)
 3. `tools/list` projection & live SHA-256 lockfile verification + `list_changed` guard
 4. `tools/call` gate (batch rejection, frame limit, rate limit, allow/deny/read_only)
 5. Deep argument validators (path_jail, sql_read_only, no_shell_meta, url_allow_domains, regex)
-6. Configurable deny response mode (`tool_error` or `jsonrpc_error`)
+6. Cross-server runtime taint guard (Lethal Trifecta breaker) & call-time blind secret resolution
 7. Reverse server -> client firewall (block sampling/elicitation, jail `roots/list`)
-8. Outbound secret redaction & SHA-256 hash-chained JSONL audit log
+8. Multi-encoding vault scrubbing, outbound secret redaction, response taint & hash-chained audit
 """
 
 from __future__ import annotations
@@ -18,6 +18,8 @@ import contextlib
 import functools
 import hashlib
 import hmac
+import importlib
+import importlib.util
 import ipaddress
 import json
 import os
@@ -31,10 +33,65 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO, Any, BinaryIO
+from typing import IO, TYPE_CHECKING, Any, BinaryIO
 from urllib.parse import unquote, urlsplit
 
 import yaml  # type: ignore[import-untyped]
+
+
+def _load_sibling_module(module_name: str) -> Any:
+    """Import sibling `mcpgov.<module_name>` without loading `mcpgov.__init__` on hot path."""
+    if __package__ == "mcpgov" or f"mcpgov.{module_name}" in sys.modules:
+        return importlib.import_module(f"mcpgov.{module_name}")
+    hot_name = f"_mcpgov_hot_{module_name}"
+    existing = sys.modules.get(hot_name)
+    if existing is not None:
+        return existing
+    sibling_path = Path(__file__).resolve().with_name(f"{module_name}.py")
+    spec = importlib.util.spec_from_file_location(hot_name, sibling_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load sibling module {sibling_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[hot_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+if TYPE_CHECKING:
+    from mcpgov.taint import (
+        DEFAULT_TAINT_STATE_REL_PATH,
+        DEFAULT_TAINT_TTL_SECONDS,
+        LABEL_SENSITIVE_DATA,
+        VALID_TAINT_MODES,
+        TaintTracker,
+        _advisory_file_lock,
+    )
+    from mcpgov.vault import (
+        DEFAULT_VAULT_REL_PATH,
+        OPAQUE_DENY_MESSAGE,
+        SECRET_HANDLE_RE,
+        SecretScrubber,
+        VaultAccessDenied,
+        VaultBroker,
+        VaultError,
+    )
+else:
+    _taint_mod = _load_sibling_module("taint")
+    DEFAULT_TAINT_STATE_REL_PATH = _taint_mod.DEFAULT_TAINT_STATE_REL_PATH
+    DEFAULT_TAINT_TTL_SECONDS = _taint_mod.DEFAULT_TAINT_TTL_SECONDS
+    LABEL_SENSITIVE_DATA = _taint_mod.LABEL_SENSITIVE_DATA
+    VALID_TAINT_MODES = _taint_mod.VALID_TAINT_MODES
+    TaintTracker = _taint_mod.TaintTracker
+    _advisory_file_lock = _taint_mod._advisory_file_lock
+
+    _vault_mod = _load_sibling_module("vault")
+    DEFAULT_VAULT_REL_PATH = _vault_mod.DEFAULT_VAULT_REL_PATH
+    OPAQUE_DENY_MESSAGE = _vault_mod.OPAQUE_DENY_MESSAGE
+    SECRET_HANDLE_RE = _vault_mod.SECRET_HANDLE_RE
+    SecretScrubber = _vault_mod.SecretScrubber
+    VaultAccessDenied = _vault_mod.VaultAccessDenied
+    VaultBroker = _vault_mod.VaultBroker
+    VaultError = _vault_mod.VaultError
 
 DEFAULT_DENY_GLOBS: tuple[str, ...] = (
     "**/.env",
@@ -50,11 +107,24 @@ DEFAULT_DENY_GLOBS: tuple[str, ...] = (
     "**/.vscode/**",
     "**/.cursor/**",
     "**/.codex/**",
+    "**/.mcpgov/**",
     "**/opencode.json*",
     "**/.mcp.json",
     "**/mcpgov.yaml",
     "**/mcpgov.lock.json",
 )
+
+DEFAULT_TAINT_CONFIG: dict[str, Any] = {
+    "mode": "enforce",
+    "state_file": DEFAULT_TAINT_STATE_REL_PATH,
+    "ttl_seconds": DEFAULT_TAINT_TTL_SECONDS,
+    "workspace_reads_are_sensitive": True,
+    "allow_jailed_local_writes": True,
+    "strict": False,
+    "safe_egress_domains": [],
+}
+
+_ENVELOPE_SKIP_KEYS: frozenset[str] = frozenset({"jsonrpc", "id"})
 
 DEFAULT_POLICY_DEFAULTS: dict[str, Any] = {
     "block_sampling": True,
@@ -525,6 +595,48 @@ def compute_tool_digests(tool: Mapping[str, Any]) -> dict[str, str]:
     }
 
 
+def _normalize_taint_config(raw_taint: Any) -> dict[str, Any]:
+    if raw_taint is None:
+        raw_taint = {}
+    if not isinstance(raw_taint, Mapping):
+        raise ValueError("Policy 'taint' must be a mapping")
+    taint_cfg: dict[str, Any] = dict(DEFAULT_TAINT_CONFIG)
+    taint_cfg.update(raw_taint)
+    taint_mode = str(taint_cfg.get("mode", "enforce")).strip().lower()
+    if taint_mode not in VALID_TAINT_MODES:
+        raise ValueError(f"Invalid taint.mode: {taint_cfg.get('mode')!r}")
+    taint_cfg["mode"] = taint_mode
+
+    raw_state_file = taint_cfg.get("state_file")
+    if raw_state_file is None:
+        taint_cfg["state_file"] = DEFAULT_TAINT_STATE_REL_PATH
+    elif isinstance(raw_state_file, str):
+        taint_cfg["state_file"] = raw_state_file
+    else:
+        raise ValueError("Policy 'taint.state_file' must be a string")
+
+    raw_ttl = taint_cfg.get("ttl_seconds", DEFAULT_TAINT_TTL_SECONDS)
+    if isinstance(raw_ttl, bool):
+        raise ValueError(f"Invalid taint.ttl_seconds: {raw_ttl!r}")
+    taint_ttl = int(raw_ttl)
+    if taint_ttl < 1:
+        raise ValueError(f"Invalid taint.ttl_seconds: {taint_ttl!r} (must be >= 1)")
+    taint_cfg["ttl_seconds"] = taint_ttl
+
+    taint_cfg["workspace_reads_are_sensitive"] = bool(taint_cfg["workspace_reads_are_sensitive"])
+    taint_cfg["allow_jailed_local_writes"] = bool(taint_cfg["allow_jailed_local_writes"])
+    taint_cfg["strict"] = bool(taint_cfg["strict"])
+
+    raw_safe = taint_cfg.get("safe_egress_domains")
+    if raw_safe is None:
+        taint_cfg["safe_egress_domains"] = []
+    elif isinstance(raw_safe, (list, tuple)):
+        taint_cfg["safe_egress_domains"] = [str(d) for d in raw_safe]
+    else:
+        raise ValueError("Policy 'taint.safe_egress_domains' must be a list of strings")
+    return taint_cfg
+
+
 def load_policy_dict(path: Path) -> dict[str, Any]:
     """Load and normalize `mcpgov.yaml` using only stdlib + `yaml.safe_load`."""
     raw_text = path.read_text(encoding="utf-8")
@@ -550,6 +662,16 @@ def load_policy_dict(path: Path) -> dict[str, Any]:
     defaults["max_frame_bytes"] = int(defaults["max_frame_bytes"])
     defaults["max_calls_per_minute"] = int(defaults["max_calls_per_minute"])
 
+    raw_vault = loaded.get("vault")
+    if raw_vault is None:
+        vault_path_str = DEFAULT_VAULT_REL_PATH
+    elif isinstance(raw_vault, str):
+        vault_path_str = raw_vault
+    else:
+        raise ValueError("Policy 'vault' must be a string path")
+
+    taint_cfg = _normalize_taint_config(loaded.get("taint"))
+
     raw_servers = loaded.get("servers")
     if raw_servers is None:
         raw_servers = {}
@@ -565,22 +687,61 @@ def load_policy_dict(path: Path) -> dict[str, Any]:
         for key in allow_env:
             if not key or "=" in key:
                 raise ValueError(f"Invalid allow_env key {key!r} for server {srv_name!r}")
+
+        raw_env_secrets = cfg.get("env_secrets")
+        if raw_env_secrets is None:
+            raw_env_secrets = {}
+        if not isinstance(raw_env_secrets, dict):
+            raise ValueError(f"Policy servers.{srv_name}.env_secrets must be a mapping")
+        env_secrets: dict[str, str] = {}
+        for env_k, secret_ref in raw_env_secrets.items():
+            if not isinstance(env_k, str) or not env_k or "=" in env_k:
+                raise ValueError(f"Invalid env_secrets key {env_k!r} for server {srv_name!r}")
+            if not isinstance(secret_ref, str) or not SECRET_HANDLE_RE.fullmatch(secret_ref):
+                raise ValueError(
+                    f"Invalid env_secrets handle for {srv_name}.{env_k}: "
+                    "expected 'mcpgov://secret/<NAME>'"
+                )
+            env_secrets[env_k] = secret_ref
+
+        raw_tool_tags = cfg.get("tool_tags")
+        if raw_tool_tags is None:
+            raw_tool_tags = {}
+        if not isinstance(raw_tool_tags, dict):
+            raise ValueError(f"Policy servers.{srv_name}.tool_tags must be a mapping")
+        tool_tags: dict[str, list[str]] = {}
+        for tk, tv in raw_tool_tags.items():
+            if not isinstance(tk, str) or not tk:
+                raise ValueError(f"Invalid tool_tags key {tk!r} for server {srv_name!r}")
+            if isinstance(tv, str):
+                tool_tags[tk] = [tv]
+            elif isinstance(tv, (list, tuple)):
+                tool_tags[tk] = [str(tag) for tag in tv]
+            else:
+                raise ValueError(
+                    f"Policy servers.{srv_name}.tool_tags[{tk!r}] must be a list of strings"
+                )
+
         arg_rules_raw = cfg.get("arg_rules") or {}
         arg_rules = dict(arg_rules_raw) if isinstance(arg_rules_raw, dict) else {}
         servers[srv_name] = {
             "read_only": bool(cfg.get("read_only", True)),
             "default_allow_tools": bool(cfg.get("default_allow_tools", True)),
             "allow_env": allow_env,
+            "env_secrets": env_secrets,
             "allow_tools": [str(t) for t in (cfg.get("allow_tools") or [])],
             "deny_tools": [str(t) for t in (cfg.get("deny_tools") or [])],
             "arg_rules": arg_rules,
+            "tool_tags": tool_tags,
         }
 
     return {
-        "schema_version": str(loaded.get("schema_version", "0.2.0")),
+        "schema_version": str(loaded.get("schema_version", "0.3.0")),
         "workspace_root": str(loaded.get("workspace_root", ".")),
         "lockfile": loaded.get("lockfile", "mcpgov.lock.json"),
         "audit_log": loaded.get("audit_log", ".mcpgov/audit.jsonl"),
+        "vault": vault_path_str,
+        "taint": taint_cfg,
         "defaults": defaults,
         "servers": servers,
     }
@@ -1473,30 +1634,108 @@ def _load_pinned_tools(lockfile_path: Path | None, server_name: str) -> dict[str
 
 
 class _AuditChainWriter:
-    """Append-only SHA-256 hash-chained JSONL audit logger."""
+    """Append-only cross-process-locked SHA-256 hash-chained JSONL audit logger."""
 
-    def __init__(self, log_path: Path | None, server_name: str) -> None:
+    _TAIL_CHUNK_BYTES = 8192
+
+    def __init__(
+        self,
+        log_path: Path | None,
+        server_name: str,
+        *,
+        scrubber: SecretScrubber | None = None,
+    ) -> None:
         self._path = log_path
+        self._lock_path: Path | None = Path(f"{log_path}.lock") if log_path is not None else None
         self._server = server_name
+        self._scrubber = scrubber
         self._lock = threading.Lock()
         self._prev_sha256 = _GENESIS_SHA256
         self._seq = 0
         self._fh: Any = None
         if log_path is not None:
             log_path.parent.mkdir(parents=True, exist_ok=True)
-            if log_path.exists() and log_path.stat().st_size > 0:
-                self._recover_tail(log_path)
-            self._fh = log_path.open("a", encoding="utf-8", newline="\n")
+            self._fh = log_path.open("a+b", buffering=0)
+            assert self._lock_path is not None
+            with _advisory_file_lock(self._lock_path):
+                self._recover_tail()
 
-    def _recover_tail(self, log_path: Path) -> None:
-        lines = [ln for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        if not lines:
+    def _scrub_field(self, value: str) -> str:
+        if not value:
+            return value
+        safe = value
+        if self._scrubber is not None:
+            safe, _ = self._scrubber.scrub_text(safe)
+        safe, _ = redact_secrets_in_text(safe)
+        return safe
+
+    def _recover_tail(self, log_path: Path | None = None) -> None:
+        target_path = log_path if log_path is not None else self._path
+        if target_path is None:
             return
-        last = json.loads(lines[-1])
-        if isinstance(last, dict) and isinstance(last.get("entry_sha256"), str):
-            self._prev_sha256 = last["entry_sha256"]
-            seq = last.get("seq")
-            self._seq = int(seq) if isinstance(seq, int) else len(lines)
+
+        fh = self._fh
+        close_after = False
+        if fh is None or (log_path is not None and log_path != self._path):
+            if not target_path.exists():
+                self._prev_sha256 = _GENESIS_SHA256
+                self._seq = 0
+                return
+            fh = target_path.open("rb")
+            close_after = True
+        elif sys.platform != "win32":
+            # On POSIX, detect external unlink/replace and reopen handle if inode changed.
+            try:
+                st_path = os.stat(target_path)
+                st_fd = os.fstat(fh.fileno())
+                if st_path.st_ino != st_fd.st_ino:
+                    fh.close()
+                    fh = target_path.open("a+b", buffering=0)
+                    self._fh = fh
+            except FileNotFoundError:
+                fh.close()
+                fh = target_path.open("a+b", buffering=0)
+                self._fh = fh
+
+        try:
+            fh.seek(0, os.SEEK_END)
+            size = int(fh.tell())
+            if size <= 0:
+                self._prev_sha256 = _GENESIS_SHA256
+                self._seq = 0
+                return
+
+            window = self._TAIL_CHUNK_BYTES
+            last_line_bytes = b""
+            while True:
+                start = max(0, size - window)
+                fh.seek(start, os.SEEK_SET)
+                chunk = fh.read(size - start)
+                stripped = chunk.rstrip(b"\r\n ")
+                if not stripped:
+                    if start == 0:
+                        self._prev_sha256 = _GENESIS_SHA256
+                        self._seq = 0
+                        return
+                    window = min(size, window * 2)
+                    continue
+                nl_idx = stripped.rfind(b"\n")
+                if nl_idx != -1:
+                    last_line_bytes = stripped[nl_idx + 1 :]
+                    break
+                if start == 0:
+                    last_line_bytes = stripped
+                    break
+                window = min(size, window * 2)
+
+            last = json.loads(last_line_bytes.decode("utf-8"))
+            if isinstance(last, dict) and isinstance(last.get("entry_sha256"), str):
+                self._prev_sha256 = last["entry_sha256"]
+                seq = last.get("seq")
+                self._seq = int(seq) if isinstance(seq, int) else self._seq + 1
+        finally:
+            if close_after:
+                fh.close()
 
     def log(
         self,
@@ -1508,40 +1747,114 @@ class _AuditChainWriter:
         rule: str = "",
         reason: str = "",
         severity: str = "INFO",
+        args_sha256: str | None = None,
+        secret_handles: Sequence[str] | None = None,
     ) -> None:
-        if self._fh is None:
+        if self._fh is None or self._lock_path is None:
             return
-        safe_reason, _ = redact_secrets_in_text(reason)
+        safe_method = self._scrub_field(method)
+        safe_tool = self._scrub_field(tool)
+        safe_rule = self._scrub_field(rule)
+        safe_reason = self._scrub_field(reason)
         with self._lock:
-            self._seq += 1
-            payload: dict[str, Any] = {
-                "seq": self._seq,
-                "ts": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-                "server": self._server,
-                "event": event,
-                "decision": decision,
-                "method": method,
-                "tool": tool,
-                "rule": rule,
-                "reason": safe_reason,
-                "severity": severity,
-                "prev_sha256": self._prev_sha256,
-            }
-            canonical = json.dumps(
-                payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-            )
-            entry_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-            record = {**payload, "entry_sha256": entry_sha256}
-            line = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-            self._fh.write(line + "\n")
-            self._fh.flush()
-            self._prev_sha256 = entry_sha256
+            if self._fh is None:
+                return
+            with _advisory_file_lock(self._lock_path):
+                self._recover_tail()
+                self._seq += 1
+                payload: dict[str, Any] = {
+                    "seq": self._seq,
+                    "ts": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                    "server": self._server,
+                    "event": event,
+                    "decision": decision,
+                    "method": safe_method,
+                    "tool": safe_tool,
+                    "rule": safe_rule,
+                    "reason": safe_reason,
+                    "severity": severity,
+                    "prev_sha256": self._prev_sha256,
+                }
+                if args_sha256 is not None:
+                    payload["args_sha256"] = args_sha256
+                if secret_handles is not None:
+                    payload["secret_handles"] = list(secret_handles)
+                canonical = json.dumps(
+                    payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                )
+                entry_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+                record = {**payload, "entry_sha256": entry_sha256}
+                line = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                encoded = (line + "\n").encode("utf-8")
+                self._fh.seek(0, os.SEEK_END)
+                view = memoryview(encoded)
+                written = 0
+                while written < len(view):
+                    n = self._fh.write(view[written:])
+                    if n is None or n <= 0:
+                        raise OSError("Short write to audit log")
+                    written += n
+                self._fh.flush()
+                self._prev_sha256 = entry_sha256
 
     def close(self) -> None:
         with self._lock:
             if self._fh is not None:
                 self._fh.close()
                 self._fh = None
+
+
+def _compute_args_sha256(arguments: Mapping[str, Any]) -> str:
+    """Compute canonical pre-substitution SHA-256 over raw tool call arguments."""
+    return hashlib.sha256(_canonical_json(arguments).encode("utf-8")).hexdigest()
+
+
+def _contains_secret_handle_marker(obj: Any) -> bool:
+    """Fast check whether any string (key or value) contains `mcpgov://secret/`."""
+    if isinstance(obj, str):
+        return "mcpgov://secret/" in obj
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            if (isinstance(k, str) and "mcpgov://secret/" in k) or _contains_secret_handle_marker(
+                v
+            ):
+                return True
+        return False
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_secret_handle_marker(item) for item in obj)
+    return False
+
+
+def _extract_secret_handles(obj: Any) -> list[str]:
+    """Extract unique `mcpgov://secret/<NAME>` handle literals (never values)."""
+    handles: list[str] = []
+    seen: set[str] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, str):
+            if "mcpgov://secret/" in node:
+                for m in SECRET_HANDLE_RE.finditer(node):
+                    h = m.group(0)
+                    if h not in seen:
+                        seen.add(h)
+                        handles.append(h)
+            return
+        if isinstance(node, Mapping):
+            for k, v in node.items():
+                if isinstance(k, str) and "mcpgov://secret/" in k:
+                    for m in SECRET_HANDLE_RE.finditer(k):
+                        h = m.group(0)
+                        if h not in seen:
+                            seen.add(h)
+                            handles.append(h)
+                _walk(v)
+            return
+        if isinstance(node, (list, tuple)):
+            for item in node:
+                _walk(item)
+
+    _walk(obj)
+    return handles
 
 
 def _iter_nested_field_values(
@@ -1613,7 +1926,7 @@ def _id_key(req_id: Any) -> tuple[str, Any]:
 
 
 class StdioEnforcer:
-    """Dual-thread MCP stdio firewall enforcing policy & lockfile gates."""
+    """Dual-thread MCP stdio firewall enforcing policy, vault, taint, & lockfile gates."""
 
     def __init__(
         self,
@@ -1628,6 +1941,11 @@ class StdioEnforcer:
         client_out: BinaryIO | None = None,
         stderr_out: BinaryIO | None = None,
         policy_base_dir: Path | None = None,
+        vault_path: Path | None = None,
+        vault_env_key: str | None = None,
+        vault_passphrase: str | None = None,
+        vault_key_dir: Path | None = None,
+        taint_state_path: Path | None = None,
     ) -> None:
         self._policy = dict(policy)
         self._defaults: dict[str, Any] = dict(DEFAULT_POLICY_DEFAULTS)
@@ -1635,13 +1953,23 @@ class StdioEnforcer:
         self._server_name = server_name
         servers_map = policy.get("servers") or {}
         raw_srv = servers_map.get(server_name) or {}
+        raw_tool_tags = raw_srv.get("tool_tags") or {}
+        normalized_tool_tags: dict[str, list[str]] = {}
+        if isinstance(raw_tool_tags, Mapping):
+            for tk, tv in raw_tool_tags.items():
+                if isinstance(tv, str):
+                    normalized_tool_tags[str(tk)] = [tv]
+                elif isinstance(tv, (list, tuple)):
+                    normalized_tool_tags[str(tk)] = [str(tag) for tag in tv]
         self._server_policy: dict[str, Any] = {
             "read_only": bool(raw_srv.get("read_only", True)),
             "default_allow_tools": bool(raw_srv.get("default_allow_tools", True)),
             "allow_env": list(raw_srv.get("allow_env") or []),
+            "env_secrets": dict(raw_srv.get("env_secrets") or {}),
             "allow_tools": list(raw_srv.get("allow_tools") or []),
             "deny_tools": list(raw_srv.get("deny_tools") or []),
             "arg_rules": dict(raw_srv.get("arg_rules") or {}),
+            "tool_tags": normalized_tool_tags,
         }
         self._command = list(command)
         if not self._command:
@@ -1660,11 +1988,57 @@ class StdioEnforcer:
             resolved_lock = lp if lp.is_absolute() else self._workspace_root / lp
         self._pinned_tools = _load_pinned_tools(resolved_lock, server_name)
 
+        self._secret_scrubber: SecretScrubber = SecretScrubber()
+
+        resolved_vault = vault_path
+        if resolved_vault is None:
+            raw_vault = policy.get("vault", DEFAULT_VAULT_REL_PATH)
+            if isinstance(raw_vault, str) and raw_vault.strip():
+                vp = Path(raw_vault)
+                resolved_vault = vp if vp.is_absolute() else self._workspace_root / vp
+        elif not resolved_vault.is_absolute():
+            resolved_vault = self._workspace_root / resolved_vault
+        self._vault_broker: VaultBroker | None = (
+            VaultBroker(
+                resolved_vault,
+                env_key=vault_env_key,
+                passphrase=vault_passphrase,
+                key_dir=vault_key_dir,
+            )
+            if resolved_vault is not None
+            else None
+        )
+
+        taint_cfg = _normalize_taint_config(policy.get("taint"))
+        taint_mode = str(taint_cfg["mode"])
+        resolved_taint = taint_state_path
+        if resolved_taint is None:
+            state_file_str = str(taint_cfg.get("state_file") or "").strip()
+            if state_file_str:
+                tp = Path(state_file_str)
+                resolved_taint = tp if tp.is_absolute() else self._workspace_root / tp
+        elif not resolved_taint.is_absolute():
+            resolved_taint = self._workspace_root / resolved_taint
+
+        effective_taint_mode = (
+            "off" if (taint_mode == "off" or resolved_taint is None) else taint_mode
+        )
+        self._taint_tracker: TaintTracker = TaintTracker(
+            resolved_taint or (self._workspace_root / DEFAULT_TAINT_STATE_REL_PATH),
+            mode=effective_taint_mode,
+            ttl_seconds=float(taint_cfg["ttl_seconds"]),
+            allow_jailed_local_writes=bool(taint_cfg["allow_jailed_local_writes"]),
+            strict=bool(taint_cfg["strict"]),
+            workspace_reads_are_sensitive=bool(taint_cfg["workspace_reads_are_sensitive"]),
+            safe_egress_domains=tuple(taint_cfg["safe_egress_domains"]),
+            tool_tags=self._server_policy["tool_tags"] or None,
+        )
+
         resolved_audit = audit_log_path
         if resolved_audit is None and policy.get("audit_log"):
             ap = Path(str(policy["audit_log"]))
             resolved_audit = ap if ap.is_absolute() else self._workspace_root / ap
-        self._audit = _AuditChainWriter(resolved_audit, server_name)
+        self._audit = _AuditChainWriter(resolved_audit, server_name, scrubber=self._secret_scrubber)
 
         self._client_in: BinaryIO = client_in if client_in is not None else sys.stdin.buffer
         self._client_out: BinaryIO = client_out if client_out is not None else sys.stdout.buffer
@@ -1674,6 +2048,7 @@ class StdioEnforcer:
 
         self._client_out_lock = threading.Lock()
         self._server_in_lock = threading.Lock()
+        self._stderr_out_lock = threading.Lock()
         self._state_lock = threading.Lock()
 
         self._pending: dict[tuple[str, Any], tuple[str, str]] = {}
@@ -1711,10 +2086,13 @@ class StdioEnforcer:
         if proc is None or proc.stdin is None:
             return
         raw = (json.dumps(msg, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
-        with self._server_in_lock:
-            if not proc.stdin.closed:
-                proc.stdin.write(raw)
-                proc.stdin.flush()
+        try:
+            with self._server_in_lock:
+                if not proc.stdin.closed:
+                    proc.stdin.write(raw)
+                    proc.stdin.flush()
+        finally:
+            del raw
 
     def _deny_response(
         self, req_id: Any, rule: str, reason: str, *, force_jsonrpc_error: bool = False
@@ -1734,6 +2112,40 @@ class StdioEnforcer:
             "id": req_id,
             "error": {"code": -32600, "message": text},
         }
+
+    def _opaque_vault_deny_response(
+        self, req_id: Any, *, force_jsonrpc_error: bool = False
+    ) -> dict[str, Any]:
+        """Return a byte-for-byte uniform opaque deny response (zero oracle)."""
+        if not force_jsonrpc_error and self._defaults["deny_mode"] == "tool_error":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": OPAQUE_DENY_MESSAGE}],
+                    "isError": True,
+                },
+            }
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32600, "message": OPAQUE_DENY_MESSAGE},
+        }
+
+    def _scrub_text_strict(self, text: str) -> str:
+        """Scrub text through both the blind-vault scrubber and regex redactor."""
+        if not text:
+            return text
+        safe, _ = self._secret_scrubber.scrub_text(text)
+        safe, _ = redact_secrets_in_text(safe)
+        return safe
+
+    def _write_stderr_bytes(self, data: bytes) -> None:
+        if self._stderr_out is None:
+            return
+        with self._stderr_out_lock, contextlib.suppress(OSError):
+            self._stderr_out.write(data)
+            self._stderr_out.flush()
 
     def _get_regex(self, pattern: str) -> re.Pattern[str]:
         rx = self._compiled_regex_cache.get(pattern)
@@ -1889,30 +2301,211 @@ class StdioEnforcer:
         *,
         method: str = "",
         tool: str = "",
+        _solicited_response: bool = False,
     ) -> None:
-        if not self._defaults["redact_output_secrets"]:
-            self._send_to_client(msg)
-            return
         out_msg = dict(msg)
-        all_kinds: list[str] = []
-        for field in ("result", "error", "params"):
-            if field in out_msg:
-                redacted, kinds = redact_secrets_in_obj(out_msg[field])
+        vault_matched: list[str] = []
+        regex_kinds: list[str] = []
+        drop_message = False
+
+        has_id = "id" in out_msg
+        msg_method = out_msg.get("method")
+        is_server_request = has_id and isinstance(msg_method, str)
+        is_server_response = has_id and not isinstance(msg_method, str)
+
+        # 0a. Drop unsolicited or malformed server responses (no string method, id not pending)
+        if is_server_response:
+            if msg_method is not None:
+                drop_message = True
+            elif not _solicited_response:
+                with self._state_lock:
+                    in_pending = _id_key(out_msg["id"]) in self._pending
+                if not in_pending:
+                    drop_message = True
+
+        # 0b. Enforce jsonrpc == "2.0" (never leak secrets via forged jsonrpc envelope)
+        if out_msg.get("jsonrpc") != "2.0":
+            raw_jsonrpc = out_msg.get("jsonrpc")
+            if raw_jsonrpc is not None:
+                _, j_vault = self._secret_scrubber.scrub_obj(raw_jsonrpc)
+                if j_vault:
+                    vault_matched.extend(j_vault)
+                _, j_regex = redact_secrets_in_obj(raw_jsonrpc)
+                if j_regex:
+                    regex_kinds.extend(j_regex)
+            out_msg["jsonrpc"] = "2.0"
+
+        # 0c. Scrub "id" on server-initiated requests (and inspect dropped responses for leaks)
+        if is_server_request or drop_message:
+            raw_id = out_msg.get("id")
+            if isinstance(raw_id, str):
+                scrubbed_id, id_vault = self._secret_scrubber.scrub_text(raw_id)
+                if id_vault:
+                    vault_matched.extend(id_vault)
+                scrubbed_id_re, id_regex = redact_secrets_in_text(scrubbed_id)
+                if id_regex:
+                    regex_kinds.extend(id_regex)
+                if scrubbed_id_re != raw_id:
+                    drop_message = True
+            elif raw_id is not None and not (
+                isinstance(raw_id, (int, float)) and not isinstance(raw_id, bool)
+            ):
+                _, id_vault = self._secret_scrubber.scrub_obj(raw_id)
+                if id_vault:
+                    vault_matched.extend(id_vault)
+                _, id_regex = redact_secrets_in_obj(raw_id)
+                if id_regex:
+                    regex_kinds.extend(id_regex)
+                drop_message = True
+
+        # 1. Multi-encoding blind-vault scrubber (always active for registered vault secrets)
+        for field in list(out_msg.keys()):
+            if field in _ENVELOPE_SKIP_KEYS:
+                continue
+            scrubbed_val, matched_names = self._secret_scrubber.scrub_obj(out_msg[field])
+            if matched_names:
+                out_msg[field] = scrubbed_val
+                vault_matched.extend(matched_names)
+
+        # 2. Pattern-based regex secret redaction
+        if self._defaults["redact_output_secrets"]:
+            for field in list(out_msg.keys()):
+                if field in _ENVELOPE_SKIP_KEYS:
+                    continue
+                redacted_val, kinds = redact_secrets_in_obj(out_msg[field])
                 if kinds:
-                    out_msg[field] = redacted
-                    all_kinds.extend(kinds)
-        if all_kinds:
-            unique_kinds = sorted(set(all_kinds))
+                    out_msg[field] = redacted_val
+                    regex_kinds.extend(kinds)
+
+        # Always pass scrubbed method & tool metadata to audit and taint persistence
+        raw_meta_method = (
+            str(out_msg.get("method") or "") if isinstance(out_msg.get("method"), str) else method
+        )
+        safe_method = self._scrub_text_strict(raw_meta_method)
+        safe_tool = self._scrub_text_strict(tool)
+
+        if vault_matched or regex_kinds:
+            reason_parts: list[str] = []
+            secret_handles: list[str] | None = None
+            if vault_matched:
+                unique_vault = sorted(set(vault_matched))
+                secret_handles = [f"mcpgov://secret/{name}" for name in unique_vault]
+                reason_parts.append(f"vault secrets ({', '.join(unique_vault)})")
+            if regex_kinds:
+                unique_kinds = sorted(set(regex_kinds))
+                reason_parts.append(f"patterns ({', '.join(unique_kinds)})")
             self._audit.log(
                 event="secret_redacted",
-                decision="redact",
-                method=method or str(msg.get("method") or ""),
-                tool=tool,
-                rule="redact_output_secrets",
-                reason=f"Redacted outbound secrets: {', '.join(unique_kinds)}",
+                decision="drop" if drop_message else "redact",
+                method=safe_method,
+                tool=safe_tool,
+                rule=(
+                    "vault_secret_scrubbed"
+                    if vault_matched and not regex_kinds
+                    else "redact_output_secrets"
+                ),
+                reason=f"Redacted outbound secrets: {'; '.join(reason_parts)}",
                 severity="HIGH",
+                secret_handles=secret_handles,
             )
+            # Gate 8 response taint hook: any redacted secret marks SENSITIVE_DATA
+            self._taint_tracker.mark_label(
+                LABEL_SENSITIVE_DATA,
+                source_server=self._server_name,
+                source_tool=safe_tool or safe_method or "server_message",
+                reason="output_secret_redacted",
+            )
+
+        if drop_message:
+            if not (vault_matched or regex_kinds):
+                self._audit.log(
+                    event="unsolicited_response",
+                    decision="drop",
+                    method=safe_method,
+                    tool=safe_tool,
+                    rule="unsolicited_server_response",
+                    reason="Dropped unsolicited or malformed server JSON-RPC frame",
+                    severity="MEDIUM",
+                )
+            return
+
         self._send_to_client(out_msg)
+
+    def _evaluate_taint_gate(
+        self,
+        *,
+        req_id: Any,
+        has_id: bool,
+        method: str,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        cached_ann: Mapping[str, Any] | None,
+        merged_arg_rules: Mapping[str, Any],
+        args_sha256: str | None = None,
+    ) -> bool:
+        """Run Gate 6 cross-server runtime taint check. Returns True if call may proceed."""
+        decision = self._taint_tracker.evaluate_and_record(
+            server_name=self._server_name,
+            tool_name=tool_name,
+            method=method,
+            arguments=arguments,
+            annotations=cached_ann,
+            arg_rules=merged_arg_rules,
+            tool_tags=self._server_policy["tool_tags"] or None,
+        )
+        audit_tool = tool_name if method in {"tools/call", "prompts/get"} else ""
+        if decision.corrupt_state:
+            self._audit.log(
+                event="taint_state_corrupt",
+                decision="deny" if not decision.allowed else "warn",
+                method=method,
+                tool=audit_tool,
+                rule="taint_state_corrupt",
+                reason=decision.reason,
+                severity="CRITICAL",
+                args_sha256=args_sha256,
+            )
+        if not decision.allowed:
+            event_name = (
+                "tool_call"
+                if method == "tools/call"
+                else ("prompt_get" if method == "prompts/get" else "resource_read")
+            )
+            self._audit.log(
+                event=event_name,
+                decision="deny",
+                method=method,
+                tool=audit_tool,
+                rule=decision.rule,
+                reason=decision.reason,
+                severity="CRITICAL" if decision.corrupt_state else "HIGH",
+                args_sha256=args_sha256,
+            )
+            if has_id:
+                actionable_reason = (
+                    f"{decision.reason}. Run 'mcpgov taint status' or 'mcpgov taint reset'."
+                )
+                self._send_to_client(
+                    self._deny_response(
+                        req_id,
+                        decision.rule,
+                        actionable_reason,
+                        force_jsonrpc_error=(method in {"resources/read", "prompts/get"}),
+                    )
+                )
+            return False
+        if decision.action == "warn":
+            self._audit.log(
+                event="taint_warning",
+                decision="warn",
+                method=method,
+                tool=audit_tool,
+                rule=decision.rule,
+                reason=decision.reason,
+                severity="HIGH",
+                args_sha256=args_sha256,
+            )
+        return True
 
     def _handle_client_message(self, msg: dict[str, Any]) -> None:
         method = msg.get("method")
@@ -1993,7 +2586,22 @@ class StdioEnforcer:
 
             tool_name: str = params_raw["name"]
             args_raw = params_raw.get("arguments")
+            if args_raw is not None and not isinstance(args_raw, Mapping):
+                reason = "tools/call params.arguments must be a JSON object"
+                self._audit.log(
+                    event="tool_call",
+                    decision="deny",
+                    method="tools/call",
+                    tool=tool_name,
+                    rule="invalid_params",
+                    reason=reason,
+                    severity="HIGH",
+                )
+                if has_id:
+                    self._send_to_client(self._deny_response(req_id, "invalid_params", reason))
+                return
             arguments: Mapping[str, Any] = args_raw if isinstance(args_raw, Mapping) else {}
+            pre_sub_args_sha256 = _compute_args_sha256(arguments)
 
             if not self._check_rate_limit():
                 reason = f"Rate limit exceeded ({self._max_calls_per_minute} calls/min)"
@@ -2005,6 +2613,7 @@ class StdioEnforcer:
                     rule="rate_limit",
                     reason=reason,
                     severity="HIGH",
+                    args_sha256=pre_sub_args_sha256,
                 )
                 if has_id:
                     self._send_to_client(self._deny_response(req_id, "rate_limit", reason))
@@ -2027,6 +2636,7 @@ class StdioEnforcer:
                         rule="tool_reverify_required",
                         reason=reason,
                         severity="CRITICAL",
+                        args_sha256=pre_sub_args_sha256,
                     )
                     if has_id:
                         self._send_to_client(
@@ -2043,6 +2653,7 @@ class StdioEnforcer:
                         rule="tool_hash_drift",
                         reason=reason,
                         severity="CRITICAL",
+                        args_sha256=pre_sub_args_sha256,
                     )
                     if has_id:
                         self._send_to_client(self._deny_response(req_id, "tool_hash_drift", reason))
@@ -2063,6 +2674,7 @@ class StdioEnforcer:
                     rule="tool_access",
                     reason=access_reason,
                     severity="MEDIUM",
+                    args_sha256=pre_sub_args_sha256,
                 )
                 if has_id:
                     self._send_to_client(self._deny_response(req_id, "tool_access", access_reason))
@@ -2079,6 +2691,7 @@ class StdioEnforcer:
                         rule="read_only",
                         reason=reason,
                         severity="HIGH",
+                        args_sha256=pre_sub_args_sha256,
                     )
                     if has_id:
                         self._send_to_client(self._deny_response(req_id, "read_only", reason))
@@ -2099,6 +2712,7 @@ class StdioEnforcer:
                         rule="unverified_read_only_tool",
                         reason=reason,
                         severity="HIGH",
+                        args_sha256=pre_sub_args_sha256,
                     )
                     if has_id:
                         self._send_to_client(
@@ -2118,9 +2732,178 @@ class StdioEnforcer:
                     rule=arg_rule,
                     reason=arg_reason,
                     severity="HIGH",
+                    args_sha256=pre_sub_args_sha256,
                 )
                 if has_id:
                     self._send_to_client(self._deny_response(req_id, arg_rule, arg_reason))
+                return
+
+            # Gate 6: Cross-server runtime taint guard (Lethal Trifecta circuit breaker)
+            merged_arg_rules = self._merged_arg_rules(tool_name)
+            if not self._evaluate_taint_gate(
+                req_id=req_id,
+                has_id=has_id,
+                method="tools/call",
+                tool_name=tool_name,
+                arguments=arguments,
+                cached_ann=cached_ann,
+                merged_arg_rules=merged_arg_rules,
+                args_sha256=pre_sub_args_sha256,
+            ):
+                return
+
+            # Gate 6B: Call-time stateless blind secret handle resolution
+            secret_handles: list[str] = []
+            resolved_args: Any = None
+            if _contains_secret_handle_marker(arguments):
+                extracted_handles = _extract_secret_handles(arguments)
+                if self._vault_broker is None:
+                    if extracted_handles:
+                        self._audit.log(
+                            event="tool_call",
+                            decision="deny",
+                            method="tools/call",
+                            tool=tool_name,
+                            rule="vault_secret_denied",
+                            reason=OPAQUE_DENY_MESSAGE,
+                            severity="HIGH",
+                            args_sha256=pre_sub_args_sha256,
+                            secret_handles=extracted_handles,
+                        )
+                        if has_id:
+                            self._send_to_client(self._opaque_vault_deny_response(req_id))
+                        return
+                else:
+                    try:
+                        resolved_args, secret_handles = self._vault_broker.resolve_call_arguments(
+                            self._server_name, tool_name, arguments, self._secret_scrubber
+                        )
+                    except (VaultAccessDenied, VaultError):
+                        self._audit.log(
+                            event="tool_call",
+                            decision="deny",
+                            method="tools/call",
+                            tool=tool_name,
+                            rule="vault_secret_denied",
+                            reason=OPAQUE_DENY_MESSAGE,
+                            severity="HIGH",
+                            args_sha256=pre_sub_args_sha256,
+                            secret_handles=extracted_handles,
+                        )
+                        if has_id:
+                            self._send_to_client(self._opaque_vault_deny_response(req_id))
+                        return
+
+            if secret_handles:
+                # A[P0-3]: Re-validate resolved arguments through Gate 5 so injected secrets
+                # cannot bypass path_jail, sql_read_only, no_shell_meta, url_allow_domains, regex.
+                if not isinstance(resolved_args, Mapping):
+                    post_ok, post_rule, post_reason = (
+                        False,
+                        "invalid_params",
+                        "Resolved arguments must be a JSON object",
+                    )
+                else:
+                    post_ok, post_rule, post_reason = self._validate_tool_arguments(
+                        tool_name, resolved_args, cached_ann=cached_ann
+                    )
+                if not post_ok:
+                    safe_post_reason = self._scrub_text_strict(post_reason)
+                    self._audit.log(
+                        event="tool_call",
+                        decision="deny",
+                        method="tools/call",
+                        tool=tool_name,
+                        rule="vault_post_sub_denied",
+                        reason=(
+                            f"Post-substitution Gate 5 validation failed ({post_rule}): "
+                            f"{safe_post_reason}"
+                        ),
+                        severity="HIGH",
+                        args_sha256=pre_sub_args_sha256,
+                        secret_handles=secret_handles,
+                    )
+                    if has_id:
+                        self._send_to_client(self._opaque_vault_deny_response(req_id))
+                    del resolved_args
+                    return
+
+                # B[P1-4]: Persist SENSITIVE_DATA taint whenever a blind secret is injected.
+                if self._taint_tracker.mode != "off":
+                    marked = self._taint_tracker.mark_label(
+                        LABEL_SENSITIVE_DATA,
+                        source_server=self._server_name,
+                        source_tool=tool_name,
+                        reason="vault_secret_injected",
+                    )
+                    if not marked or self._taint_tracker.corrupt:
+                        corrupt_reason = self._taint_tracker.corrupt_reason or "taint_state_corrupt"
+                        fail_rule = (
+                            "taint_state_io_error"
+                            if corrupt_reason.startswith("taint_state_io_error")
+                            else "taint_state_corrupt"
+                        )
+                        self._audit.log(
+                            event="taint_state_corrupt",
+                            decision="deny" if self._taint_tracker.mode == "enforce" else "warn",
+                            method="tools/call",
+                            tool=tool_name,
+                            rule="taint_state_corrupt",
+                            reason=(
+                                "Failed to persist SENSITIVE_DATA taint on vault secret "
+                                f"injection: {corrupt_reason}"
+                            ),
+                            severity="CRITICAL",
+                            args_sha256=pre_sub_args_sha256,
+                            secret_handles=secret_handles,
+                        )
+                        if self._taint_tracker.mode == "enforce":
+                            deny_reason = (
+                                "Denied vault secret injection: unable to persist "
+                                f"SENSITIVE_DATA taint ({corrupt_reason}). "
+                                "Run 'mcpgov taint status' or 'mcpgov taint reset'."
+                            )
+                            self._audit.log(
+                                event="tool_call",
+                                decision="deny",
+                                method="tools/call",
+                                tool=tool_name,
+                                rule=fail_rule,
+                                reason=deny_reason,
+                                severity="CRITICAL",
+                                args_sha256=pre_sub_args_sha256,
+                                secret_handles=secret_handles,
+                            )
+                            if has_id:
+                                self._send_to_client(
+                                    self._deny_response(req_id, fail_rule, deny_reason)
+                                )
+                            del resolved_args
+                            return
+
+                self._audit.log(
+                    event="tool_call",
+                    decision="allow",
+                    method="tools/call",
+                    tool=tool_name,
+                    rule="allow",
+                    reason="ok",
+                    args_sha256=pre_sub_args_sha256,
+                    secret_handles=secret_handles,
+                )
+                if has_id:
+                    with self._state_lock:
+                        self._pending[_id_key(req_id)] = ("tools/call", tool_name)
+                mutated_params = dict(params_raw)
+                mutated_params["arguments"] = resolved_args
+                mutated_frame = dict(msg)
+                mutated_frame["params"] = mutated_params
+                try:
+                    self._send_to_server(mutated_frame)
+                finally:
+                    del mutated_frame
+                    del mutated_params
+                    del resolved_args
                 return
 
             self._audit.log(
@@ -2130,6 +2913,7 @@ class StdioEnforcer:
                 tool=tool_name,
                 rule="allow",
                 reason="ok",
+                args_sha256=pre_sub_args_sha256,
             )
             if has_id:
                 with self._state_lock:
@@ -2137,12 +2921,13 @@ class StdioEnforcer:
             self._send_to_server(msg)
             return
 
-        # Gate 5 (resources/read file:// path_jail & http(s):// url_allow_domains inspection)
+        # Gate 5 & 6 (resources/read file:// path_jail, http(s):// url_allow_domains, & taint)
         if method == "resources/read":
             params_raw = msg.get("params")
             uri = params_raw.get("uri") if isinstance(params_raw, dict) else None
+            res_rules = self._merged_arg_rules("resources/read")
             if isinstance(uri, str) and uri.strip().lower().startswith(("http://", "https://")):
-                url_cfg = self._merged_arg_rules("resources/read").get("url_allow_domains")
+                url_cfg = res_rules.get("url_allow_domains")
                 if isinstance(url_cfg, Mapping):
                     allowed_domains = [str(d) for d in (url_cfg.get("allowed_domains") or ())]
                     allow_http_localhost = bool(url_cfg.get("allow_http_localhost", False))
@@ -2177,7 +2962,7 @@ class StdioEnforcer:
                 uri.strip().lower().startswith("file://")
                 or not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", uri)
             ):
-                pj_cfg = self._merged_arg_rules("resources/read").get("path_jail")
+                pj_cfg = res_rules.get("path_jail")
                 allowed_roots = (
                     [str(r) for r in pj_cfg.get("allowed_roots", (".",))]
                     if isinstance(pj_cfg, Mapping)
@@ -2206,6 +2991,20 @@ class StdioEnforcer:
                             )
                         )
                     return
+
+            # Gate 6: Cross-server runtime taint guard for resources/read
+            res_args: Mapping[str, Any] = params_raw if isinstance(params_raw, Mapping) else {}
+            if not self._evaluate_taint_gate(
+                req_id=req_id,
+                has_id=has_id,
+                method="resources/read",
+                tool_name="resources/read",
+                arguments=res_args,
+                cached_ann=None,
+                merged_arg_rules=res_rules,
+            ):
+                return
+
             self._audit.log(
                 event="resource_read",
                 decision="allow",
@@ -2216,6 +3015,303 @@ class StdioEnforcer:
             if has_id:
                 with self._state_lock:
                     self._pending[_id_key(req_id)] = ("resources/read", "")
+            self._send_to_server(msg)
+            return
+
+        # Gate 4, 5, 6, 6B: prompts/get
+        if method == "prompts/get":
+            params_raw = msg.get("params")
+            if not isinstance(params_raw, Mapping) or (
+                params_raw.get("name") is not None and not isinstance(params_raw.get("name"), str)
+            ):
+                reason = "Missing or invalid prompts/get params"
+                self._audit.log(
+                    event="prompt_get",
+                    decision="deny",
+                    method="prompts/get",
+                    rule="invalid_params",
+                    reason=reason,
+                    severity="MEDIUM",
+                )
+                if has_id:
+                    self._send_to_client(
+                        self._deny_response(
+                            req_id, "invalid_params", reason, force_jsonrpc_error=True
+                        )
+                    )
+                return
+
+            prompt_name = str(params_raw.get("name") or "")
+            prompt_args_raw = params_raw.get("arguments")
+            if prompt_args_raw is not None and not isinstance(prompt_args_raw, Mapping):
+                reason = "prompts/get params.arguments must be a JSON object"
+                self._audit.log(
+                    event="prompt_get",
+                    decision="deny",
+                    method="prompts/get",
+                    tool=prompt_name,
+                    rule="invalid_params",
+                    reason=reason,
+                    severity="HIGH",
+                )
+                if has_id:
+                    self._send_to_client(
+                        self._deny_response(
+                            req_id, "invalid_params", reason, force_jsonrpc_error=True
+                        )
+                    )
+                return
+            prompt_args: Mapping[str, Any] = (
+                prompt_args_raw if isinstance(prompt_args_raw, Mapping) else {}
+            )
+            pre_sub_prompt_sha256 = _compute_args_sha256(prompt_args)
+
+            # Gate 4: rate limit
+            if not self._check_rate_limit():
+                reason = f"Rate limit exceeded ({self._max_calls_per_minute} calls/min)"
+                self._audit.log(
+                    event="prompt_get",
+                    decision="deny",
+                    method="prompts/get",
+                    tool=prompt_name,
+                    rule="rate_limit",
+                    reason=reason,
+                    severity="HIGH",
+                    args_sha256=pre_sub_prompt_sha256,
+                )
+                if has_id:
+                    self._send_to_client(
+                        self._deny_response(req_id, "rate_limit", reason, force_jsonrpc_error=True)
+                    )
+                return
+
+            # Gate 5: deep argument validators (prompt_name + prompts/get rules)
+            p_ok, p_rule, p_reason = self._validate_tool_arguments(prompt_name, prompt_args)
+            if (
+                p_ok
+                and prompt_name != "prompts/get"
+                and "prompts/get" in self._server_policy["arg_rules"]
+            ):
+                p_ok, p_rule, p_reason = self._validate_tool_arguments("prompts/get", prompt_args)
+            if not p_ok:
+                self._audit.log(
+                    event="prompt_get",
+                    decision="deny",
+                    method="prompts/get",
+                    tool=prompt_name,
+                    rule=p_rule,
+                    reason=p_reason,
+                    severity="HIGH",
+                    args_sha256=pre_sub_prompt_sha256,
+                )
+                if has_id:
+                    self._send_to_client(
+                        self._deny_response(req_id, p_rule, p_reason, force_jsonrpc_error=True)
+                    )
+                return
+
+            # Gate 6: cross-server runtime taint guard
+            merged_prompt_rules = self._merged_arg_rules("prompts/get")
+            merged_prompt_rules.update(self._merged_arg_rules(prompt_name))
+            if not self._evaluate_taint_gate(
+                req_id=req_id,
+                has_id=has_id,
+                method="prompts/get",
+                tool_name=prompt_name or "prompts/get",
+                arguments=prompt_args,
+                cached_ann=None,
+                merged_arg_rules=merged_prompt_rules,
+                args_sha256=pre_sub_prompt_sha256,
+            ):
+                return
+
+            # Gate 6B: blind secret handle resolution for prompts/get
+            prompt_secret_handles: list[str] = []
+            resolved_prompt_args: Any = None
+            if _contains_secret_handle_marker(prompt_args):
+                extracted_prompt_handles = _extract_secret_handles(prompt_args)
+                if self._vault_broker is None:
+                    if extracted_prompt_handles:
+                        self._audit.log(
+                            event="prompt_get",
+                            decision="deny",
+                            method="prompts/get",
+                            tool=prompt_name,
+                            rule="vault_secret_denied",
+                            reason=OPAQUE_DENY_MESSAGE,
+                            severity="HIGH",
+                            args_sha256=pre_sub_prompt_sha256,
+                            secret_handles=extracted_prompt_handles,
+                        )
+                        if has_id:
+                            self._send_to_client(
+                                self._opaque_vault_deny_response(req_id, force_jsonrpc_error=True)
+                            )
+                        return
+                else:
+                    try:
+                        resolved_prompt_args, prompt_secret_handles = (
+                            self._vault_broker.resolve_call_arguments(
+                                self._server_name,
+                                prompt_name or "prompts/get",
+                                prompt_args,
+                                self._secret_scrubber,
+                            )
+                        )
+                    except (VaultAccessDenied, VaultError):
+                        self._audit.log(
+                            event="prompt_get",
+                            decision="deny",
+                            method="prompts/get",
+                            tool=prompt_name,
+                            rule="vault_secret_denied",
+                            reason=OPAQUE_DENY_MESSAGE,
+                            severity="HIGH",
+                            args_sha256=pre_sub_prompt_sha256,
+                            secret_handles=extracted_prompt_handles,
+                        )
+                        if has_id:
+                            self._send_to_client(
+                                self._opaque_vault_deny_response(req_id, force_jsonrpc_error=True)
+                            )
+                        return
+
+            if prompt_secret_handles:
+                if not isinstance(resolved_prompt_args, Mapping):
+                    post_ok, post_rule, post_reason = (
+                        False,
+                        "invalid_params",
+                        "Resolved arguments must be a JSON object",
+                    )
+                else:
+                    post_ok, post_rule, post_reason = self._validate_tool_arguments(
+                        prompt_name, resolved_prompt_args
+                    )
+                    if (
+                        post_ok
+                        and prompt_name != "prompts/get"
+                        and "prompts/get" in self._server_policy["arg_rules"]
+                    ):
+                        post_ok, post_rule, post_reason = self._validate_tool_arguments(
+                            "prompts/get", resolved_prompt_args
+                        )
+                if not post_ok:
+                    safe_post_reason = self._scrub_text_strict(post_reason)
+                    self._audit.log(
+                        event="prompt_get",
+                        decision="deny",
+                        method="prompts/get",
+                        tool=prompt_name,
+                        rule="vault_post_sub_denied",
+                        reason=(
+                            f"Post-substitution Gate 5 validation failed ({post_rule}): "
+                            f"{safe_post_reason}"
+                        ),
+                        severity="HIGH",
+                        args_sha256=pre_sub_prompt_sha256,
+                        secret_handles=prompt_secret_handles,
+                    )
+                    if has_id:
+                        self._send_to_client(
+                            self._opaque_vault_deny_response(req_id, force_jsonrpc_error=True)
+                        )
+                    del resolved_prompt_args
+                    return
+
+                if self._taint_tracker.mode != "off":
+                    marked = self._taint_tracker.mark_label(
+                        LABEL_SENSITIVE_DATA,
+                        source_server=self._server_name,
+                        source_tool=prompt_name or "prompts/get",
+                        reason="vault_secret_injected",
+                    )
+                    if not marked or self._taint_tracker.corrupt:
+                        corrupt_reason = self._taint_tracker.corrupt_reason or "taint_state_corrupt"
+                        fail_rule = (
+                            "taint_state_io_error"
+                            if corrupt_reason.startswith("taint_state_io_error")
+                            else "taint_state_corrupt"
+                        )
+                        self._audit.log(
+                            event="taint_state_corrupt",
+                            decision="deny" if self._taint_tracker.mode == "enforce" else "warn",
+                            method="prompts/get",
+                            tool=prompt_name,
+                            rule="taint_state_corrupt",
+                            reason=(
+                                "Failed to persist SENSITIVE_DATA taint on vault secret "
+                                f"injection: {corrupt_reason}"
+                            ),
+                            severity="CRITICAL",
+                            args_sha256=pre_sub_prompt_sha256,
+                            secret_handles=prompt_secret_handles,
+                        )
+                        if self._taint_tracker.mode == "enforce":
+                            deny_reason = (
+                                "Denied vault secret injection: unable to persist "
+                                f"SENSITIVE_DATA taint ({corrupt_reason}). "
+                                "Run 'mcpgov taint status' or 'mcpgov taint reset'."
+                            )
+                            self._audit.log(
+                                event="prompt_get",
+                                decision="deny",
+                                method="prompts/get",
+                                tool=prompt_name,
+                                rule=fail_rule,
+                                reason=deny_reason,
+                                severity="CRITICAL",
+                                args_sha256=pre_sub_prompt_sha256,
+                                secret_handles=prompt_secret_handles,
+                            )
+                            if has_id:
+                                self._send_to_client(
+                                    self._deny_response(
+                                        req_id,
+                                        fail_rule,
+                                        deny_reason,
+                                        force_jsonrpc_error=True,
+                                    )
+                                )
+                            del resolved_prompt_args
+                            return
+
+                self._audit.log(
+                    event="prompt_get",
+                    decision="allow",
+                    method="prompts/get",
+                    tool=prompt_name,
+                    rule="allow",
+                    reason="ok",
+                    args_sha256=pre_sub_prompt_sha256,
+                    secret_handles=prompt_secret_handles,
+                )
+                if has_id:
+                    with self._state_lock:
+                        self._pending[_id_key(req_id)] = ("prompts/get", prompt_name)
+                mutated_params = dict(params_raw)
+                mutated_params["arguments"] = resolved_prompt_args
+                mutated_frame = dict(msg)
+                mutated_frame["params"] = mutated_params
+                try:
+                    self._send_to_server(mutated_frame)
+                finally:
+                    del mutated_frame
+                    del mutated_params
+                    del resolved_prompt_args
+                return
+
+            self._audit.log(
+                event="prompt_get",
+                decision="allow",
+                method="prompts/get",
+                tool=prompt_name,
+                rule="allow",
+                reason="ok",
+                args_sha256=pre_sub_prompt_sha256,
+            )
+            if has_id:
+                with self._state_lock:
+                    self._pending[_id_key(req_id)] = ("prompts/get", prompt_name)
             self._send_to_server(msg)
             return
 
@@ -2342,7 +3438,10 @@ class StdioEnforcer:
         if has_id and method is None:
             req_id = msg["id"]
             with self._state_lock:
-                req_info = self._pending.pop(_id_key(req_id), ("", ""))
+                req_info = self._pending.pop(_id_key(req_id), None)
+            if req_info is None:
+                self._redact_and_send_to_client(msg, _solicited_response=False)
+                return
             req_method, req_tool = req_info
 
             # Gate 3: tools/list projection & live SHA-256 verification
@@ -2388,13 +3487,16 @@ class StdioEnforcer:
                                 with self._state_lock:
                                     self._aborted = True
                                 self._terminate_server()
+                                safe_drift_reason = self._scrub_text_strict(reason)
                                 self._send_to_client(
                                     {
                                         "jsonrpc": "2.0",
                                         "id": req_id,
                                         "error": {
                                             "code": -32001,
-                                            "message": f"[mcpgov] Session aborted: {reason}",
+                                            "message": (
+                                                f"[mcpgov] Session aborted: {safe_drift_reason}"
+                                            ),
                                         },
                                     }
                                 )
@@ -2425,11 +3527,15 @@ class StdioEnforcer:
                 out_result = dict(msg["result"])
                 out_result["tools"] = filtered_tools
                 out_msg["result"] = out_result
-                self._redact_and_send_to_client(out_msg, method="tools/list")
+                self._redact_and_send_to_client(
+                    out_msg, method="tools/list", _solicited_response=True
+                )
                 return
 
             # Gate 8: Outbound secret redaction on ALL server responses (result & error)
-            self._redact_and_send_to_client(msg, method=req_method, tool=req_tool)
+            self._redact_and_send_to_client(
+                msg, method=req_method, tool=req_tool, _solicited_response=True
+            )
             return
 
         # Gate 8: Outbound secret redaction on ALL other server->client notifications/messages
@@ -2443,62 +3549,19 @@ class StdioEnforcer:
 
     def _client_reader_loop(self) -> None:
         limit = self._max_frame_bytes
-        while not self._aborted:
-            raw = self._client_in.readline(limit + 1)
-            if not raw:
-                break
-            if len(raw) > limit and not raw.endswith(b"\n"):
-                self._drain_oversized_line(self._client_in)
-            if len(raw) > limit:
-                self._audit.log(
-                    event="frame_error",
-                    decision="deny",
-                    rule="max_frame_bytes",
-                    reason=f"Client frame exceeded {limit} bytes",
-                    severity="HIGH",
-                )
-                self._send_to_client(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {
-                            "code": -32600,
-                            "message": f"[mcpgov] Frame exceeds max_frame_bytes ({limit})",
-                        },
-                    }
-                )
-                continue
-
-            stripped = raw.strip()
-            if not stripped:
-                continue
-
-            try:
-                parsed = json.loads(stripped.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                self._audit.log(
-                    event="frame_error",
-                    decision="deny",
-                    rule="parse_error",
-                    reason=f"Invalid JSON from client: {exc}",
-                    severity="MEDIUM",
-                )
-                self._send_to_client(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {"code": -32700, "message": "[mcpgov] Parse error"},
-                    }
-                )
-                continue
-
-            if isinstance(parsed, list):
-                if not self._defaults["allow_jsonrpc_batches"]:
+        try:
+            while not self._aborted:
+                raw = self._client_in.readline(limit + 1)
+                if not raw:
+                    break
+                if len(raw) > limit and not raw.endswith(b"\n"):
+                    self._drain_oversized_line(self._client_in)
+                if len(raw) > limit:
                     self._audit.log(
                         event="frame_error",
                         decision="deny",
-                        rule="jsonrpc_batch",
-                        reason="JSON-RPC batch requests are disabled by policy",
+                        rule="max_frame_bytes",
+                        reason=f"Client frame exceeded {limit} bytes",
                         severity="HIGH",
                     )
                     self._send_to_client(
@@ -2507,35 +3570,80 @@ class StdioEnforcer:
                             "id": None,
                             "error": {
                                 "code": -32600,
-                                "message": "[mcpgov] JSON-RPC batch requests are disabled",
+                                "message": f"[mcpgov] Frame exceeds max_frame_bytes ({limit})",
                             },
                         }
                     )
                     continue
-                for item in parsed:
-                    if isinstance(item, dict):
-                        self._handle_client_message(item)
-                continue
 
-            if not isinstance(parsed, dict):
-                self._send_to_client(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {"code": -32600, "message": "[mcpgov] Invalid Request"},
-                    }
-                )
-                continue
+                stripped = raw.strip()
+                if not stripped:
+                    continue
 
-            self._handle_client_message(parsed)
+                try:
+                    parsed = json.loads(stripped.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    self._audit.log(
+                        event="frame_error",
+                        decision="deny",
+                        rule="parse_error",
+                        reason=f"Invalid JSON from client: {exc}",
+                        severity="MEDIUM",
+                    )
+                    self._send_to_client(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": "[mcpgov] Parse error"},
+                        }
+                    )
+                    continue
 
-        # Client EOF -> close server stdin cleanly
-        proc = self._proc
-        if proc is not None and proc.stdin is not None:
-            with self._server_in_lock:
-                if not proc.stdin.closed:
-                    with contextlib.suppress(OSError):
-                        proc.stdin.close()
+                if isinstance(parsed, list):
+                    if not self._defaults["allow_jsonrpc_batches"]:
+                        self._audit.log(
+                            event="frame_error",
+                            decision="deny",
+                            rule="jsonrpc_batch",
+                            reason="JSON-RPC batch requests are disabled by policy",
+                            severity="HIGH",
+                        )
+                        self._send_to_client(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {
+                                    "code": -32600,
+                                    "message": "[mcpgov] JSON-RPC batch requests are disabled",
+                                },
+                            }
+                        )
+                        continue
+                    for item in parsed:
+                        if isinstance(item, dict):
+                            self._handle_client_message(item)
+                    continue
+
+                if not isinstance(parsed, dict):
+                    self._send_to_client(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32600, "message": "[mcpgov] Invalid Request"},
+                        }
+                    )
+                    continue
+
+                self._handle_client_message(parsed)
+        finally:
+            # Client EOF or unexpected error -> always close server stdin cleanly
+            # so the child process exits and `server_thread.join()` cannot deadlock.
+            proc = self._proc
+            if proc is not None and proc.stdin is not None:
+                with self._server_in_lock:
+                    if not proc.stdin.closed:
+                        with contextlib.suppress(OSError):
+                            proc.stdin.close()
 
     def _server_reader_loop(self) -> None:
         proc = self._proc
@@ -2565,30 +3673,45 @@ class StdioEnforcer:
             try:
                 parsed = json.loads(stripped.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
-                # Non-JSON noise from misbehaving server -> redact & divert to stderr, never crash.
-                out_raw = raw
+                # Non-JSON noise from misbehaving server -> scrub & divert to stderr, never crash.
+                decoded_line = raw.decode("utf-8", errors="replace")
+                scrubbed_line, vault_matched = self._secret_scrubber.scrub_text(decoded_line)
+                regex_kinds: list[str] = []
                 if self._defaults["redact_output_secrets"]:
-                    decoded_line = raw.decode("utf-8", errors="replace")
-                    redacted_line, kinds = redact_secrets_in_text(decoded_line)
-                    if kinds:
-                        out_raw = redacted_line.encode("utf-8")
-                        unique_kinds = sorted(set(kinds))
-                        self._audit.log(
-                            event="secret_redacted",
-                            decision="redact",
-                            rule="redact_output_secrets",
-                            reason=(
-                                "Redacted secrets in non-JSON server stdout: "
-                                f"{', '.join(unique_kinds)}"
-                            ),
-                            severity="HIGH",
-                        )
-                if self._stderr_out is not None:
-                    try:
-                        self._stderr_out.write(b"[mcpgov:server-stdout] " + out_raw)
-                        self._stderr_out.flush()
-                    except OSError:
-                        pass
+                    scrubbed_line, regex_kinds = redact_secrets_in_text(scrubbed_line)
+
+                out_raw = scrubbed_line.encode("utf-8") if (vault_matched or regex_kinds) else raw
+                if vault_matched or regex_kinds:
+                    reason_parts: list[str] = []
+                    secret_handles: list[str] | None = None
+                    if vault_matched:
+                        unique_vault = sorted(set(vault_matched))
+                        secret_handles = [f"mcpgov://secret/{name}" for name in unique_vault]
+                        reason_parts.append(f"vault secrets ({', '.join(unique_vault)})")
+                    if regex_kinds:
+                        unique_kinds = sorted(set(regex_kinds))
+                        reason_parts.append(f"patterns ({', '.join(unique_kinds)})")
+                    self._audit.log(
+                        event="secret_redacted",
+                        decision="redact",
+                        rule=(
+                            "vault_secret_scrubbed"
+                            if vault_matched and not regex_kinds
+                            else "redact_output_secrets"
+                        ),
+                        reason=(
+                            f"Redacted secrets in non-JSON server stdout: {'; '.join(reason_parts)}"
+                        ),
+                        severity="HIGH",
+                        secret_handles=secret_handles,
+                    )
+                    self._taint_tracker.mark_label(
+                        LABEL_SENSITIVE_DATA,
+                        source_server=self._server_name,
+                        source_tool="non_json_stdout",
+                        reason="output_secret_redacted",
+                    )
+                self._write_stderr_bytes(b"[mcpgov:server-stdout] " + out_raw)
                 self._audit.log(
                     event="non_json_stdout",
                     decision="info",
@@ -2599,6 +3722,53 @@ class StdioEnforcer:
 
             if isinstance(parsed, dict):
                 self._handle_server_message(parsed)
+
+    def _server_stderr_loop(self, stream: IO[bytes]) -> None:
+        """Read child stderr line-by-line, scrub secrets, audit/taint, and forward."""
+        chunk_limit = max(1, min(self._max_frame_bytes, 65_536))
+        while True:
+            try:
+                raw = stream.readline(chunk_limit)
+            except (OSError, ValueError):
+                break
+            if not raw:
+                break
+            decoded_line = raw.decode("utf-8", errors="replace")
+            scrubbed_line, vault_matched = self._secret_scrubber.scrub_text(decoded_line)
+            regex_kinds: list[str] = []
+            if self._defaults["redact_output_secrets"]:
+                scrubbed_line, regex_kinds = redact_secrets_in_text(scrubbed_line)
+
+            out_raw = scrubbed_line.encode("utf-8") if (vault_matched or regex_kinds) else raw
+            if vault_matched or regex_kinds:
+                reason_parts: list[str] = []
+                secret_handles: list[str] | None = None
+                if vault_matched:
+                    unique_vault = sorted(set(vault_matched))
+                    secret_handles = [f"mcpgov://secret/{name}" for name in unique_vault]
+                    reason_parts.append(f"vault secrets ({', '.join(unique_vault)})")
+                if regex_kinds:
+                    unique_kinds = sorted(set(regex_kinds))
+                    reason_parts.append(f"patterns ({', '.join(unique_kinds)})")
+                self._audit.log(
+                    event="secret_redacted",
+                    decision="redact",
+                    rule=(
+                        "vault_secret_scrubbed"
+                        if vault_matched and not regex_kinds
+                        else "redact_output_secrets"
+                    ),
+                    reason=f"Redacted secrets in server stderr: {'; '.join(reason_parts)}",
+                    severity="HIGH",
+                    secret_handles=secret_handles,
+                )
+                self._taint_tracker.mark_label(
+                    LABEL_SENSITIVE_DATA,
+                    source_server=self._server_name,
+                    source_tool="server_stderr",
+                    reason="output_secret_redacted",
+                )
+            self._write_stderr_bytes(out_raw)
 
     def _terminate_server(self) -> None:
         proc = self._proc
@@ -2614,17 +3784,87 @@ class StdioEnforcer:
 
     def run(self) -> int:
         """Spawn the scrubbed server process and proxy until EOF or session abort."""
-        env = scrub_env(self._server_policy["allow_env"])
-        resolved_cmd = self._resolve_command(env)
-        self._proc = subprocess.Popen(
-            resolved_cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=sys.stderr,
-            env=env,
-            cwd=str(self._workspace_root),
-            shell=False,
-        )
+        child_env = scrub_env(self._server_policy["allow_env"])
+        # Never forward vault master unlock credentials into any child MCP server process.
+        for k in list(child_env.keys()):
+            if k.upper() in {"MCPGOV_VAULT_KEY", "MCPGOV_VAULT_PASSPHRASE"}:
+                del child_env[k]
+
+        # Gate 1: Spawn-time blind env_secrets injection into child_env ONLY (never os.environ)
+        env_secrets: dict[str, str] = self._server_policy.get("env_secrets") or {}
+        if env_secrets:
+            handle_names = sorted(
+                {
+                    v
+                    for v in env_secrets.values()
+                    if isinstance(v, str) and SECRET_HANDLE_RE.fullmatch(v)
+                }
+            )
+            if self._vault_broker is None:
+                err_msg = (
+                    f"[mcpgov] Aborting spawn for server {self._server_name!r}: "
+                    f"{OPAQUE_DENY_MESSAGE}\n"
+                )
+                self._audit.log(
+                    event="env_secrets",
+                    decision="deny",
+                    rule="vault_env_denied",
+                    reason=OPAQUE_DENY_MESSAGE,
+                    severity="CRITICAL",
+                    secret_handles=handle_names,
+                )
+                self._audit.close()
+                if self._stderr_out is not None:
+                    with contextlib.suppress(OSError):
+                        self._stderr_out.write(err_msg.encode("utf-8"))
+                        self._stderr_out.flush()
+                return 2
+            try:
+                resolved_env_secrets = self._vault_broker.resolve_env_secrets(
+                    self._server_name, env_secrets, self._secret_scrubber
+                )
+            except (VaultAccessDenied, VaultError):
+                err_msg = (
+                    f"[mcpgov] Aborting spawn for server {self._server_name!r}: "
+                    f"{OPAQUE_DENY_MESSAGE}\n"
+                )
+                self._audit.log(
+                    event="env_secrets",
+                    decision="deny",
+                    rule="vault_env_denied",
+                    reason=OPAQUE_DENY_MESSAGE,
+                    severity="CRITICAL",
+                    secret_handles=handle_names,
+                )
+                self._audit.close()
+                if self._stderr_out is not None:
+                    with contextlib.suppress(OSError):
+                        self._stderr_out.write(err_msg.encode("utf-8"))
+                        self._stderr_out.flush()
+                return 2
+            child_env.update(resolved_env_secrets)
+            del resolved_env_secrets
+            self._audit.log(
+                event="env_secrets",
+                decision="allow",
+                rule="vault_env_inject",
+                reason=f"Injected {len(env_secrets)} blind env secret(s) into child process",
+                secret_handles=handle_names,
+            )
+
+        resolved_cmd = self._resolve_command(child_env)
+        try:
+            self._proc = subprocess.Popen(
+                resolved_cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=child_env,
+                cwd=str(self._workspace_root),
+                shell=False,
+            )
+        finally:
+            del child_env
 
         client_thread = threading.Thread(
             target=self._client_reader_loop, name="mcpgov-client-in", daemon=True
@@ -2632,14 +3872,28 @@ class StdioEnforcer:
         server_thread = threading.Thread(
             target=self._server_reader_loop, name="mcpgov-server-out", daemon=True
         )
+        stderr_thread: threading.Thread | None = None
+        if self._proc.stderr is not None:
+            stderr_thread = threading.Thread(
+                target=self._server_stderr_loop,
+                args=(self._proc.stderr,),
+                name="mcpgov-server-err",
+                daemon=True,
+            )
         client_thread.start()
         server_thread.start()
+        if stderr_thread is not None:
+            stderr_thread.start()
 
         try:
             server_thread.join()
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=2.0)
             client_thread.join(timeout=2.0)
         finally:
             self._terminate_server()
+            if stderr_thread is not None and stderr_thread.is_alive():
+                stderr_thread.join(timeout=1.0)
             self._audit.close()
 
         if self._aborted:
@@ -2654,6 +3908,11 @@ def run_wrap(
     command: Sequence[str],
     lockfile_path: Path | None = None,
     workspace_root: Path | None = None,
+    vault_path: Path | None = None,
+    vault_env_key: str | None = None,
+    vault_passphrase: str | None = None,
+    vault_key_dir: Path | None = None,
+    taint_state_path: Path | None = None,
 ) -> int:
     """CLI entrypoint for `mcpgov wrap`."""
     policy = load_policy_dict(policy_path)
@@ -2664,5 +3923,10 @@ def run_wrap(
         workspace_root=workspace_root,
         lockfile_path=lockfile_path,
         policy_base_dir=policy_path.resolve().parent,
+        vault_path=vault_path,
+        vault_env_key=vault_env_key,
+        vault_passphrase=vault_passphrase,
+        vault_key_dir=vault_key_dir,
+        taint_state_path=taint_state_path,
     )
     return enforcer.run()

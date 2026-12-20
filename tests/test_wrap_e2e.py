@@ -1401,3 +1401,42 @@ def test_p0_6_read_only_needs_reverify_without_lockfile(tmp_path: Path) -> None:
         sess.rpc("tools/list")
         ok_again = sess.call_tool("echo_env")
         assert ok_again["result"]["isError"] is False
+
+
+def test_redteam_b_p1_5_client_reader_loop_closes_stdin_on_unexpected_exception(
+    tmp_path: Path,
+) -> None:
+    import io
+
+    client_in = io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
+    client_out = io.BytesIO()
+    enforcer = StdioEnforcer(
+        {
+            "schema_version": "0.2.0",
+            "workspace_root": ".",
+            "lockfile": None,
+            "audit_log": None,
+            "servers": {"mock": {"read_only": True, "allow_tools": ["*"]}},
+        },
+        "mock",
+        [sys.executable],
+        workspace_root=tmp_path,
+        client_in=client_in,
+        client_out=client_out,
+    )
+
+    fake_stdin = io.BytesIO()
+
+    class _FakeProc:
+        stdin = fake_stdin
+
+    enforcer._proc = _FakeProc()  # type: ignore[assignment]
+
+    def _boom(_msg: dict[str, Any]) -> None:
+        raise RuntimeError("simulated unexpected client handler crash")
+
+    enforcer._handle_client_message = _boom  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError, match="simulated unexpected client handler crash"):
+        enforcer._client_reader_loop()
+    assert fake_stdin.closed is True

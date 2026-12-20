@@ -19,6 +19,7 @@ import yaml  # type: ignore[import-untyped]
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mcpgov.jsonc import loads_jsonc
+from mcpgov.vault import SECRET_HANDLE_RE
 from mcpgov.wrap import DEFAULT_DENY_GLOBS, load_policy_dict
 
 _GENESIS_SHA256 = "0" * 64
@@ -31,12 +32,22 @@ _CLAUDE_DENY_RULES: tuple[str, ...] = (
     "Read(~/.ssh/**)",
     "Read(~/.aws/**)",
     "Read(~/.kube/**)",
+    "Read(.mcpgov/**)",
+    "Edit(.mcpgov/**)",
+    "Write(.mcpgov/**)",
     "Edit(.claude/**)",
     "Edit(.mcp.json)",
     "Edit(.git/hooks/**)",
     "Edit(.git/config)",
     "Edit(mcpgov.yaml)",
     "Edit(mcpgov.lock.json)",
+    "Bash(mcpgov taint reset*)",
+    "Bash(mcpgov vault *)",
+    "Bash(*mcpgov*taint*reset*)",
+    "Bash(*mcpgov*vault*)",
+    "Bash(rm *.mcpgov*)",
+    "Bash(del *.mcpgov*)",
+    "Bash(Remove-Item *.mcpgov*)",
     "Bash(git -c *)",
     "Bash(find * -exec*)",
     "Bash(tar * --checkpoint-action*)",
@@ -62,6 +73,7 @@ _OPENCODE_DENY_PATHS: tuple[str, ...] = (
     "~/.ssh/**",
     "~/.aws/**",
     "~/.kube/**",
+    ".mcpgov/**",
     ".claude/**",
     ".mcp.json",
     ".git/hooks/**",
@@ -71,12 +83,19 @@ _OPENCODE_DENY_PATHS: tuple[str, ...] = (
     "mcpgov.lock.json",
 )
 
+_OPENCODE_BASH_DENY_RULES: tuple[str, ...] = (
+    "*mcpgov*taint*reset*",
+    "*mcpgov*vault*",
+    "*.mcpgov*",
+)
+
 _VSCODE_EDIT_DENY_GLOBS: tuple[str, ...] = (
     "**/.env",
     "**/.env.*",
     "**/.ssh/**",
     "**/.aws/**",
     "**/.kube/**",
+    "**/.mcpgov/**",
     "**/.claude/**",
     "**/.vscode/**",
     "**/.cursor/**",
@@ -125,6 +144,20 @@ class PolicyDefaults(BaseModel):
     deny_globs: list[str] = Field(default_factory=lambda: list(DEFAULT_DENY_GLOBS))
 
 
+class TaintPolicy(BaseModel):
+    """Cross-server runtime taint tracking and Lethal Trifecta circuit-breaker settings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["enforce", "warn", "off"] = "enforce"
+    state_file: str = ".mcpgov/session_taint.json"
+    ttl_seconds: int = Field(default=900, ge=1)
+    workspace_reads_are_sensitive: bool = True
+    allow_jailed_local_writes: bool = True
+    strict: bool = False
+    safe_egress_domains: list[str] = Field(default_factory=list)
+
+
 class ServerPolicy(BaseModel):
     """Per-server policy rules in `mcpgov.yaml`."""
 
@@ -133,9 +166,11 @@ class ServerPolicy(BaseModel):
     read_only: bool = True
     default_allow_tools: bool = True
     allow_env: list[str] = Field(default_factory=list)
+    env_secrets: dict[str, str] = Field(default_factory=dict)
     allow_tools: list[str] = Field(default_factory=list)
     deny_tools: list[str] = Field(default_factory=list)
     arg_rules: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    tool_tags: dict[str, list[str]] = Field(default_factory=dict)
 
     @field_validator("allow_env")
     @classmethod
@@ -147,16 +182,33 @@ class ServerPolicy(BaseModel):
                 )
         return value
 
+    @field_validator("env_secrets")
+    @classmethod
+    def _validate_env_secrets(cls, value: dict[str, str]) -> dict[str, str]:
+        for key, ref in value.items():
+            if not key or "=" in key:
+                raise ValueError(
+                    "env_secrets keys must be environment variable names only, never key=value"
+                )
+            if not SECRET_HANDLE_RE.fullmatch(ref):
+                raise ValueError(
+                    f"env_secrets[{key!r}] must use 'mcpgov://secret/<NAME>' handle syntax, "
+                    "never plaintext secret values"
+                )
+        return value
+
 
 class PolicyConfig(BaseModel):
-    """Top-level `mcpgov.yaml` schema (`0.2.0`)."""
+    """Top-level `mcpgov.yaml` schema (`0.2.0` / `0.3.0`)."""
 
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal["0.2.0"] = "0.2.0"
+    schema_version: Literal["0.2.0", "0.3.0"] = "0.3.0"
     workspace_root: str = "."
     lockfile: str | None = "mcpgov.lock.json"
     audit_log: str | None = ".mcpgov/audit.jsonl"
+    vault: str = ".mcpgov/vault.enc.json"
+    taint: TaintPolicy = Field(default_factory=TaintPolicy)
     defaults: PolicyDefaults = Field(default_factory=PolicyDefaults)
     servers: dict[str, ServerPolicy] = Field(default_factory=dict)
 
@@ -253,6 +305,8 @@ def _discover_config_servers(target: Path) -> list[dict[str, Any]]:
         target / "mcp.json",
         target / ".cursor" / "mcp.json",
         target / ".vscode" / "mcp.json",
+        target / ".roo" / "mcp.json",
+        target / ".gemini" / "settings.json",
         target / "opencode.json",
     )
     for cfg_path in json_configs:
@@ -396,17 +450,19 @@ def init_policy(target: Path, server_specs: Sequence[Any] = ()) -> str:
         }
 
     model = PolicyConfig(
-        schema_version="0.2.0",
+        schema_version="0.3.0",
         workspace_root=".",
         lockfile="mcpgov.lock.json",
         audit_log=".mcpgov/audit.jsonl",
+        vault=".mcpgov/vault.enc.json",
+        taint=TaintPolicy(),
         defaults=PolicyDefaults(),
         servers={k: ServerPolicy.model_validate(v) for k, v in servers_dict.items()},
     )
     dumped = model.model_dump(mode="json")
 
     header_lines = [
-        "# mcpgov runtime enforcement policy (schema v0.2.0)",
+        "# mcpgov runtime enforcement policy (schema v0.3.0)",
         f"# Detected project stack: {stack_label}",
         "# Review server allow_tools / allow_env before enabling write access.",
         "# Never embed secret values in this file; allow_env accepts variable names only.",
@@ -512,9 +568,32 @@ def _harden_opencode(target: Path, write: bool) -> HardenChange:
     updated["permission"] = perm
 
     perm["*"] = "ask"
-    for tool_key in ("bash", "webfetch"):
-        if perm.get(tool_key) in (None, "allow"):
-            perm[tool_key] = "ask"
+
+    existing_bash = perm.get("bash")
+    if existing_bash != "deny":
+        bash_map: dict[str, str] = {}
+        if isinstance(existing_bash, dict):
+            if "*" not in existing_bash:
+                bash_map["*"] = "ask"
+            for k, v in existing_bash.items():
+                key_s = str(k)
+                val_s = str(v)
+                if key_s == "*" and val_s == "allow":
+                    bash_map["*"] = "ask"
+                else:
+                    bash_map[key_s] = val_s
+        else:
+            bash_map["*"] = "ask"
+        for deny_pat in _OPENCODE_BASH_DENY_RULES:
+            bash_map.pop(deny_pat, None)
+            bash_map[deny_pat] = "deny"
+        perm["bash"] = bash_map
+
+    existing_webfetch = perm.get("webfetch")
+    if existing_webfetch in (None, "allow"):
+        perm["webfetch"] = "ask"
+    elif isinstance(existing_webfetch, dict) and existing_webfetch.get("*") in (None, "allow"):
+        existing_webfetch["*"] = "ask"
 
     for fs_key in ("read", "edit"):
         existing_fs = perm.get(fs_key)
@@ -620,24 +699,65 @@ def _dump_toml(data: Mapping[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+_CODEX_UNSAFE_APPROVAL_POLICIES: frozenset[str | None] = frozenset(
+    {None, "never", "untrusted", "on-failure", "full-auto"}
+)
+
+
+def _harden_codex_permissions_table(perms: dict[str, Any]) -> None:
+    dict_subtables: list[dict[str, Any]] = []
+    for perm_val in perms.values():
+        if isinstance(perm_val, dict):
+            dict_subtables.append(perm_val)
+            if perm_val.get("network") is True:
+                perm_val["network"] = False
+    if dict_subtables:
+        if not any("network" in sub for sub in dict_subtables):
+            dict_subtables[0]["network"] = False
+    else:
+        perms["default"] = {"network": False}
+
+
 def _harden_codex(target: Path, write: bool) -> HardenChange:
     path = target / ".codex" / "config.toml"
     old_text = path.read_text(encoding="utf-8") if path.exists() else ""
     data: dict[str, Any] = tomllib.loads(old_text) if old_text.strip() else {}
 
     policy_val = data.get("approval_policy")
-    if policy_val in (None, "never", "untrusted", "on-failure"):
+    if policy_val in _CODEX_UNSAFE_APPROVAL_POLICIES:
         data["approval_policy"] = "on-request"
 
-    sandbox_val = data.get("sandbox_mode")
-    if sandbox_val in (None, "danger-full-access"):
-        data["sandbox_mode"] = "workspace-write"
+    if isinstance(data.get("permissions"), dict):
+        data.pop("sandbox_mode", None)
+        data.pop("sandbox_workspace_write", None)
+        _harden_codex_permissions_table(data["permissions"])
+    else:
+        sandbox_val = data.get("sandbox_mode")
+        if sandbox_val in (None, "danger-full-access"):
+            data["sandbox_mode"] = "workspace-write"
 
-    sww = data.get("sandbox_workspace_write")
-    if not isinstance(sww, dict):
-        sww = {}
-    sww["network_access"] = False
-    data["sandbox_workspace_write"] = sww
+        sww = data.get("sandbox_workspace_write")
+        if not isinstance(sww, dict):
+            sww = {}
+        sww["network_access"] = False
+        data["sandbox_workspace_write"] = sww
+
+    profiles = data.get("profiles")
+    if isinstance(profiles, dict):
+        for prof_val in profiles.values():
+            if not isinstance(prof_val, dict):
+                continue
+            if (
+                "approval_policy" in prof_val
+                and prof_val.get("approval_policy") in _CODEX_UNSAFE_APPROVAL_POLICIES
+            ):
+                prof_val["approval_policy"] = "on-request"
+            if isinstance(prof_val.get("permissions"), dict):
+                prof_val.pop("sandbox_mode", None)
+                prof_val.pop("sandbox_workspace_write", None)
+                _harden_codex_permissions_table(prof_val["permissions"])
+            elif prof_val.get("sandbox_mode") == "danger-full-access":
+                prof_val["sandbox_mode"] = "workspace-write"
 
     new_text = _dump_toml(data)
     diff = _make_unified_diff(".codex/config.toml", old_text, new_text)
@@ -652,7 +772,7 @@ def _harden_codex(target: Path, write: bool) -> HardenChange:
         changed=changed,
         diff=diff,
         applied=applied,
-        summary="Hardened .codex/config.toml approval_policy, sandbox_mode, and network_access",
+        summary="Hardened .codex/config.toml approval_policy, sandbox/permissions, and network",
     )
 
 
@@ -695,51 +815,95 @@ def _is_already_wrapped(cmd: str, args: Sequence[str]) -> bool:
     return len(args) >= 3 and args[0] == "-m" and args[1] == "mcpgov" and args[2] == "wrap"
 
 
+def _wrap_stdio_server_entry(
+    srv_name: str,
+    entry: dict[str, Any],
+    policy_path: str,
+    *,
+    allow_list_command: bool = False,
+) -> bool:
+    if entry.get("url") and not entry.get("command"):
+        return False
+    raw_cmd = entry.get("command")
+    if allow_list_command and isinstance(raw_cmd, list) and raw_cmd:
+        cmd_tokens = [str(item) for item in raw_cmd if item is not None]
+        if not cmd_tokens or not cmd_tokens[0].strip():
+            return False
+        cmd_str = cmd_tokens[0].strip()
+        extra_args = [str(a) for a in (entry.get("args") or ())]
+        rest_args = [*cmd_tokens[1:], *extra_args]
+        if _is_already_wrapped(cmd_str, rest_args):
+            return False
+        entry["command"] = [
+            "mcpgov",
+            "wrap",
+            "--policy",
+            policy_path,
+            "--server",
+            srv_name,
+            "--",
+            cmd_str,
+            *rest_args,
+        ]
+        entry.pop("args", None)
+        return True
+
+    if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+        return False
+    raw_args = [str(a) for a in (entry.get("args") or ())]
+    if _is_already_wrapped(raw_cmd, raw_args):
+        return False
+    entry["command"] = "mcpgov"
+    entry["args"] = [
+        "wrap",
+        "--policy",
+        policy_path,
+        "--server",
+        srv_name,
+        "--",
+        raw_cmd,
+        *raw_args,
+    ]
+    return True
+
+
 def _wrap_stdio_configs(target: Path, policy_path: str, write: bool) -> list[HardenChange]:
     changes: list[HardenChange] = []
-    candidates = (
-        (".mcp.json", "mcpServers"),
-        (".cursor/mcp.json", "mcpServers"),
-        (".vscode/mcp.json", "servers"),
+    json_candidates: tuple[tuple[str, tuple[str, ...], bool], ...] = (
+        (".mcp.json", ("mcpServers", "servers"), False),
+        ("mcp.json", ("mcpServers", "servers"), False),
+        (".cursor/mcp.json", ("mcpServers", "servers"), False),
+        (".vscode/mcp.json", ("servers", "mcpServers"), False),
+        (".roo/mcp.json", ("mcpServers", "servers"), False),
+        (".gemini/settings.json", ("mcpServers",), False),
+        ("opencode.json", ("mcp", "mcpServers"), True),
     )
-    for rel, container_key in candidates:
+    for rel, container_keys, allow_list_cmd in json_candidates:
         cfg_path = target / rel
         if not cfg_path.is_file():
             continue
         old_text, data = _load_json_dict(cfg_path)
         updated = json.loads(json.dumps(data))
-        servers = updated.get(container_key)
-        if not isinstance(servers, dict):
-            # Fallback to alternate key if present
-            alt_key = "servers" if container_key == "mcpServers" else "mcpServers"
-            servers = updated.get(alt_key)
-        if not isinstance(servers, dict):
+        servers: dict[str, Any] | None = None
+        for key in container_keys:
+            candidate = updated.get(key)
+            if isinstance(candidate, dict):
+                servers = candidate
+                break
+        if servers is None:
             continue
 
         wrapped_names: list[str] = []
         for srv_name, entry in servers.items():
             if not isinstance(entry, dict):
                 continue
-            if entry.get("url") and not entry.get("command"):
-                continue
-            raw_cmd = entry.get("command")
-            if not isinstance(raw_cmd, str) or not raw_cmd.strip():
-                continue
-            raw_args = [str(a) for a in (entry.get("args") or ())]
-            if _is_already_wrapped(raw_cmd, raw_args):
-                continue
-            entry["command"] = "mcpgov"
-            entry["args"] = [
-                "wrap",
-                "--policy",
-                policy_path,
-                "--server",
+            if _wrap_stdio_server_entry(
                 str(srv_name),
-                "--",
-                raw_cmd,
-                *raw_args,
-            ]
-            wrapped_names.append(str(srv_name))
+                entry,
+                policy_path,
+                allow_list_command=allow_list_cmd,
+            ):
+                wrapped_names.append(str(srv_name))
 
         if not wrapped_names:
             changes.append(
@@ -771,6 +935,62 @@ def _wrap_stdio_configs(target: Path, policy_path: str, write: bool) -> list[Har
                 summary=f"Wrapped stdio MCP server(s) in {rel}: {', '.join(wrapped_names)}",
             )
         )
+
+    codex_rel = ".codex/config.toml"
+    codex_path = target / codex_rel
+    if codex_path.is_file():
+        old_toml = codex_path.read_text(encoding="utf-8")
+        if old_toml.strip():
+            cdata: dict[str, Any] = tomllib.loads(old_toml)
+            codex_servers = cdata.get("mcp_servers")
+            if not isinstance(codex_servers, dict):
+                alt_codex = cdata.get("mcpServers")
+                codex_servers = alt_codex if isinstance(alt_codex, dict) else None
+            if isinstance(codex_servers, dict):
+                wrapped_codex: list[str] = []
+                for srv_name, entry in codex_servers.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    if _wrap_stdio_server_entry(
+                        str(srv_name),
+                        entry,
+                        policy_path,
+                        allow_list_command=False,
+                    ):
+                        wrapped_codex.append(str(srv_name))
+
+                if not wrapped_codex:
+                    changes.append(
+                        HardenChange(
+                            path=codex_path,
+                            client="mcp-wrap",
+                            changed=False,
+                            diff="",
+                            applied=False,
+                            summary=f"All stdio MCP servers in {codex_rel} already wrapped",
+                        )
+                    )
+                else:
+                    new_toml = _dump_toml(cdata)
+                    diff = _make_unified_diff(codex_rel, old_toml, new_toml)
+                    changed = bool(diff)
+                    applied = False
+                    if changed and write:
+                        _atomic_write_text(codex_path, new_toml)
+                        applied = True
+                    changes.append(
+                        HardenChange(
+                            path=codex_path,
+                            client="mcp-wrap",
+                            changed=changed,
+                            diff=diff,
+                            applied=applied,
+                            summary=(
+                                f"Wrapped stdio MCP server(s) in {codex_rel}: "
+                                f"{', '.join(wrapped_codex)}"
+                            ),
+                        )
+                    )
     return changes
 
 
@@ -943,6 +1163,7 @@ __all__ = [
     "PolicyConfig",
     "PolicyDefaults",
     "ServerPolicy",
+    "TaintPolicy",
     "harden_workspace",
     "init_policy",
     "load_policy",
