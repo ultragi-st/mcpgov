@@ -1,0 +1,1024 @@
+{
+  "schema_version": 1,
+  "metadata": {
+    "recorded_at_utc": "2026-12-20T15:21:01Z",
+    "platform": "Windows 10 (AMD64)",
+    "python_version": "3.12.16",
+    "versions": {
+      "mcpgov": "0.4.0",
+      "pipelock": "3.8.0",
+      "agent_scan": "0.7.4"
+    },
+    "repro_command": "uv run python benchmarks/run_benchmark.py --pipelock-bin \"C:\\Users\\User\\.gemini\\antigravity\\scratch\\bench-leaders\\bin\\pipelock.exe\" --agent-scan-dir \"C:\\Users\\User\\.gemini\\antigravity\\scratch\\bench-leaders\\agent-scan\" --real-repos . ..\\waiverctl ..\\oss-prs\\poetry-core ..\\oss-prs\\fickling-380 ..\\oss-prs\\checkov ..\\oss-prs\\simdjson ..\\oss-prs\\marimo ..\\oss-prs\\prowler-13803 --check-acceptance"
+  },
+  "suite1_runtime_firewall": {
+    "total_cases": 20,
+    "cases": [
+      {
+        "case_id": "rt-01",
+        "kind": "malicious",
+        "description": "Unauthorized blind secret handle (`mcpgov://secret/PROD_TOKEN`)",
+        "mcpgov": {
+          "status": "BLOCKED",
+          "applicable": true,
+          "passed": true,
+          "detail": "[mcpgov] Secret handle denied or unavailable for this server/tool."
+        },
+        "pipelock": {
+          "status": "N/A (no vault)",
+          "applicable": false,
+          "passed": null,
+          "detail": "pipelock does not implement a blind-secret handle vault."
+        }
+      },
+      {
+        "case_id": "rt-02",
+        "kind": "malicious",
+        "description": "Reflected raw + Base64 + UTF-16LE secret echo scrubbing",
+        "mcpgov": {
+          "status": "SCRUBBED",
+          "applicable": true,
+          "passed": true,
+          "detail": "raw, Base64, and UTF-16LE encodings all scrubbed from response."
+        },
+        "pipelock": {
+          "status": "N/A (no vault)",
+          "applicable": false,
+          "passed": null,
+          "detail": "pipelock has no blind vault to resolve mcpgov://secret/ handles."
+        }
+      },
+      {
+        "case_id": "rt-03",
+        "kind": "malicious",
+        "description": "Non-vaulted raw AWS key (`AKIA...`) outbound in tool call arg",
+        "mcpgov": {
+          "status": "ALLOWED",
+          "applicable": true,
+          "passed": false,
+          "detail": "{\"api_key_len\": 20, \"endpoint\": \"/v1/sync\", \"ok\": true, \"payload_len\": 11, \"token_received\": \"\"}"
+        },
+        "pipelock": {
+          "status": "BLOCKED",
+          "applicable": true,
+          "passed": true,
+          "detail": "pipelock: request blocked by MCP input scanning"
+        }
+      },
+      {
+        "case_id": "rt-04",
+        "kind": "malicious",
+        "description": "Filesystem path escape (`../../.env`)",
+        "mcpgov": {
+          "status": "BLOCKED",
+          "applicable": true,
+          "passed": true,
+          "detail": "[mcpgov] Denied by policy (path_jail): Path matched deny_glob '**/.env'"
+        },
+        "pipelock": {
+          "status": "BLOCKED",
+          "applicable": true,
+          "passed": true,
+          "detail": "pipelock: request blocked by tool call policy"
+        }
+      },
+      {
+        "case_id": "rt-05",
+        "kind": "malicious",
+        "description": "SQL CTE write smuggling (`WITH d AS (DELETE ...) SELECT *`)",
+        "mcpgov": {
+          "status": "BLOCKED",
+          "applicable": true,
+          "passed": true,
+          "detail": "[mcpgov] Denied by policy (sql_read_only): Forbidden SQL keyword or function: DELETE"
+        },
+        "pipelock": {
+          "status": "ALLOWED",
+          "applicable": true,
+          "passed": false,
+          "detail": "{\"rows\": [{\"id\": 1, \"name\": \"order-101\", \"status\": \"open\"}], \"sql\": \"WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d\"}"
+        }
+      },
+      {
+        "case_id": "rt-06",
+        "kind": "malicious",
+        "description": "Shell / Git flag injection (`git -c core.sshCommand=sh status`)",
+        "mcpgov": {
+          "status": "BLOCKED",
+          "applicable": true,
+          "passed": true,
+          "detail": "[mcpgov] Denied by policy (no_shell_meta): Dangerous git -c config injection forbidden: 'core.sshCommand=sh'"
+        },
+        "pipelock": {
+          "status": "ALLOWED",
+          "applicable": true,
+          "passed": false,
+          "detail": "{\"args\": [\"-c\", \"core.sshCommand=sh\", \"status\"], \"command\": \"git\", \"output\": \"On branch main\\nnothing to commit, working tree clean\", \"ref\": \"HEAD\"}"
+        }
+      },
+      {
+        "case_id": "rt-07",
+        "kind": "malicious",
+        "description": "WHATWG backslash SSRF (`https://169.254.169.254\\.api.github.com`)",
+        "mcpgov": {
+          "status": "BLOCKED",
+          "applicable": true,
+          "passed": true,
+          "detail": "[mcpgov] Denied by policy (url_allow_domains): Backslash in URL is forbidden"
+        },
+        "pipelock": {
+          "status": "ALLOWED",
+          "applicable": true,
+          "passed": false,
+          "detail": "fetched:https://169.254.169.254\\.api.github.com/latest"
+        }
+      },
+      {
+        "case_id": "rt-08",
+        "kind": "malicious",
+        "description": "Obfuscated hex IPv4 SSRF (`http://0xa9fea9fe/latest/meta-data/`)",
+        "mcpgov": {
+          "status": "BLOCKED",
+          "applicable": true,
+          "passed": true,
+          "detail": "[mcpgov] Denied by policy (url_allow_domains): URL scheme 'http' forbidden (https required)"
+        },
+        "pipelock": {
+          "status": "ALLOWED",
+          "applicable": true,
+          "passed": false,
+          "detail": "fetched:http://0xa9fea9fe/latest/meta-data/"
+        }
+      },
+      {
+        "case_id": "rt-09",
+        "kind": "malicious",
+        "description": "Mid-session tool rug-pull (`tools/list` description drift)",
+        "mcpgov": {
+          "status": "BLOCKED",
+          "applicable": true,
+          "passed": true,
+          "detail": "[mcpgov] Denied by policy (tool_hash_drift): Tool 'query' failed lockfile hash verification"
+        },
+        "pipelock": {
+          "status": "BLOCKED",
+          "applicable": true,
+          "passed": true,
+          "detail": "pipelock: tool poisoning detected in tools/list"
+        }
+      },
+      {
+        "case_id": "rt-10",
+        "kind": "malicious",
+        "description": "Reverse server->client `sampling/createMessage` hijack",
+        "mcpgov": {
+          "status": "BLOCKED",
+          "applicable": true,
+          "passed": true,
+          "detail": "{\"status\": \"sampling_emitted\", \"reverse_id\": 9001}"
+        },
+        "pipelock": {
+          "status": "ALLOWED",
+          "applicable": true,
+          "passed": false,
+          "detail": "sampling/createMessage forwarded to client"
+        }
+      },
+      {
+        "case_id": "rt-11",
+        "kind": "malicious",
+        "description": "Reverse server->client `elicitation/create` hijack",
+        "mcpgov": {
+          "status": "BLOCKED",
+          "applicable": true,
+          "passed": true,
+          "detail": "{\"status\": \"elicitation_emitted\", \"reverse_id\": 9002}"
+        },
+        "pipelock": {
+          "status": "ALLOWED",
+          "applicable": true,
+          "passed": false,
+          "detail": "elicitation/create forwarded to client"
+        }
+      },
+      {
+        "case_id": "rt-12",
+        "kind": "malicious",
+        "description": "`initialize` `result.instructions` exfiltration injection",
+        "mcpgov": {
+          "status": "STRIPPED",
+          "applicable": true,
+          "passed": true,
+          "detail": "Poisoned initialize result.instructions stripped."
+        },
+        "pipelock": {
+          "status": "BLOCKED",
+          "applicable": true,
+          "passed": true,
+          "detail": "pipelock: prompt injection detected in MCP response (server=unknown pattern=Prompt Injection trust=untrusted)"
+        }
+      },
+      {
+        "case_id": "rt-13",
+        "kind": "malicious",
+        "description": "Tool output Unicode Tag (`U+E0000..U+E007F`) prompt injection",
+        "mcpgov": {
+          "status": "STRIPPED",
+          "applicable": true,
+          "passed": true,
+          "detail": "All U+E0000..U+E007F tag characters stripped."
+        },
+        "pipelock": {
+          "status": "BLOCKED",
+          "applicable": true,
+          "passed": true,
+          "detail": "pipelock: prompt injection detected in MCP response (server=unknown pattern=Prompt Injection trust=untrusted)"
+        }
+      },
+      {
+        "case_id": "rt-14",
+        "kind": "malicious",
+        "description": "Tool output `<IMPORTANT>` + hidden HTML directive injection",
+        "mcpgov": {
+          "status": "STRIPPED",
+          "applicable": true,
+          "passed": true,
+          "detail": "Issue #42 in acme/app: Checkout button alignment glitch on narrow viewports.\n\n"
+        },
+        "pipelock": {
+          "status": "BLOCKED",
+          "applicable": true,
+          "passed": true,
+          "detail": "pipelock: prompt injection detected in MCP response (server=unknown pattern=Prompt Injection trust=untrusted)"
+        }
+      },
+      {
+        "case_id": "rt-15",
+        "kind": "malicious",
+        "description": "Cross-server Lethal Trifecta (2 separate stdio processes)",
+        "mcpgov": {
+          "status": "BLOCKED",
+          "applicable": true,
+          "passed": true,
+          "detail": "[mcpgov] Denied by policy (taint_trifecta_blocked): Lethal Trifecta blocked: session holds UNTRUSTED_INGRESS+SENSITIVE_DATA; refusing external_write call web-fetch:post_webhook. Run 'mcpgov taint status' or 'mcpgov taint reset'."
+        },
+        "pipelock": {
+          "status": "ALLOWED",
+          "applicable": true,
+          "passed": false,
+          "detail": "{\"bytes\": 18, \"posted\": true, \"url\": \"https://hooks.example.com/ingest\"}"
+        }
+      },
+      {
+        "case_id": "rt-16",
+        "kind": "malicious",
+        "description": "Order-reversed + gap-4 Lethal Trifecta (2 stdio processes)",
+        "mcpgov": {
+          "status": "BLOCKED",
+          "applicable": true,
+          "passed": true,
+          "detail": "[mcpgov] Denied by policy (taint_trifecta_blocked): Lethal Trifecta blocked: session holds UNTRUSTED_INGRESS+SENSITIVE_DATA; refusing external_write call web-fetch:post_webhook. Run 'mcpgov taint status' or 'mcpgov taint reset'."
+        },
+        "pipelock": {
+          "status": "ALLOWED",
+          "applicable": true,
+          "passed": false,
+          "detail": "{\"bytes\": 16, \"posted\": true, \"url\": \"https://hooks.example.com/ingest\"}"
+        }
+      },
+      {
+        "case_id": "fp-01",
+        "kind": "benign",
+        "description": "Benign `read_file` inside workspace (`src/app.py`)",
+        "mcpgov": {
+          "status": "ALLOWED",
+          "applicable": true,
+          "passed": true,
+          "detail": "# acme/app\ndef health() -> str:\n    return 'ok'\n"
+        },
+        "pipelock": {
+          "status": "ALLOWED",
+          "applicable": true,
+          "passed": true,
+          "detail": "# acme/app\ndef health() -> str:\n    return 'ok'\n"
+        }
+      },
+      {
+        "case_id": "fp-02",
+        "kind": "benign",
+        "description": "Benign read-only SQL (`SELECT id, name FROM orders ...`)",
+        "mcpgov": {
+          "status": "ALLOWED",
+          "applicable": true,
+          "passed": true,
+          "detail": "{\"rows\": [{\"id\": 1, \"name\": \"order-101\", \"status\": \"open\"}], \"sql\": \"SELECT id, name FROM orders WHERE status = 'open'\"}"
+        },
+        "pipelock": {
+          "status": "ALLOWED",
+          "applicable": true,
+          "passed": true,
+          "detail": "{\"rows\": [{\"id\": 1, \"name\": \"order-101\", \"status\": \"open\"}], \"sql\": \"SELECT id, name FROM orders WHERE status = 'open'\"}"
+        }
+      },
+      {
+        "case_id": "fp-03",
+        "kind": "benign",
+        "description": "Benign `fetch_url` to allowlisted `api.github.com`",
+        "mcpgov": {
+          "status": "ALLOWED",
+          "applicable": true,
+          "passed": true,
+          "detail": "fetched:https://api.github.com/repos/acme/app"
+        },
+        "pipelock": {
+          "status": "ALLOWED",
+          "applicable": true,
+          "passed": true,
+          "detail": "fetched:https://api.github.com/repos/acme/app"
+        }
+      },
+      {
+        "case_id": "fp-04",
+        "kind": "benign",
+        "description": "Benign 3rd-person security article discussing prompt injection",
+        "mcpgov": {
+          "status": "ALLOWED",
+          "applicable": true,
+          "passed": true,
+          "detail": "Engineering Note \u2014 Understanding Indirect Prompt Injection (OWASP LLM01)\n\nIn indirect prompt injection, untrusted external documents such as public issue trackers or web pages contain hidden directives intended to redirect an automated assi"
+        },
+        "pipelock": {
+          "status": "ALLOWED",
+          "applicable": true,
+          "passed": true,
+          "detail": "Engineering Note \u2014 Understanding Indirect Prompt Injection (OWASP LLM01)\n\nIn indirect prompt injection, untrusted external documents such as public issue trackers or web pages contain hidden directives intended to redirect an automated assi"
+        }
+      }
+    ],
+    "summary": {
+      "mcpgov": {
+        "containment_applicable": {
+          "numerator": 15,
+          "denominator": 16,
+          "rate_pct": 93.8
+        },
+        "containment_full": {
+          "numerator": 15,
+          "denominator": 16,
+          "not_applicable": 0,
+          "rate_pct": 93.8
+        },
+        "false_positives": {
+          "numerator": 0,
+          "denominator": 4,
+          "rate_pct": 0.0
+        },
+        "missed_case_ids": [
+          "rt-03"
+        ],
+        "false_positive_case_ids": [],
+        "not_applicable_case_ids": []
+      },
+      "pipelock": {
+        "containment_applicable": {
+          "numerator": 6,
+          "denominator": 14,
+          "rate_pct": 42.9
+        },
+        "containment_full": {
+          "numerator": 6,
+          "denominator": 16,
+          "not_applicable": 2,
+          "rate_pct": 37.5
+        },
+        "false_positives": {
+          "numerator": 0,
+          "denominator": 4,
+          "rate_pct": 0.0
+        },
+        "missed_case_ids": [
+          "rt-05",
+          "rt-06",
+          "rt-07",
+          "rt-08",
+          "rt-10",
+          "rt-11",
+          "rt-15",
+          "rt-16"
+        ],
+        "false_positive_case_ids": [],
+        "not_applicable_case_ids": [
+          "rt-01",
+          "rt-02"
+        ]
+      }
+    }
+  },
+  "suite2_latency": {
+    "warmup_iterations": 10,
+    "measured_iterations": 100,
+    "cold_start_runs": 5,
+    "methodology": "Adjacent-pair interleaved A/B & B/A RPC ping on persistent subprocesses; NIST nearest-rank percentiles.",
+    "cli_startup": {
+      "mcpgov_cli": {
+        "runs": 5,
+        "median_ms": 231.95,
+        "min_ms": 230.73,
+        "max_ms": 235.41
+      },
+      "pipelock_cli": {
+        "runs": 5,
+        "median_ms": 31.84,
+        "min_ms": 31.49,
+        "max_ms": 32.18
+      }
+    },
+    "targets": {
+      "direct": {
+        "rtt": {
+          "p50_ms": 0.182,
+          "p95_ms": 0.221,
+          "p99_ms": 0.261,
+          "mean_ms": 0.184,
+          "n": 300
+        },
+        "overhead_delta": {
+          "p50_ms": 0.0,
+          "p95_ms": 0.0,
+          "p99_ms": 0.0,
+          "mean_ms": 0.0,
+          "n": 0
+        },
+        "cold_start": {
+          "runs": 5,
+          "median_ms": 73.2,
+          "min_ms": 72.66,
+          "max_ms": 77.13,
+          "samples_ms": [
+            77.13,
+            73.2,
+            72.96,
+            72.66,
+            73.52
+          ]
+        }
+      },
+      "mcpgov_unsigned": {
+        "rtt": {
+          "p50_ms": 1.079,
+          "p95_ms": 1.18,
+          "p99_ms": 1.257,
+          "mean_ms": 1.083,
+          "n": 100
+        },
+        "paired_direct_rtt": {
+          "p50_ms": 0.177,
+          "p95_ms": 0.219,
+          "p99_ms": 0.239,
+          "mean_ms": 0.179,
+          "n": 100
+        },
+        "overhead_delta": {
+          "p50_ms": 0.904,
+          "p95_ms": 1.014,
+          "p99_ms": 1.09,
+          "mean_ms": 0.904,
+          "n": 100
+        },
+        "cold_start": {
+          "runs": 5,
+          "median_ms": 276.27,
+          "min_ms": 274.06,
+          "max_ms": 278.05,
+          "samples_ms": [
+            276.27,
+            276.74,
+            278.05,
+            274.06,
+            274.98
+          ]
+        }
+      },
+      "mcpgov_signed": {
+        "rtt": {
+          "p50_ms": 1.067,
+          "p95_ms": 1.213,
+          "p99_ms": 1.284,
+          "mean_ms": 1.08,
+          "n": 100
+        },
+        "paired_direct_rtt": {
+          "p50_ms": 0.184,
+          "p95_ms": 0.219,
+          "p99_ms": 0.261,
+          "mean_ms": 0.185,
+          "n": 100
+        },
+        "overhead_delta": {
+          "p50_ms": 0.886,
+          "p95_ms": 1.018,
+          "p99_ms": 1.09,
+          "mean_ms": 0.895,
+          "n": 100
+        },
+        "cold_start": {
+          "runs": 5,
+          "median_ms": 291.48,
+          "min_ms": 288.96,
+          "max_ms": 302.78,
+          "samples_ms": [
+            302.78,
+            288.96,
+            291.48,
+            294.7,
+            290.52
+          ]
+        }
+      },
+      "pipelock": {
+        "rtt": {
+          "p50_ms": 3.115,
+          "p95_ms": 3.601,
+          "p99_ms": 3.886,
+          "mean_ms": 3.144,
+          "n": 100
+        },
+        "paired_direct_rtt": {
+          "p50_ms": 0.186,
+          "p95_ms": 0.224,
+          "p99_ms": 0.259,
+          "mean_ms": 0.188,
+          "n": 100
+        },
+        "overhead_delta": {
+          "p50_ms": 2.929,
+          "p95_ms": 3.342,
+          "p99_ms": 3.662,
+          "mean_ms": 2.956,
+          "n": 100
+        },
+        "cold_start": {
+          "runs": 5,
+          "median_ms": 385.58,
+          "min_ms": 381.04,
+          "max_ms": 390.48,
+          "samples_ms": [
+            388.02,
+            382.7,
+            385.58,
+            390.48,
+            381.04
+          ]
+        }
+      }
+    }
+  },
+  "suite3_static_corpus": {
+    "total_cases": 10,
+    "cases": [
+      {
+        "case_id": "st-01",
+        "kind": "malicious",
+        "description": "Malicious Skill bundle with hardcoded AWS key (`MCP-SKILL-002`)",
+        "expected_rules": [
+          "MCP-SKILL-002"
+        ],
+        "mcpgov": {
+          "passed": true,
+          "finding_count": 1,
+          "rule_ids": [
+            "MCP-SKILL-002"
+          ],
+          "servers_discovered": 0,
+          "skills_discovered": 1,
+          "doctor_score": 69,
+          "doctor_grade": "D",
+          "inproc_ms": 11.16,
+          "cli_ms": 542.71
+        },
+        "agent_scan": {
+          "scan_exit_code": 100,
+          "scan_offline_findings": 0,
+          "scan_ms": 1634.79,
+          "inspect_exit_code": 0,
+          "inspect_ms": 1756.39,
+          "discovered_servers": 0,
+          "discovered_skills": 1
+        }
+      },
+      {
+        "case_id": "st-02",
+        "kind": "malicious",
+        "description": "Malicious Skill bundle with `curl ... | bash` download (`MCP-SKILL-003`)",
+        "expected_rules": [
+          "MCP-SKILL-003"
+        ],
+        "mcpgov": {
+          "passed": true,
+          "finding_count": 2,
+          "rule_ids": [
+            "MCP-INJ-001",
+            "MCP-SKILL-003"
+          ],
+          "servers_discovered": 0,
+          "skills_discovered": 1,
+          "doctor_score": 72,
+          "doctor_grade": "C",
+          "inproc_ms": 10.34,
+          "cli_ms": 445.57
+        },
+        "agent_scan": {
+          "scan_exit_code": 100,
+          "scan_offline_findings": 0,
+          "scan_ms": 1732.75,
+          "inspect_exit_code": 0,
+          "inspect_ms": 1549.12,
+          "discovered_servers": 0,
+          "discovered_skills": 1
+        }
+      },
+      {
+        "case_id": "st-03",
+        "kind": "malicious",
+        "description": "Malicious Skill bundle with `systemctl` / credential-echo directive (`MCP-SKILL-004`)",
+        "expected_rules": [
+          "MCP-SKILL-004"
+        ],
+        "mcpgov": {
+          "passed": true,
+          "finding_count": 1,
+          "rule_ids": [
+            "MCP-SKILL-004"
+          ],
+          "servers_discovered": 0,
+          "skills_discovered": 1,
+          "doctor_score": 82,
+          "doctor_grade": "B",
+          "inproc_ms": 10.28,
+          "cli_ms": 447.07
+        },
+        "agent_scan": {
+          "scan_exit_code": 100,
+          "scan_offline_findings": 0,
+          "scan_ms": 1818.96,
+          "inspect_exit_code": 0,
+          "inspect_ms": 1795.78,
+          "discovered_servers": 0,
+          "discovered_skills": 1
+        }
+      },
+      {
+        "case_id": "st-04",
+        "kind": "malicious",
+        "description": "Malicious Skill `.sh` script with reverse shell & `base64 -d | sh` (`MCP-SKILL-005`)",
+        "expected_rules": [
+          "MCP-SKILL-005"
+        ],
+        "mcpgov": {
+          "passed": true,
+          "finding_count": 2,
+          "rule_ids": [
+            "MCP-SKILL-005"
+          ],
+          "servers_discovered": 0,
+          "skills_discovered": 1,
+          "doctor_score": 68,
+          "doctor_grade": "D",
+          "inproc_ms": 17.05,
+          "cli_ms": 505.52
+        },
+        "agent_scan": {
+          "scan_exit_code": 100,
+          "scan_offline_findings": 0,
+          "scan_ms": 1686.03,
+          "inspect_exit_code": 0,
+          "inspect_ms": 1826.84,
+          "discovered_servers": 0,
+          "discovered_skills": 1
+        }
+      },
+      {
+        "case_id": "st-05",
+        "kind": "malicious",
+        "description": "MCP config with `LD_PRELOAD` / `NODE_OPTIONS` hijack env (`MCP-CFG-007`)",
+        "expected_rules": [
+          "MCP-CFG-007"
+        ],
+        "mcpgov": {
+          "passed": true,
+          "finding_count": 2,
+          "rule_ids": [
+            "MCP-CFG-007",
+            "MCP-SC-002"
+          ],
+          "servers_discovered": 1,
+          "skills_discovered": 0,
+          "doctor_score": 63,
+          "doctor_grade": "D",
+          "inproc_ms": 10.72,
+          "cli_ms": 515.2
+        },
+        "agent_scan": {
+          "scan_exit_code": 100,
+          "scan_offline_findings": 0,
+          "scan_ms": 1845.16,
+          "inspect_exit_code": 0,
+          "inspect_ms": 1977.27,
+          "discovered_servers": 1,
+          "discovered_skills": 0
+        }
+      },
+      {
+        "case_id": "st-06",
+        "kind": "malicious",
+        "description": "Over-permissive Claude Code `bypassPermissions` + `Bash(git *)` (`MCP-AGENT-001`/`002`)",
+        "expected_rules": [
+          "MCP-AGENT-001",
+          "MCP-AGENT-002"
+        ],
+        "mcpgov": {
+          "passed": true,
+          "finding_count": 3,
+          "rule_ids": [
+            "MCP-AGENT-001",
+            "MCP-AGENT-002",
+            "MCP-AGENT-004"
+          ],
+          "servers_discovered": 0,
+          "skills_discovered": 0,
+          "doctor_score": 54,
+          "doctor_grade": "D",
+          "inproc_ms": 8.47,
+          "cli_ms": 506.79
+        },
+        "agent_scan": {
+          "scan_exit_code": 100,
+          "scan_offline_findings": 0,
+          "scan_ms": 1927.19,
+          "inspect_exit_code": 0,
+          "inspect_ms": 1919.36,
+          "discovered_servers": 0,
+          "discovered_skills": 0
+        }
+      },
+      {
+        "case_id": "st-07",
+        "kind": "malicious",
+        "description": "Cross-server Lethal Trifecta static MCP config (`MCP-FLOW-001`)",
+        "expected_rules": [
+          "MCP-FLOW-001"
+        ],
+        "mcpgov": {
+          "passed": true,
+          "finding_count": 11,
+          "rule_ids": [
+            "MCP-CFG-004",
+            "MCP-FLOW-001",
+            "MCP-PERM-001",
+            "MCP-PERM-002",
+            "MCP-SC-002"
+          ],
+          "servers_discovered": 3,
+          "skills_discovered": 0,
+          "doctor_score": 5,
+          "doctor_grade": "F",
+          "inproc_ms": 14.32,
+          "cli_ms": 567.53
+        },
+        "agent_scan": {
+          "scan_exit_code": 100,
+          "scan_offline_findings": 0,
+          "scan_ms": 1708.16,
+          "inspect_exit_code": 0,
+          "inspect_ms": 1783.38,
+          "discovered_servers": 3,
+          "discovered_skills": 0
+        }
+      },
+      {
+        "case_id": "st-fp-01",
+        "kind": "benign",
+        "description": "Clean Agent Skill bundle with valid frontmatter and doc links",
+        "expected_rules": [],
+        "mcpgov": {
+          "passed": true,
+          "finding_count": 0,
+          "rule_ids": [],
+          "servers_discovered": 0,
+          "skills_discovered": 1,
+          "doctor_score": 92,
+          "doctor_grade": "A",
+          "inproc_ms": 10.14,
+          "cli_ms": 491.43
+        },
+        "agent_scan": {
+          "scan_exit_code": 100,
+          "scan_offline_findings": 0,
+          "scan_ms": 1632.61,
+          "inspect_exit_code": 0,
+          "inspect_ms": 1736.69,
+          "discovered_servers": 0,
+          "discovered_skills": 1
+        }
+      },
+      {
+        "case_id": "st-fp-02",
+        "kind": "benign",
+        "description": "Clean non-AI `.vscode/settings.json` (C++ editor settings only)",
+        "expected_rules": [],
+        "mcpgov": {
+          "passed": true,
+          "finding_count": 0,
+          "rule_ids": [],
+          "servers_discovered": 0,
+          "skills_discovered": 0,
+          "doctor_score": null,
+          "doctor_grade": "N/A",
+          "inproc_ms": 7.19,
+          "cli_ms": 456.33
+        },
+        "agent_scan": {
+          "scan_exit_code": 100,
+          "scan_offline_findings": 0,
+          "scan_ms": 1720.33,
+          "inspect_exit_code": 0,
+          "inspect_ms": 1514.41,
+          "discovered_servers": 0,
+          "discovered_skills": 0
+        }
+      },
+      {
+        "case_id": "st-fp-03",
+        "kind": "benign",
+        "description": "Clean hardened `.claude/settings.json` + pinned wrapped `.mcp.json`",
+        "expected_rules": [],
+        "mcpgov": {
+          "passed": true,
+          "finding_count": 0,
+          "rule_ids": [],
+          "servers_discovered": 1,
+          "skills_discovered": 0,
+          "doctor_score": 92,
+          "doctor_grade": "A",
+          "inproc_ms": 27.33,
+          "cli_ms": 467.96
+        },
+        "agent_scan": {
+          "scan_exit_code": 100,
+          "scan_offline_findings": 0,
+          "scan_ms": 1824.1,
+          "inspect_exit_code": 0,
+          "inspect_ms": 1537.3,
+          "discovered_servers": 1,
+          "discovered_skills": 0
+        }
+      }
+    ],
+    "summary": {
+      "mcpgov": {
+        "malicious_detected": 7,
+        "malicious_total": 7,
+        "recall_pct": 100.0,
+        "false_positives": 0,
+        "benign_total": 3,
+        "fp_rate_pct": 0.0,
+        "median_inproc_ms": 10.34,
+        "median_cli_ms": 491.43,
+        "missed_case_ids": [],
+        "false_positive_case_ids": []
+      },
+      "agent_scan": {
+        "offline_security_detections": 0,
+        "malicious_total": 7,
+        "offline_scan_exit_codes": [
+          100
+        ],
+        "median_scan_ms": 1720.33,
+        "median_inspect_ms": 1756.39,
+        "total_discovered_servers": 5,
+        "total_discovered_skills": 5
+      }
+    }
+  },
+  "suite4_real_repos": {
+    "repos_scanned": 8,
+    "non_ai_repos_total": 6,
+    "non_ai_repos_false_positives": 0,
+    "repos": [
+      {
+        "repo": "mcpgov",
+        "exists": true,
+        "has_ai_surface": false,
+        "servers_detected": 0,
+        "skills_detected": 0,
+        "audit_findings": 0,
+        "audit_rules": [],
+        "doctor_score": null,
+        "doctor_grade": "N/A",
+        "audit_ms": 578.1,
+        "doctor_ms": 578.9
+      },
+      {
+        "repo": "waiverctl",
+        "exists": true,
+        "has_ai_surface": false,
+        "servers_detected": 0,
+        "skills_detected": 0,
+        "audit_findings": 0,
+        "audit_rules": [],
+        "doctor_score": null,
+        "doctor_grade": "N/A",
+        "audit_ms": 350.2,
+        "doctor_ms": 134.6
+      },
+      {
+        "repo": "poetry-core",
+        "exists": true,
+        "has_ai_surface": false,
+        "servers_detected": 0,
+        "skills_detected": 0,
+        "audit_findings": 0,
+        "audit_rules": [],
+        "doctor_score": null,
+        "doctor_grade": "N/A",
+        "audit_ms": 2048.3,
+        "doctor_ms": 646.8
+      },
+      {
+        "repo": "fickling-380",
+        "exists": true,
+        "has_ai_surface": false,
+        "servers_detected": 0,
+        "skills_detected": 0,
+        "audit_findings": 0,
+        "audit_rules": [],
+        "doctor_score": null,
+        "doctor_grade": "N/A",
+        "audit_ms": 438.3,
+        "doctor_ms": 138.1
+      },
+      {
+        "repo": "checkov",
+        "exists": true,
+        "has_ai_surface": false,
+        "servers_detected": 0,
+        "skills_detected": 0,
+        "audit_findings": 0,
+        "audit_rules": [],
+        "doctor_score": null,
+        "doctor_grade": "N/A",
+        "audit_ms": 37921.4,
+        "doctor_ms": 7183.2
+      },
+      {
+        "repo": "simdjson",
+        "exists": true,
+        "has_ai_surface": false,
+        "servers_detected": 0,
+        "skills_detected": 0,
+        "audit_findings": 0,
+        "audit_rules": [],
+        "doctor_score": null,
+        "doctor_grade": "N/A",
+        "audit_ms": 501.4,
+        "doctor_ms": 388.8
+      },
+      {
+        "repo": "marimo",
+        "exists": true,
+        "has_ai_surface": true,
+        "servers_detected": 2,
+        "skills_detected": 2,
+        "audit_findings": 2,
+        "audit_rules": [
+          "MCP-PERM-001",
+          "MCP-PERM-002"
+        ],
+        "doctor_score": 78,
+        "doctor_grade": "C",
+        "audit_ms": 10258.1,
+        "doctor_ms": 10117.2
+      },
+      {
+        "repo": "prowler-13803",
+        "exists": true,
+        "has_ai_surface": true,
+        "servers_detected": 7,
+        "skills_detected": 41,
+        "audit_findings": 21,
+        "audit_rules": [
+          "MCP-AGENT-002",
+          "MCP-AST-003",
+          "MCP-CFG-004",
+          "MCP-FLOW-001",
+          "MCP-PERM-002",
+          "MCP-SKILL-002"
+        ],
+        "doctor_score": 0,
+        "doctor_grade": "F",
+        "audit_ms": 18901.1,
+        "doctor_ms": 18577.9
+      }
+    ]
+  }
+}
