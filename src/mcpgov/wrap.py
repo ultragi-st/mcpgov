@@ -1621,6 +1621,57 @@ def redact_secrets_in_obj(obj: Any) -> tuple[Any, list[str]]:
     return obj, []
 
 
+# Gate 5B: high-precision outbound credential detection (pre-vault-substitution).
+# Broad output-redaction patterns (generic `Authorization: Bearer <anything>` and
+# loose `sk-...`) are replaced by strict variants so legitimate blind-vault handles
+# (`Bearer mcpgov://secret/NAME`) and identifiers like `sk-feature-branch-name` pass.
+_OUTBOUND_EXCLUDED_KINDS: frozenset[str] = frozenset({"bearer_token", "openai_key"})
+_OUTBOUND_OPENAI_RE = re.compile(
+    r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{40,}|\bsk-[A-Za-z0-9]{48}\b"
+)
+_OUTBOUND_BEARER_RE = re.compile(
+    r"\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/=-]{20,}", re.IGNORECASE
+)
+
+
+def _detect_outbound_secrets_in_text(text: str) -> list[str]:
+    if "mcpgov://secret/" in text:
+        text = SECRET_HANDLE_RE.sub(" ", text)
+    kinds: list[str] = []
+    for kind, rx, _ in _SECRET_PATTERNS:
+        if kind in _OUTBOUND_EXCLUDED_KINDS:
+            continue
+        if rx.search(text):
+            kinds.append(kind)
+    if _OUTBOUND_OPENAI_RE.search(text):
+        kinds.append("openai_key")
+    if _OUTBOUND_BEARER_RE.search(text):
+        kinds.append("bearer_token")
+    return kinds
+
+
+def detect_outbound_secrets(obj: Any, *, _depth: int = 0) -> list[str]:
+    """Return credential kinds found in outbound tool arguments (keys and values).
+
+    Blind-vault handles are stripped before matching, so only plaintext
+    credentials are reported. Values are never returned.
+    """
+    if _depth > 64:
+        return []
+    if isinstance(obj, str):
+        return _detect_outbound_secrets_in_text(obj)
+    kinds: list[str] = []
+    if isinstance(obj, list):
+        for item in obj:
+            kinds.extend(detect_outbound_secrets(item, _depth=_depth + 1))
+    elif isinstance(obj, Mapping):
+        for key, val in obj.items():
+            if isinstance(key, str):
+                kinds.extend(_detect_outbound_secrets_in_text(key))
+            kinds.extend(detect_outbound_secrets(val, _depth=_depth + 1))
+    return kinds
+
+
 # ---------------------------------------------------------------------------
 # Gate 8B: Runtime Prompt-Injection & Invisible-Unicode Response Guard
 # ---------------------------------------------------------------------------
@@ -3728,7 +3779,7 @@ class StdioEnforcer:
 
             # Gate 5B: Outbound non-vault plaintext credential DLP (before Gate 6B blind handles)
             if self._defaults.get("block_outbound_secrets", True):
-                _, outbound_kinds = redact_secrets_in_obj(arguments)
+                outbound_kinds = detect_outbound_secrets(arguments)
                 if outbound_kinds:
                     unique_kinds = sorted(set(outbound_kinds))
                     reason = (

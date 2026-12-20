@@ -2452,11 +2452,12 @@ def render_markdown_report(results: Mapping[str, Any]) -> str:
             "| --- | --- | --- |",
             f"| **Startup & per-RPC latency** | {perf_winner} | {perf_reason} |",
             (
-                "| **General outbound regex DLP on non-vaulted secrets (`rt-03`)** "
-                "| **`pipelock`** | `pipelock` runs 66+ built-in DLP regexes on outbound "
-                "`tools/call` arguments (`AKIA...`, GitHub/Stripe/Slack tokens) without prior "
-                "vault registration; `mcpgov` expects operators to use `mcpgov://secret/...` "
-                "vault handles and only applies regex redaction to server responses. |"
+                "| **Breadth of general outbound DLP on non-vaulted secrets** "
+                "| **`pipelock`** | Both tools block the `rt-03` raw `AKIA...` key. `pipelock` "
+                "ships 66+ DLP patterns (checksum validators, BIP-39 seed phrases, crypto "
+                "addresses, cross-request fragment reassembly); `mcpgov` Gate 5B uses ~16 "
+                "high-precision credential patterns and expects `mcpgov://secret/...` vault "
+                "handles for everything else. |"
             ),
             (
                 "| **Hard-block response injection & adaptive lockout (`rt-12` to `rt-14`)** "

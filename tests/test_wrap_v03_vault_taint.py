@@ -1924,3 +1924,29 @@ def test_gate5b_blocks_outbound_plaintext_credentials_without_leaking_to_audit(
     assert stripe_key not in audit_text
     ok, errs = verify_audit_jsonl(audit_path)
     assert ok, f"Audit verification failed: {errs}"
+
+
+def test_gate5b_detector_allows_vault_handles_and_benign_identifiers() -> None:
+    """Gate 5B must not block blind-vault handles or secret-looking identifiers."""
+    from mcpgov.wrap import detect_outbound_secrets
+
+    benign: list[object] = [
+        {"headers": "Authorization: Bearer mcpgov://secret/PROD_TOKEN"},
+        {"headers": {"Authorization": "Bearer mcpgov://secret/PROD_TOKEN"}},
+        {"token": "mcpgov://secret/PROD_TOKEN"},
+        {"ref": "sk-feature-refactor-login-page-v2"},
+        {"id": "550e8400-e29b-41d4-a716-446655440000"},
+        {"sha": "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3"},
+        {"text": "Set AWS_ACCESS_KEY_ID in your environment"},
+    ]
+    for args in benign:
+        assert detect_outbound_secrets(args) == [], args
+
+    malicious = {
+        "aws_access_key": {"sql": "SELECT 'AKIA" + "IOSFODNN7EXAMPLE'"},
+        "github_token": {"body": "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"},
+        "openai_key": {"k": "sk-proj-" + "a" * 48},
+        "bearer_token": {"h": "Authorization: Bearer " + "x" * 32},
+    }
+    for kind, args in malicious.items():
+        assert kind in detect_outbound_secrets(args), kind
