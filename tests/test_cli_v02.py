@@ -45,12 +45,12 @@ def _make_mock_workspace(tmp_path: Path) -> Path:
     return ws
 
 
-def test_version_is_0_3_0(capsys: pytest.CaptureFixture[str]) -> None:
-    assert mcpgov.__version__ == "0.3.0"
+def test_version_is_0_4_0(capsys: pytest.CaptureFixture[str]) -> None:
+    assert mcpgov.__version__ == "0.4.0"
     with pytest.raises(SystemExit) as exc_info:
         main(["--version"])
     assert exc_info.value.code == 0
-    assert "mcpgov 0.3.0" in capsys.readouterr().out
+    assert "mcpgov 0.4.0" in capsys.readouterr().out
 
 
 def test_audit_v02_wired_extended_inputs_and_flag_aliases(
@@ -95,7 +95,7 @@ def test_audit_v02_wired_extended_inputs_and_flag_aliases(
     assert "Client profiles: 1" in out
 
     bundle = json.loads((out_dir / "bundle.json").read_text(encoding="utf-8"))
-    assert bundle["tool_version"] == "0.3.0"
+    assert bundle["tool_version"] == "0.4.0"
     assert bundle["generated_at"] == "2026-03-01T00:00:00Z"
     assert len(bundle["client_profiles"]) == 1
     rule_ids = {f["rule_id"] for f in bundle["findings"]}

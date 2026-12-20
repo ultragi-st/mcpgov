@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import getpass
 import hashlib
 import importlib
@@ -10,6 +11,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import tomllib
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -77,6 +79,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "init_policy": ("mcpgov.policy", "init_policy"),
     "tighten_policy": ("mcpgov.policy", "tighten_policy"),
     "verify_audit_jsonl": ("mcpgov.policy", "verify_audit_jsonl"),
+    "verify_audit_jsonl_detailed": ("mcpgov.policy", "verify_audit_jsonl_detailed"),
+    "DEFAULT_SIGNING_KEY_NAME": ("mcpgov.signing", "DEFAULT_SIGNING_KEY_NAME"),
+    "SigningError": ("mcpgov.signing", "SigningError"),
+    "default_signing_key_dir": ("mcpgov.signing", "default_signing_key_dir"),
+    "export_public_key_pem": ("mcpgov.signing", "export_public_key_pem"),
+    "generate_signing_keypair": ("mcpgov.signing", "generate_signing_keypair"),
     "SetupConfirmationRequiredError": ("mcpgov.ux", "SetupConfirmationRequiredError"),
     "format_demo_json": ("mcpgov.ux", "format_demo_json"),
     "format_demo_text": ("mcpgov.ux", "format_demo_text"),
@@ -125,6 +133,8 @@ _VERIFIED_REQUIRED_KINDS: frozenset[str] = frozenset(
         "client_config",
         "tool_manifest",
         "instruction",
+        "skill_bundle",
+        "skill_script",
         *_VERIFIED_SOURCE_KINDS,
     }
 )
@@ -339,6 +349,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         instruction_hints=ext.instruction_hints,
         tool_annotations=ext.tool_annotations,
         parse_errors=ext.parse_errors,
+        skills=ext.skills,
         target_root=target,
     ).model_copy(update={"tool_version": __version__})
 
@@ -583,7 +594,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     from mcpgov.analyze import analyze_bundle
     from mcpgov.ingest import collect_extended_inputs
     from mcpgov.models import AssessmentStatus, AuditBundle
-    from mcpgov.policy import verify_audit_jsonl
+    from mcpgov.policy import verify_audit_jsonl_detailed
 
     bundle_path = Path(args.bundle)
     if bundle_path.is_dir():
@@ -593,8 +604,53 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         print(f"error: file not found: {bundle_path}", file=sys.stderr)
         return 2
 
+    pubkey_path: Path | None = Path(args.pubkey).expanduser() if args.pubkey is not None else None
+    explicit_require_signatures = bool(args.require_signatures)
+    allow_unsigned = bool(getattr(args, "allow_unsigned", False))
+    output_format: str = args.format
+
     if bundle_path.suffix.lower() == ".jsonl":
-        ok, audit_errors = verify_audit_jsonl(bundle_path)
+        if explicit_require_signatures and allow_unsigned:
+            print(
+                "error: --require-signatures and --allow-unsigned cannot be used together",
+                file=sys.stderr,
+            )
+            return 2
+        require_signatures_arg: bool | None = (
+            False if allow_unsigned else (True if explicit_require_signatures else None)
+        )
+        effective_require_signatures = (
+            False
+            if allow_unsigned
+            else (True if explicit_require_signatures else pubkey_path is not None)
+        )
+        detail = verify_audit_jsonl_detailed(
+            bundle_path,
+            pubkey_path=pubkey_path,
+            require_signatures=require_signatures_arg,
+        )
+        ok = bool(detail["valid"])
+        audit_errors = [str(e) for e in detail["errors"]]
+        total_entries = int(detail["total_entries"])
+        signed_entries = int(detail["signed_entries"])
+        verified_signatures = int(detail["verified_signatures"])
+        key_id = detail.get("key_id")
+
+        if output_format == "json":
+            payload = {
+                "target": str(bundle_path),
+                "kind": "audit_jsonl",
+                "valid": ok,
+                "total_entries": total_entries,
+                "signed_entries": signed_entries,
+                "verified_signatures": verified_signatures,
+                "key_id": key_id,
+                "require_signatures": effective_require_signatures,
+                "errors": audit_errors,
+            }
+            print(_canonical_json_dumps(payload), end="")
+            return 0 if ok else 1
+
         if not ok:
             print(
                 f"FAIL: audit log verification failed for {bundle_path} "
@@ -605,13 +661,48 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                 print(f"  - {err}", file=sys.stderr)
             return 1
         if not args.quiet:
-            print(f"OK: {bundle_path} verified: valid SHA-256 hash chain")
+            if pubkey_path is not None:
+                key_label = f", key_id={key_id}" if key_id else ""
+                print(
+                    f"OK: {bundle_path} verified: valid SHA-256 hash chain "
+                    f"({total_entries} entries, "
+                    f"verified_signatures={verified_signatures}/{total_entries}{key_label})"
+                )
+            elif signed_entries > 0:
+                print(
+                    f"OK: {bundle_path} verified: valid SHA-256 hash chain "
+                    f"({total_entries} entries, signed_entries={signed_entries}, "
+                    "verified_signatures=0 [pass --pubkey to verify])"
+                )
+            else:
+                print(f"OK: {bundle_path} verified: valid SHA-256 hash chain")
         return 0
+
+    if pubkey_path is not None or explicit_require_signatures or allow_unsigned:
+        print(
+            "error: --pubkey, --require-signatures, and --allow-unsigned are only supported "
+            "for .jsonl audit logs",
+            file=sys.stderr,
+        )
+        return 2
 
     try:
         raw_text = bundle_path.read_text(encoding="utf-8")
         bundle = AuditBundle.model_validate_json(raw_text)
     except (OSError, ValidationError, ValueError) as exc:
+        if output_format == "json":
+            print(
+                _canonical_json_dumps(
+                    {
+                        "target": str(bundle_path),
+                        "kind": "bundle",
+                        "valid": False,
+                        "errors": [f"bundle schema/referential integrity error: {exc}"],
+                    }
+                ),
+                end="",
+            )
+            return 1
         print(f"FAIL: bundle schema/referential integrity error: {exc}", file=sys.stderr)
         return 1
 
@@ -677,6 +768,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             instruction_hints=disk_ext.instruction_hints,
             tool_annotations=disk_ext.tool_annotations,
             parse_errors=disk_ext.parse_errors,
+            skills=disk_ext.skills,
             target_root=base_root,
         )
 
@@ -729,6 +821,24 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                 )
 
     errors.extend(_verify_sibling_exports(bundle, bundle_path))
+
+    if output_format == "json":
+        print(
+            _canonical_json_dumps(
+                {
+                    "target": str(bundle_path),
+                    "kind": "bundle",
+                    "valid": len(errors) == 0,
+                    "artifacts": len(bundle.artifacts),
+                    "servers": len(bundle.servers),
+                    "findings": len(bundle.findings),
+                    "assessments": len(bundle.assessments),
+                    "errors": errors,
+                }
+            ),
+            end="",
+        )
+        return 0 if not errors else 1
 
     if errors:
         print(
@@ -788,6 +898,7 @@ def _cmd_graph(args: argparse.Namespace) -> int:
         instruction_hints=ext.instruction_hints,
         tool_annotations=ext.tool_annotations,
         parse_errors=ext.parse_errors,
+        skills=ext.skills,
         target_root=target,
     ).model_copy(update={"tool_version": __version__})
 
@@ -1215,6 +1326,7 @@ def _cmd_wrap(args: argparse.Namespace) -> int:
 
     vault_path: Path | None = Path(args.vault) if args.vault is not None else None
     taint_state_path: Path | None = Path(args.taint_state) if args.taint_state is not None else None
+    signing_key_path: Path | None = Path(args.signing_key) if args.signing_key is not None else None
 
     try:
         return run_wrap(
@@ -1225,10 +1337,16 @@ def _cmd_wrap(args: argparse.Namespace) -> int:
             workspace_root=workspace_root,
             vault_path=vault_path,
             taint_state_path=taint_state_path,
+            signing_key_path=signing_key_path,
         )
     except (ValueError, FileNotFoundError, OSError) as exc:
         print(f"error: wrap failed: {exc}", file=sys.stderr)
         return 2
+    except Exception as exc:
+        if type(exc).__name__ == "SigningError":
+            print(f"error: wrap failed: {exc}", file=sys.stderr)
+            return 2
+        raise
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -1733,6 +1851,118 @@ def _cmd_taint_mark(args: argparse.Namespace) -> int:
     return 0
 
 
+def _write_public_key_file(out_path: Path, pub_pem: str) -> None:
+    """Atomically write an exported public key PEM, refusing symlinks and junctions."""
+    base = out_path if out_path.is_absolute() else (Path.cwd() / out_path)
+    os_root_symlinks: frozenset[str] = (
+        frozenset({"/var", "/tmp", "/etc"}) if sys.platform == "darwin" else frozenset()
+    )
+    cur: Path | None = None
+    for part in base.parts:
+        cur = Path(part) if cur is None else (cur / part)
+        if str(cur) in os_root_symlinks:
+            continue
+        is_junc = getattr(cur, "is_junction", None)
+        if cur.is_symlink() or (callable(is_junc) and bool(is_junc())):
+            raise OSError(f"Refusing symlink or junction in output path: {cur}")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{out_path.name}.",
+        suffix=".tmp",
+        dir=str(out_path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        if sys.platform != "win32":
+            os.fchmod(fd, 0o644)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(pub_pem.encode("ascii"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        if sys.platform != "win32":
+            os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
+def _cmd_keys_init(args: argparse.Namespace) -> int:
+    from mcpgov.signing import (
+        DEFAULT_SIGNING_KEY_NAME,
+        SigningError,
+        default_signing_key_dir,
+        generate_signing_keypair,
+    )
+
+    priv_path = (
+        Path(args.private_key).expanduser()
+        if args.private_key is not None
+        else (default_signing_key_dir() / f"{DEFAULT_SIGNING_KEY_NAME}.pem")
+    )
+    pub_path = Path(args.public_key).expanduser() if args.public_key is not None else None
+
+    try:
+        res = generate_signing_keypair(
+            priv_path,
+            public_key_path=pub_path,
+            force=bool(args.force),
+        )
+    except (FileExistsError, SigningError, ValueError, OSError) as exc:
+        print(f"error: keys init failed: {exc}", file=sys.stderr)
+        return 2
+
+    if args.format == "json":
+        payload = {
+            "key_id": res["key_id"],
+            "private_key_path": res["private_key_path"],
+            "public_key_path": res["public_key_path"],
+        }
+        print(_canonical_json_dumps(payload), end="")
+        return 0
+
+    print("Initialized Ed25519 audit signing keypair:")
+    print(f"  key_id: {res['key_id']}")
+    print(f"  private_key_path: {res['private_key_path']}")
+    print(f"  public_key_path: {res['public_key_path']}")
+    return 0
+
+
+def _cmd_keys_export_pub(args: argparse.Namespace) -> int:
+    from mcpgov.signing import (
+        DEFAULT_SIGNING_KEY_NAME,
+        SigningError,
+        default_signing_key_dir,
+        export_public_key_pem,
+    )
+
+    priv_path = (
+        Path(args.private_key).expanduser()
+        if args.private_key is not None
+        else (default_signing_key_dir() / f"{DEFAULT_SIGNING_KEY_NAME}.pem")
+    )
+    try:
+        pub_pem = export_public_key_pem(priv_path)
+    except (SigningError, ValueError, OSError) as exc:
+        print(f"error: keys export-pub failed: {exc}", file=sys.stderr)
+        return 2
+
+    if args.out is not None:
+        out_path = Path(args.out).expanduser()
+        try:
+            _write_public_key_file(out_path, pub_pem)
+        except OSError as exc:
+            print(f"error: failed to write public key to {out_path}: {exc}", file=sys.stderr)
+            return 2
+        print(f"Exported Ed25519 public key to {out_path}")
+        return 0
+
+    print(pub_pem, end="" if pub_pem.endswith("\n") else "\n")
+    return 0
+
+
 def _add_wrap_arguments(wrap_parser: argparse.ArgumentParser) -> None:
     wrap_parser.add_argument(
         "--policy",
@@ -1763,6 +1993,11 @@ def _add_wrap_arguments(wrap_parser: argparse.ArgumentParser) -> None:
         "--taint-state",
         default=None,
         help="Optional shared cross-server session taint state file override.",
+    )
+    wrap_parser.add_argument(
+        "--signing-key",
+        default=None,
+        help="Optional Ed25519 private key PEM path to cryptographically sign audit log entries.",
     )
     wrap_parser.add_argument(
         "wrapped_command",
@@ -1867,6 +2102,38 @@ def build_parser() -> argparse.ArgumentParser:
         "--target",
         default=None,
         help="Optional target root directory to re-hash and verify all artifact SHA-256 digests.",
+    )
+    verify_parser.add_argument(
+        "--pubkey",
+        default=None,
+        help=(
+            "Optional Ed25519 public key PEM path to verify signed .jsonl audit receipts "
+            "(fails closed on unsigned entries unless --allow-unsigned is passed)."
+        ),
+    )
+    verify_parser.add_argument(
+        "--require-signatures",
+        action="store_true",
+        help=(
+            "Require valid Ed25519 signatures on every .jsonl audit log entry "
+            "(enabled by default whenever --pubkey is passed)."
+        ),
+    )
+    verify_parser.add_argument(
+        "--allow-unsigned",
+        action="store_true",
+        default=False,
+        help=(
+            "Explicit opt-in to inspect legacy partially-signed .jsonl audit logs "
+            "with --pubkey without failing on unsigned entries."
+        ),
+    )
+    verify_parser.add_argument(
+        "-f",
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Verification output format: text or json (default: text).",
     )
     verify_parser.add_argument(
         "-q",
@@ -2429,6 +2696,64 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional override path to session_taint.json.",
     )
     taint_mark_p.set_defaults(func=_cmd_taint_mark)
+
+    # keys
+    keys_parser = subparsers.add_parser(
+        "keys",
+        help="Manage Ed25519 audit receipt signing keys (never prints private key material).",
+    )
+    keys_sub = keys_parser.add_subparsers(dest="keys_command", required=True)
+
+    keys_init_p = keys_sub.add_parser(
+        "init",
+        help="Generate an Ed25519 signing keypair for audit log receipts.",
+    )
+    keys_init_p.add_argument(
+        "--private-key",
+        default=None,
+        help=(
+            "Optional private key PEM output path "
+            "(default: <os-config-dir>/mcpgov/keys/audit-ed25519.pem)."
+        ),
+    )
+    keys_init_p.add_argument(
+        "--public-key",
+        default=None,
+        help="Optional public key PEM output path (default: <stem>.pub.pem beside private key).",
+    )
+    keys_init_p.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing signing key files.",
+    )
+    keys_init_p.add_argument(
+        "-f",
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format: text or json (default: text).",
+    )
+    keys_init_p.set_defaults(func=_cmd_keys_init)
+
+    keys_export_p = keys_sub.add_parser(
+        "export-pub",
+        help="Export the PEM-encoded Ed25519 public key derived from a private signing key.",
+    )
+    keys_export_p.add_argument(
+        "--private-key",
+        default=None,
+        help=(
+            "Optional private key PEM path "
+            "(default: <os-config-dir>/mcpgov/keys/audit-ed25519.pem)."
+        ),
+    )
+    keys_export_p.add_argument(
+        "-o",
+        "--out",
+        default=None,
+        help="Optional output path for the exported public key PEM (prints to stdout if omitted).",
+    )
+    keys_export_p.set_defaults(func=_cmd_keys_export_pub)
 
     return parser
 
