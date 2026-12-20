@@ -2,10 +2,10 @@
 
 [![CI](https://github.com/ultragi-st/mcpgov/actions/workflows/ci.yml/badge.svg)](https://github.com/ultragi-st/mcpgov/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Release: v0.3.0](https://img.shields.io/badge/release-v0.3.0-0ea5e9.svg)](https://github.com/ultragi-st/mcpgov/releases/tag/v0.3.0)
+[![Release: v0.4.0](https://img.shields.io/badge/release-v0.4.0-0ea5e9.svg)](https://github.com/ultragi-st/mcpgov/releases/tag/v0.4.0)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776ab.svg)](pyproject.toml)
 
-Stop AI coding agents from leaking secrets, running hijacked MCP tools, or exfiltrating private data across MCP servers — zero daemon, zero cloud, zero LLM calls, `< 3 ms` hot-path overhead.
+Stop AI coding agents from leaking secrets, running poisoned skills or hijacked MCP tools, or exfiltrating private data across MCP servers — zero daemon, zero cloud, zero LLM calls, `+0.9 ms` steady-state stdio overhead (including Ed25519-signed receipts).
 
 Every check, score, cryptographic lockfile digest, vault AEAD check, and runtime firewall decision is deterministic and reproducible across Windows, macOS, and Linux.
 
@@ -122,6 +122,8 @@ flowchart LR
 | --- | --- | --- |
 | **Secret theft by prompt-injected model** | Model only sees `mcpgov://secret/<NAME>`. Unauthorized calls get a uniform opaque error without decrypting; `vault` has no plaintext export command. | `mcpgov vault`, `wrap` Gate 6B |
 | **Reflected or encoded secret leaks** | Scrubs exact, `\u00XX`/`\xXX` JSON escapes, 3-phase Base64/Base64URL (UTF-8, UTF-16LE, UTF-16BE + MIME line-wrapped), partial/full `%XX` URL encoding, HTML entities, hex, reversed, and 12-char entropy windows across JSON-RPC `stdout`, `stderr`, and audit logs. | `wrap` Gate 8 (`SecretScrubber`) |
+| **Runtime prompt injection & Unicode Tag stego** | Linear $O(N)$ Gate 8B strips/blocks Unicode Tags (`U+E0000..U+E007F`), BiDi overrides, Cyrillic/Greek homoglyphs, `<IMPORTANT>`/`<SYSTEM>`/`<INSTRUCTIONS>` tags, hidden HTML directives, Markdown exfil images, and poisoned `initialize.instructions` across `result`, `_meta`, and `error`, auto-marking `UNTRUSTED_INGRESS`. | `wrap` Gate 8B |
+| **Poisoned Agent Skills & runtime-hijack env** | Scans full Agent Skill & slash-command bundles (`SKILL.md` YAML frontmatter + all contained `.sh`/`.ps1`/`.py`/`.js`/`.ts`/`.env`/text files, symlink-jailed) for hardcoded secrets, `curl \| sh` downloads, persistence, and reverse shells, plus `LD_PRELOAD`/`NODE_OPTIONS`/`env -S` hijack vars. | `MCP-SKILL-001..005`, `MCP-CFG-007` |
 | **Cross-server Lethal Trifecta exfil** | Order-independent cross-subprocess taint state blocks `egress`/`external_write` whenever `UNTRUSTED_INGRESS` + `SENSITIVE_DATA` co-occur (fails closed on tampering). | `mcpgov taint`, `wrap` Gate 6 |
 | **Mid-session tool rug-pulls (MCPoison)** | Pins NFC-normalized `description_sha256`, `schema_sha256`, and `tool_sha256` in `mcpgov.lock.json`; catches `notifications/tools/list_changed` and blocks drifted tools. | `mcpgov lock`, `diff`, `wrap` Gate 3 |
 | **Reverse `sampling` / `elicitation` hijack** | Strips reverse capabilities in `initialize`, rejects `sampling/createMessage` and `elicitation/create`, and jails `roots/list` to workspace root. | `wrap` Gates 2 & 7 |
@@ -129,14 +131,32 @@ flowchart LR
 | **SQL CTE / stacked write smuggling** | Deterministic read-only SQL lexer blocks `WITH ... (DELETE/UPDATE/INSERT ...)`, stacked statements, dangerous `PRAGMA`, and file/RCE functions. | `wrap` Gate 5 (`sql_read_only`) |
 | **Shell & Git flag injection (`git -c`, `find -exec`)** | Blocks shell metacharacters, expansions, `git -c core.sshCommand=...`, `tar --checkpoint-action`, and hardens client permission deny lists. | `wrap` Gate 5 (`no_shell_meta`), `setup` |
 | **Cloud IMDS & WHATWG backslash SSRF** | Rejects backslashes, embedded credentials, non-public/decimal/hex/octal/IPv4-mapped IPv6 IPs, and enforces fail-closed domain allowlists. | `wrap` Gate 5 (`url_allow_domains`) |
-| **Over-permissive AI client configs** | Audits 9 client ecosystems (Claude Code, Cursor, VS Code, Codex, OpenCode, Gemini CLI, Cline, Roo Code, Windsurf) and compiles least-privilege configs. | `mcpgov doctor`, `setup`, `audit`, `harden` |
-| **Audit log tampering** | Every decision is appended to a sequential SHA-256 hash-chained `.mcpgov/audit.jsonl` (including operator `taint reset` actions). | `mcpgov verify .mcpgov/audit.jsonl` |
+| **Over-permissive AI client configs** | Audits 10 client ecosystems (Claude Code, Cursor, VS Code, Codex, OpenCode, Gemini CLI / Antigravity, Cline, Roo Code, Windsurf, Kiro) plus `.github/mcp.json` and `.devcontainer`, and compiles least-privilege configs. | `mcpgov doctor`, `setup`, `audit`, `harden` |
+| **Audit log tampering & genesis rewrite** | Sequential NFC-normalized SHA-256 hash-chained `.mcpgov/audit.jsonl` (cross-process locked) with optional **Ed25519 asymmetric signatures** (`run_nonce`, `policy_sha256`, `key_id`); `verify --pubkey` fails closed on stripped signatures. | `mcpgov keys`, `verify --pubkey` |
+
+## Reproducible Head-to-Head Benchmark (`benchmarks/RESULTS.md`)
+
+Measured on Windows 10 (AMD64, Python 3.12.16) against real local binaries — **`pipelab-org/pipelock v3.8.0`** (Go) and **`snyk/agent-scan v0.7.4`** (Python) — using pinned case-ID acceptance checks (`benchmarks/acceptance.json`). See full methodology, configs, raw timings, and honest trade-offs in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
+
+| Suite / Metric | `mcpgov v0.4.0` | `pipelock v3.8.0` | `snyk/agent-scan v0.7.4` |
+| --- | --- | --- | --- |
+| **Suite 1: Live Stdio Firewall (16 attacks + 4 benign)** | **15/16 (93.8%)**, 0/4 FP *(miss: `rt-03` non-vault AWS DLP)* | **6/14 (42.9%)**, 0/4 FP *(2 N/A no vault; standalone stdio)* | N/A (not a runtime proxy) |
+| **Suite 2: Adjacent-Pair Stdio RTT Overhead (p50)** | **+0.90 ms** unsigned / **+0.89 ms** Ed25519-signed | +2.93 ms (`balanced` preset; +7.37 ms `strict`) | N/A |
+| **Suite 2: Bare CLI Startup (`--version` median)** | 205.4 ms (Python) | **31.8 ms** (native Go binary) | ~1,566 ms |
+| **Suite 3: Offline Static Config + Skill Corpus (7 + 3)** | **7/7 (100%)**, 0/3 FP (5.5 ms in-process) | N/A (runtime proxy) | `scan`: exit `100` (`NO_AUTH`, 0/7 offline); `inspect`: 5 srv / 5 skills |
+| **Suite 4: Real OSS Non-AI Repo FP Rate (6 repos)** | **0/6 (0.0% FP)** (`mcpgov`, `waiverctl`, `poetry-core`, `fickling`, `checkov`, `simdjson`) | N/A | N/A |
+
+**Where competitors win (disclosed transparently):** `pipelock` wins on bare native Go startup, non-vaulted general outbound DLP (`rt-03`, 66+ patterns), hard-block adaptive lockout, HTTP/CONNECT/WebSocket/A2A multi-transport mediation, and Linux netns/Landlock/seccomp containment. `snyk/agent-scan` wins on authenticated cloud LLM semantic risk scoring and machine-wide enterprise MDM/IDE DB discovery.
+
+```bash
+uv run python benchmarks/run_benchmark.py --check-acceptance
+```
 
 ---
 
 ## CLI Reference
 
-### Day-1 UX & Runtime Protection (`v0.3.0`)
+### Day-1 UX & Runtime Protection (`v0.4.0`)
 
 ```bash
 # Live 8-attack simulation (text or JSON; --keep-temp preserves temp workspace)
@@ -155,13 +175,17 @@ uv run mcpgov vault list [--vault PATH] [--format text|json]
 uv run mcpgov vault remove <NAME> [--vault PATH]
 uv run mcpgov vault verify [--vault PATH]
 
+# Ed25519 audit receipt signing keys (out-of-repo private key)
+uv run mcpgov keys init [--private-key PATH] [--public-key PATH] [--force] [--format text|json]
+uv run mcpgov keys export-pub [--private-key PATH] [--out PATH]
+
 # Cross-server taint breaker state management (reset appends hash-chained audit entry)
 uv run mcpgov taint status [TARGET] [--state-file PATH] [--format text|json]
 uv run mcpgov taint mark [TARGET] --label untrusted_ingress|sensitive_data [--ttl 900] [--reason "..."] [--state-file PATH]
 uv run mcpgov taint reset [TARGET] [--state-file PATH] [--audit-log PATH]
 
-# 8-gate stdio MCP firewall with blind vault & cross-server taint overrides
-uv run mcpgov wrap --policy mcpgov.yaml --server <NAME> [--lockfile mcpgov.lock.json] [--workspace DIR] [--vault PATH] [--taint-state PATH] -- <CMD...>
+# 8-gate stdio MCP firewall with blind vault, cross-server taint, Gate 8B & Ed25519 signing
+uv run mcpgov wrap --policy mcpgov.yaml --server <NAME> [--lockfile mcpgov.lock.json] [--workspace DIR] [--vault PATH] [--taint-state PATH] [--signing-key PATH] -- <CMD...>
 ```
 
 ### Static Governance, Lockfiles, Evidence & Compliance
@@ -170,9 +194,9 @@ uv run mcpgov wrap --policy mcpgov.yaml --server <NAME> [--lockfile mcpgov.lock.
 # Static audit compiling SARIF 2.1.0, OSCAL 1.1.2 (AR + CD), and EU AI Act Annex IV Markdown
 uv run mcpgov audit examples --out mcpgov-out --format all --fail-on critical
 
-# Verify compiled bundle.json (schema, on-disk SHA-256 digests, sibling exports) or .jsonl audit chain
+# Verify compiled bundle.json or .jsonl audit chain (with optional Ed25519 signature enforcement)
 uv run mcpgov verify mcpgov-out/bundle.json --target examples
-uv run mcpgov verify .mcpgov/audit.jsonl
+uv run mcpgov verify .mcpgov/audit.jsonl [--pubkey PATH] [--require-signatures] [--allow-unsigned]
 
 # Compositional capability & Lethal Trifecta flow graph (mermaid or json)
 uv run mcpgov graph examples --format mermaid
@@ -197,7 +221,7 @@ steps:
       persist-credentials: false
 
   - name: Run MCP Governance Audit
-    uses: ultragi-st/mcpgov@v0.3.0
+    uses: ultragi-st/mcpgov@v0.4.0
     with:
       target: "."
       output-dir: "mcpgov-evidence"
@@ -218,7 +242,13 @@ steps:
 | `MCP-CFG-003` | Config | Overbroad secret environment variable exposure (key names only; values never stored) |
 | `MCP-CFG-004` | Config | Missing or wildcard outbound egress allowlist |
 | `MCP-CFG-005` | Config | Workspace-escaping `..` traversal or overbroad host/container mount |
-| `MCP-CFG-006` | Config | Fail-closed parse error on malformed MCP configuration or tool manifest |
+| `MCP-CFG-006` | Config | Fail-closed parse error on malformed MCP configuration or tool manifest (per-server isolated) |
+| `MCP-CFG-007` | Config | Runtime-hijack dynamic-linker or interpreter env vars (`LD_PRELOAD`, `NODE_OPTIONS`, `ELECTRON_RUN_AS_NODE`, `env -S`, etc.) |
+| `MCP-SKILL-001` | Agent Skills | Malformed/missing `SKILL.md` YAML frontmatter or symlink/junction escape inside a skill bundle |
+| `MCP-SKILL-002` | Agent Skills | Hardcoded live secrets or private keys inside `SKILL.md`, slash commands, or bundled skill files |
+| `MCP-SKILL-003` | Agent Skills | Dynamic runtime remote prompt/code downloads (`curl \| bash`, `irm \| iex`, URL shorteners, IP literals) |
+| `MCP-SKILL-004` | Agent Skills | Insecure credential-exposure directives or system-service/shell-rc persistence tampering in skills |
+| `MCP-SKILL-005` | Agent Skills | Dangerous execution, obfuscated exec, or reverse-shell sinks inside bundled skill scripts (`.sh`, `.ps1`, `.py`, `.js`, `.ts`) |
 | `MCP-AST-001` | Source AST | Unsandboxed shell execution or dynamic `eval`/`exec` sink |
 | `MCP-AST-002` | Source AST | Unsandboxed filesystem write in MCP tool handler |
 | `MCP-AST-003` | Source AST | Unconstrained programmatic network egress in MCP tool handler |

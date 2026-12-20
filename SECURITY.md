@@ -4,9 +4,9 @@
 
 | Version | Supported |
 | --- | --- |
-| `0.3.x` | Yes |
-| `0.2.x` | Security fixes via upgrade to `0.3.x` |
-| `< 0.2.0` | No |
+| `0.4.x` | Yes |
+| `0.3.x` | Security fixes via upgrade to `0.4.x` |
+| `< 0.3.0` | No |
 
 ## Reporting a Vulnerability
 
@@ -45,9 +45,9 @@ Do not open public issues for unpatched vulnerabilities. Include a minimal repro
 - **Tamper-evident fail-closed integrity:** Every write seals canonical NFC-normalized JSON with `state_sha256`. Any corrupted JSON, missing field, or hash mismatch causes `TaintTracker` and `mcpgov taint status` to fail closed (treating the session as holding both `UNTRUSTED_INGRESS` and `SENSITIVE_DATA`).
 - **Audited resets & client-config defense:** `mcpgov taint reset` appends a hash-chained `taint_reset` record to `.mcpgov/audit.jsonl`. Hardened client policies (`mcpgov setup` / `mcpgov harden`) deny agent read/write access to `.mcpgov/**` and block agent invocation of `mcpgov taint reset*` and `mcpgov vault *`.
 
-### Runtime Stdio Firewall (`mcpgov wrap`)
+### Runtime Stdio Firewall (`mcpgov wrap`, Gate 8B & Ed25519 Signed Receipts)
 
-- **What `wrap` enforces:** Scrubbed child `env` and `cwd` (`shell=False`), spawn-time blind `env_secrets`, `initialize` capability stripping, live `tools/list` projection and lockfile SHA-256 drift blocking, `tools/call`, `resources/read`, and `prompts/get` rate/size/batch/allow/deny/read-only gates, deep argument validation (`path_jail` with `realpath` containment and NTFS ADS/UNC blocking, `sql_read_only` lexer, `no_shell_meta`, `url_allow_domains`, plus post-substitution re-validation), cross-server taint circuit breaker, call-time blind secret resolution, reverse `sampling`/`elicitation` blocking, multi-encoding `stdout` + `stderr` secret scrubbing + regex redaction, and cross-process locked SHA-256 hash-chained `.mcpgov/audit.jsonl`.
+- **What `wrap` enforces:** Scrubbed child `env` and `cwd` (`shell=False`), spawn-time blind `env_secrets`, `initialize` capability stripping, live `tools/list` projection and lockfile SHA-256 drift blocking, `tools/call`, `resources/read`, and `prompts/get` rate/size/batch/allow/deny/read-only gates, deep argument validation (`path_jail` with `realpath` containment and NTFS ADS/UNC blocking, `sql_read_only` lexer, `no_shell_meta`, `url_allow_domains`, plus post-substitution re-validation), cross-server taint circuit breaker, call-time blind secret resolution, reverse `sampling`/`elicitation` blocking, multi-encoding `stdout` + `stderr` secret scrubbing + regex redaction, **Gate 8B linear $O(N)$ runtime prompt-injection & Unicode-Tag/BiDi/homoglyph guard** across `initialize` results, `result`, `_meta`, and `error` (auto-marking `UNTRUSTED_INGRESS`), and cross-process locked NFC-normalized SHA-256 hash-chained `.mcpgov/audit.jsonl` with optional **Ed25519 asymmetric signatures** (`mcpgov keys init`, `wrap --signing-key`, `verify --pubkey` failing closed on signature-stripping downgrades).
 - **Threat boundary:** `mcpgov wrap` mediates spawn environment and JSON-RPC 2.0 stdio frames. It is **not** a kernel syscall sandbox and cannot stop an already-compromised or malicious child binary from making direct OS syscalls or opening out-of-band sockets to exfiltrate data or secrets it was legitimately authorized to receive. Pair `wrap` with native OS sandboxing (Seatbelt, Bubblewrap, Windows AppContainer, or containers) when running untrusted binaries.
 
 ### In-Scope Vulnerabilities
