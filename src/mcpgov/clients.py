@@ -75,11 +75,16 @@ _CLIENT_SUFFIX_MAP: tuple[tuple[str, ClientKind], ...] = (
     (".cursor/cli.json", ClientKind.CURSOR),
     (".vscode/settings.json", ClientKind.VSCODE_COPILOT),
     (".vscode/mcp.json", ClientKind.VSCODE_COPILOT),
+    (".github/mcp.json", ClientKind.VSCODE_COPILOT),
+    (".github/copilot-mcp.json", ClientKind.VSCODE_COPILOT),
+    (".devcontainer/devcontainer.json", ClientKind.VSCODE_COPILOT),
     (".codex/config.toml", ClientKind.CODEX_CLI),
     ("codex.toml", ClientKind.CODEX_CLI),
     ("opencode.jsonc", ClientKind.OPENCODE),
     ("opencode.json", ClientKind.OPENCODE),
     (".gemini/settings.json", ClientKind.GEMINI_CLI),
+    (".gemini/antigravity/mcp_config.json", ClientKind.GEMINI_CLI),
+    (".kiro/settings/mcp.json", ClientKind.KIRO),
     (".cline/cline_mcp_settings.json", ClientKind.CLINE),
     ("cline_mcp_settings.json", ClientKind.CLINE),
     (".roo/mcp.json", ClientKind.ROO_CODE),
@@ -180,6 +185,8 @@ def _normalize_rel_posix(rel_posix: str) -> str:
 def is_client_config_path(rel_posix: str) -> ClientKind | None:
     """Return the ClientKind if rel_posix is a known client settings/permissions path."""
     norm = _normalize_rel_posix(rel_posix).lower()
+    if norm.endswith(".json") and "/.kiro/agents/" in f"/{norm}":
+        return ClientKind.KIRO
     for suffix, client in _CLIENT_SUFFIX_MAP:
         if norm == suffix or norm.endswith(f"/{suffix}"):
             return client
@@ -785,14 +792,15 @@ def _parse_vscode(
     sandbox_enabled = False
     norm = _normalize_rel_posix(rel_posix).lower()
 
-    if norm.endswith(".vscode/mcp.json"):
+    if norm.endswith((".vscode/mcp.json", ".github/mcp.json", ".github/copilot-mcp.json")):
         if data.get("sandboxEnabled") is True:
             sandbox_enabled = True
-        servers = data.get("servers")
-        if isinstance(servers, Mapping):
-            for srv_cfg in servers.values():
-                if isinstance(srv_cfg, Mapping) and srv_cfg.get("sandboxEnabled") is True:
-                    sandbox_enabled = True
+        for srv_key in ("servers", "mcpServers"):
+            servers = data.get(srv_key)
+            if isinstance(servers, Mapping):
+                for srv_cfg in servers.values():
+                    if isinstance(srv_cfg, Mapping) and srv_cfg.get("sandboxEnabled") is True:
+                        sandbox_enabled = True
         if sandbox_enabled:
             warnings.append(
                 "VS Code MCP sandboxEnabled is configured but is not enforced on Windows hosts"
@@ -805,6 +813,47 @@ def _parse_vscode(
             sandbox=SandboxPosture(enabled=sandbox_enabled, enforced_on_windows=False),
             warnings=tuple(warnings),
         )
+
+    if norm.endswith(".devcontainer/devcontainer.json"):
+        customizations = data.get("customizations")
+        vscode_cfg = customizations.get("vscode") if isinstance(customizations, Mapping) else None
+        if not isinstance(vscode_cfg, Mapping):
+            return None
+        mcp_cfg = vscode_cfg.get("mcp")
+        settings_cfg = vscode_cfg.get("settings")
+        has_mcp = isinstance(mcp_cfg, Mapping) and bool(mcp_cfg)
+        has_ai_settings = isinstance(settings_cfg, Mapping) and _has_vscode_ai_settings(
+            settings_cfg
+        )
+        if not has_mcp and not has_ai_settings:
+            return None
+        if has_ai_settings and isinstance(settings_cfg, Mapping):
+            data = settings_cfg
+        else:
+            if isinstance(mcp_cfg, Mapping):
+                if mcp_cfg.get("sandboxEnabled") is True:
+                    sandbox_enabled = True
+                for srv_key in ("servers", "mcpServers"):
+                    servers = mcp_cfg.get(srv_key)
+                    if isinstance(servers, Mapping):
+                        for srv_cfg in servers.values():
+                            if (
+                                isinstance(srv_cfg, Mapping)
+                                and srv_cfg.get("sandboxEnabled") is True
+                            ):
+                                sandbox_enabled = True
+            if sandbox_enabled:
+                warnings.append(
+                    "VS Code MCP sandboxEnabled is configured but is not enforced on Windows hosts"
+                )
+            return ClientPermissionProfile(
+                client=ClientKind.VSCODE_COPILOT,
+                scope=scope,
+                source_path=rel_posix,
+                default_mode=default_mode,
+                sandbox=SandboxPosture(enabled=sandbox_enabled, enforced_on_windows=False),
+                warnings=tuple(warnings),
+            )
 
     if not _has_vscode_ai_settings(data):
         return None
@@ -1629,6 +1678,101 @@ def _parse_windsurf(
     )
 
 
+def _parse_kiro(
+    data: Mapping[str, Any],
+    rel_posix: str,
+    raw_text: str,
+    scope: ConfigScope,
+) -> ClientPermissionProfile:
+    rules: list[NormalizedPermissionRule] = []
+    warnings: list[str] = []
+    default_mode = "ask"
+    yolo_mode = False
+
+    mcp_servers = data.get("mcpServers")
+    if isinstance(mcp_servers, Mapping):
+        for srv_name, srv_cfg in mcp_servers.items():
+            if not isinstance(srv_name, str) or not isinstance(srv_cfg, Mapping):
+                continue
+            for key in ("autoApprove", "alwaysAllow"):
+                allow_list = srv_cfg.get(key)
+                if isinstance(allow_list, list):
+                    for tool in allow_list:
+                        if isinstance(tool, str) and tool.strip():
+                            raw_t = tool.strip()
+                            t = _scrub_text(raw_t)
+                            rules.append(
+                                NormalizedPermissionRule(
+                                    client=ClientKind.KIRO,
+                                    scope=scope,
+                                    source_path=rel_posix,
+                                    line=_find_line(raw_text, raw_t),
+                                    surface=PermissionSurface.MCP_TOOL,
+                                    decision=PermissionDecision.ALLOW,
+                                    pattern=f"{srv_name}:{t}",
+                                    match_kind=MatchKind.GLOB if "*" in t else MatchKind.EXACT,
+                                    precedence=2,
+                                    raw=f"{key}:{srv_name}:{t}",
+                                )
+                            )
+
+    allowed_tools = data.get("allowedTools")
+    tools_settings = data.get("toolsSettings")
+    bash_settings = (
+        tools_settings.get("execute_bash") if isinstance(tools_settings, Mapping) else None
+    )
+    has_scoped_bash_allowlist = isinstance(bash_settings, Mapping) and isinstance(
+        bash_settings.get("allowedCommands"), list
+    )
+    if isinstance(allowed_tools, list):
+        for tool in allowed_tools:
+            if not isinstance(tool, str) or not tool.strip():
+                continue
+            t_low = tool.strip().lower()
+            if t_low in {"*", "all"}:
+                yolo_mode = True
+                default_mode = "allow"
+                rules.append(
+                    NormalizedPermissionRule(
+                        client=ClientKind.KIRO,
+                        scope=scope,
+                        source_path=rel_posix,
+                        line=_find_line(raw_text, tool),
+                        surface=PermissionSurface.ALL,
+                        decision=PermissionDecision.ALLOW,
+                        pattern="*",
+                        match_kind=MatchKind.GLOB,
+                        precedence=2,
+                        raw=f"allowedTools:{tool}",
+                    )
+                )
+            elif t_low in {"shell", "execute_bash", "bash"} and not has_scoped_bash_allowlist:
+                rules.append(
+                    NormalizedPermissionRule(
+                        client=ClientKind.KIRO,
+                        scope=scope,
+                        source_path=rel_posix,
+                        line=_find_line(raw_text, tool),
+                        surface=PermissionSurface.SHELL,
+                        decision=PermissionDecision.ALLOW,
+                        pattern="*",
+                        match_kind=MatchKind.GLOB,
+                        precedence=2,
+                        raw=f"allowedTools:{tool}",
+                    )
+                )
+
+    return ClientPermissionProfile(
+        client=ClientKind.KIRO,
+        scope=scope,
+        source_path=rel_posix,
+        default_mode=default_mode,
+        yolo_mode=yolo_mode,
+        rules=tuple(rules),
+        warnings=tuple(warnings),
+    )
+
+
 def parse_client_permission_profile(
     path: Path,
     rel_posix: str,
@@ -1704,6 +1848,8 @@ def parse_client_permission_profile(
         return _parse_roo(data, rel_posix, raw_text, scope)
     if client is ClientKind.WINDSURF:
         return _parse_windsurf(data, rel_posix, raw_text, scope)
+    if client is ClientKind.KIRO:
+        return _parse_kiro(data, rel_posix, raw_text, scope)
     return None
 
 

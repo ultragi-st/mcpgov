@@ -89,6 +89,8 @@ class ArtifactKind(StrEnum):
     SOURCE_PYTHON = "source_python"
     SOURCE_TS = "source_ts"
     SOURCE_JS = "source_js"
+    SKILL_BUNDLE = "skill_bundle"
+    SKILL_SCRIPT = "skill_script"
     POLICY = "policy"
     OTHER = "other"
 
@@ -162,6 +164,7 @@ class ClientKind(StrEnum):
     CLINE = "cline"
     ROO_CODE = "roo_code"
     WINDSURF = "windsurf"
+    KIRO = "kiro"
 
 
 class ConfigScope(StrEnum):
@@ -268,6 +271,38 @@ class ToolAnnotationHint(_FrozenModel):
     open_world_hint: bool | None = None
     description: str = ""
     input_schema: dict[str, Any] = Field(default_factory=dict)
+
+
+class SkillIndicator(_FrozenModel):
+    """Sanitized static security indicator extracted from a skill bundle or slash command."""
+
+    rule_id: NonEmptyStr
+    kind: NonEmptyStr
+    source_path: NonEmptyStr
+    line: int | None = Field(default=None, ge=1)
+    severity: Severity
+    detail: NonEmptyStr
+    matched_label: str = ""
+
+
+class SkillBundleSpec(_FrozenModel):
+    """Normalized static specification of an Agent Skill or slash-command bundle."""
+
+    name: NonEmptyStr
+    description: str = ""
+    entry_path: NonEmptyStr
+    root_dir: NonEmptyStr
+    ecosystem: NonEmptyStr = "generic"
+    is_slash_command: bool = False
+    has_frontmatter: bool = False
+    frontmatter_error: str | None = None
+    bundled_files: tuple[NonEmptyStr, ...] = ()
+    scripts: tuple[NonEmptyStr, ...] = ()
+    references: tuple[NonEmptyStr, ...] = ()
+    assets: tuple[NonEmptyStr, ...] = ()
+    symlink_escapes: tuple[NonEmptyStr, ...] = ()
+    indicators: tuple[SkillIndicator, ...] = ()
+    metadata: ImmutableStrMap = Field(default_factory=_empty_str_map)
 
 
 class ArtifactDigest(_FrozenModel):
@@ -379,6 +414,7 @@ class AuditBundle(_FrozenModel):
     findings: tuple[Finding, ...] = ()
     assessments: tuple[ControlAssessment, ...] = ()
     client_profiles: tuple[ClientPermissionProfile, ...] = ()
+    skills: tuple[SkillBundleSpec, ...] = ()
     metadata: ImmutableStrMap = Field(default_factory=_empty_str_map)
 
     @field_validator("generated_at")

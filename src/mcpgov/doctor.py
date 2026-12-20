@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,7 +23,7 @@ from mcpgov.lock import (
     verify_lockfile_integrity,
 )
 from mcpgov.models import Finding, McpServerSpec, Severity, TransportKind
-from mcpgov.policy import PolicyConfig, verify_audit_jsonl
+from mcpgov.policy import PolicyConfig, verify_audit_jsonl_detailed
 from mcpgov.taint import get_taint_status
 from mcpgov.wrap import load_policy_dict
 
@@ -48,6 +49,7 @@ _RULE_BUCKET_MAP: dict[str, str] = {
     "MCP-AST-003": BUCKET_EXFILTRATION,
     # Bucket 2: Exposed Secrets & API Keys
     "MCP-CFG-003": BUCKET_SECRETS,
+    "MCP-SKILL-002": BUCKET_SECRETS,
     # Bucket 3: Unsafe Auto-Execution & Sandbox Escapes
     "MCP-AGENT-001": BUCKET_EXECUTION,
     "MCP-AGENT-002": BUCKET_EXECUTION,
@@ -57,13 +59,18 @@ _RULE_BUCKET_MAP: dict[str, str] = {
     "MCP-PERM-002": BUCKET_EXECUTION,
     "MCP-CFG-001": BUCKET_EXECUTION,
     "MCP-CFG-005": BUCKET_EXECUTION,
+    "MCP-CFG-007": BUCKET_EXECUTION,
     "MCP-AST-001": BUCKET_EXECUTION,
     "MCP-AST-002": BUCKET_EXECUTION,
+    "MCP-SKILL-004": BUCKET_EXECUTION,
+    "MCP-SKILL-005": BUCKET_EXECUTION,
     # Bucket 4: Tool Rug-Pulls & Hidden Prompt Injection
     "MCP-INJ-001": BUCKET_RUG_PULL,
     "MCP-SCHEMA-001": BUCKET_RUG_PULL,
     "MCP-SC-001": BUCKET_RUG_PULL,
     "MCP-SC-002": BUCKET_RUG_PULL,
+    "MCP-SKILL-001": BUCKET_RUG_PULL,
+    "MCP-SKILL-003": BUCKET_RUG_PULL,
     # Bucket 5: Transport & Config Hygiene
     "MCP-CFG-002": BUCKET_HYGIENE,
     "MCP-CFG-006": BUCKET_HYGIENE,
@@ -135,6 +142,7 @@ class DoctorReport:
     taint_status: str
     issues_by_bucket: dict[str, list[DoctorIssue]]
     recommendations: tuple[str, ...]
+    skills_detected: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the doctor report into a JSON-compatible dictionary."""
@@ -145,6 +153,7 @@ class DoctorReport:
             "has_ai_surface": self.has_ai_surface,
             "clients_detected": list(self.clients_detected),
             "servers_detected": list(self.servers_detected),
+            "skills_detected": list(self.skills_detected),
             "lockfile_status": self.lockfile_status,
             "policy_status": self.policy_status,
             "wrapped_servers": self.wrapped_servers,
@@ -301,17 +310,90 @@ def _inspect_vault(vault_path: Path) -> tuple[int, str | None]:
     return 0, None
 
 
-def _inspect_audit_log(audit_path: Path) -> tuple[str, str | None]:
+def _resolve_signing_pubkey_candidate(
+    signing_cfg: Mapping[str, Any],
+    base_dir: Path | None,
+) -> tuple[Path, Path | None]:
+    """Return ``(expected_pub_path, private_key_fallback_path)`` for signing verification."""
+    from mcpgov.signing import DEFAULT_SIGNING_KEY_NAME, default_signing_key_dir
+
+    raw_key_path = signing_cfg.get("key_path")
+    if isinstance(raw_key_path, str) and raw_key_path.strip():
+        kp = Path(raw_key_path.strip()).expanduser()
+        if not kp.is_absolute() and base_dir is not None:
+            kp = base_dir / kp
+        if kp.name.lower().endswith(".pub.pem"):
+            return kp, None
+        pub_candidate = (
+            kp.with_suffix(".pub.pem") if kp.suffix.lower() == ".pem" else Path(f"{kp}.pub.pem")
+        )
+        return pub_candidate, kp
+
+    key_dir = default_signing_key_dir()
+    return (
+        key_dir / f"{DEFAULT_SIGNING_KEY_NAME}.pub.pem",
+        key_dir / f"{DEFAULT_SIGNING_KEY_NAME}.pem",
+    )
+
+
+def _inspect_audit_log(
+    audit_path: Path,
+    *,
+    base_dir: Path | None = None,
+    policy_dict: Mapping[str, Any] | None = None,
+) -> tuple[str, str | None]:
     """Return ``(status, error_if_tampered)``."""
     if not audit_path.is_file():
         return "none", None
+
+    signing_cfg = policy_dict.get("signing") if isinstance(policy_dict, Mapping) else None
+    signing_required = isinstance(signing_cfg, Mapping) and (
+        bool(signing_cfg.get("enabled")) or bool(signing_cfg.get("require_signatures"))
+    )
+
     try:
-        ok, errors = verify_audit_jsonl(audit_path)
+        if not signing_required:
+            detail = verify_audit_jsonl_detailed(audit_path)
+        else:
+            assert isinstance(signing_cfg, Mapping)
+            pub_candidate, priv_fallback = _resolve_signing_pubkey_candidate(signing_cfg, base_dir)
+            if pub_candidate.exists() or pub_candidate.is_symlink() or priv_fallback is None:
+                detail = verify_audit_jsonl_detailed(
+                    audit_path,
+                    pubkey_path=pub_candidate,
+                    require_signatures=True,
+                )
+            elif priv_fallback.exists() or priv_fallback.is_symlink():
+                from mcpgov.signing import SigningError, export_public_key_pem
+
+                try:
+                    pub_pem = export_public_key_pem(priv_fallback)
+                except (SigningError, OSError, ValueError) as exc:
+                    return (
+                        "tampered",
+                        f"Failed to derive Ed25519 public key from {priv_fallback}: {exc}",
+                    )
+                with tempfile.TemporaryDirectory(prefix="mcpgov-pub-") as tmp_dir:
+                    derived_pub = Path(tmp_dir) / "derived.pub.pem"
+                    derived_pub.write_text(pub_pem, encoding="ascii")
+                    detail = verify_audit_jsonl_detailed(
+                        audit_path,
+                        pubkey_path=derived_pub,
+                        require_signatures=True,
+                    )
+            else:
+                detail = verify_audit_jsonl_detailed(
+                    audit_path,
+                    pubkey_path=pub_candidate,
+                    require_signatures=True,
+                )
     except (OSError, UnicodeDecodeError) as exc:
         return "tampered", str(exc)
-    if ok:
+
+    if detail["valid"]:
         return "ok", None
-    return "tampered", errors[0] if errors else "audit hash-chain verification failed"
+    errors = detail.get("errors") or []
+    return "tampered", str(errors[0]) if errors else "audit hash-chain verification failed"
 
 
 def _inspect_session_taint(taint_path: Path) -> tuple[str, str | None]:
@@ -452,11 +534,13 @@ def run_doctor(target: Path) -> DoctorReport:
         instruction_hints=ingest.instruction_hints,
         tool_annotations=ingest.tool_annotations,
         parse_errors=ingest.parse_errors,
+        skills=ingest.skills,
         target_root=base_dir,
     )
 
     clients_detected = tuple(sorted({p.client.value for p in ingest.client_profiles}))
     servers_detected = tuple(sorted({s.name for s in ingest.servers}))
+    skills_detected = tuple(sorted({s.name for s in ingest.skills}))
 
     active_stdio = [
         s
@@ -477,7 +561,11 @@ def run_doctor(target: Path) -> DoctorReport:
 
     audit_rel_cfg = policy_dict.get("audit_log") if isinstance(policy_dict, dict) else None
     audit_path, audit_rel = _resolve_contained_path(base_dir, audit_rel_cfg, ".mcpgov/audit.jsonl")
-    audit_log_status, audit_err = _inspect_audit_log(audit_path)
+    audit_log_status, audit_err = _inspect_audit_log(
+        audit_path,
+        base_dir=base_dir,
+        policy_dict=policy_dict,
+    )
 
     vault_rel_cfg = policy_dict.get("vault") if isinstance(policy_dict, dict) else None
     vault_path, vault_rel = _resolve_contained_path(
@@ -502,6 +590,7 @@ def run_doctor(target: Path) -> DoctorReport:
         ingest.servers
         or ingest.client_profiles
         or ingest.instruction_hints
+        or ingest.skills
         or bundle.findings
         or integrity_compromised
         or policy_status != "missing"
@@ -537,6 +626,7 @@ def run_doctor(target: Path) -> DoctorReport:
             taint_status=taint_status,
             issues_by_bucket=issues_by_bucket,
             recommendations=recommendations,
+            skills_detected=skills_detected,
         )
 
     for finding in bundle.findings:
@@ -790,6 +880,7 @@ def run_doctor(target: Path) -> DoctorReport:
         taint_status=taint_status,
         issues_by_bucket=issues_by_bucket,
         recommendations=recommendations,
+        skills_detected=skills_detected,
     )
 
 
@@ -810,10 +901,11 @@ def format_doctor_text(report: DoctorReport, *, verbose: bool = False) -> str:
     lines.append(f"Score: {report.score}/100 (Grade {report.grade})")
     clients_str = ", ".join(report.clients_detected) if report.clients_detected else "none"
     servers_str = ", ".join(report.servers_detected) if report.servers_detected else "none"
+    skills_suffix = f" | {len(report.skills_detected)} skill(s)" if report.skills_detected else ""
     lines.append(
         f"Surface: {len(report.clients_detected)} client(s) [{clients_str}] | "
         f"{len(report.servers_detected)} server(s) [{servers_str}] | "
-        f"Wrapped: {report.wrapped_servers}/{report.total_stdio_servers} stdio"
+        f"Wrapped: {report.wrapped_servers}/{report.total_stdio_servers} stdio{skills_suffix}"
     )
     lines.append(
         f"Posture: lockfile={report.lockfile_status} | policy={report.policy_status} | "

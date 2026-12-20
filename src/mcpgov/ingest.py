@@ -5,7 +5,9 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import math
 import re
+import shlex
 import tomllib
 import warnings
 from collections.abc import Mapping, Sequence
@@ -13,6 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
+
+import yaml  # type: ignore[import-untyped]
 
 from mcpgov.clients import is_client_config_path, parse_client_permission_profile
 from mcpgov.jsonc import loads_jsonc
@@ -23,6 +27,9 @@ from mcpgov.models import (
     ClientPermissionProfile,
     InstructionFindingHint,
     McpServerSpec,
+    Severity,
+    SkillBundleSpec,
+    SkillIndicator,
     ToolAnnotationHint,
     TransportKind,
 )
@@ -92,7 +99,11 @@ _MCP_CONFIG_REL_SUFFIXES: tuple[str, ...] = (
     ".codeium/windsurf/mcp_config.json",
     ".cline/cline_mcp_settings.json",
     ".roo/mcp.json",
+    ".github/mcp.json",
     ".github/copilot-mcp.json",
+    ".kiro/settings/mcp.json",
+    ".gemini/antigravity/mcp_config.json",
+    ".agent/mcp.json",
 )
 
 _CLIENT_CONFIG_NAMES: frozenset[str] = frozenset({"managed-settings.json"})
@@ -250,19 +261,22 @@ _SENSITIVE_MULTI_HEADER_RE = re.compile(
 _SENSITIVE_HEADER_VALUE_RE = re.compile(r"\b(?:Bearer|Token|Basic|Api-Key)\s+\S+", re.IGNORECASE)
 
 _LITERAL_SECRET_RE = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)|"
-    r"(?<![A-Za-z0-9_-])(?:"
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)|"
+    r"(?<![A-Za-z0-9])(?:"
     r"sk-ant-[A-Za-z0-9_-]{6,}|"
-    r"sk-(?:proj-)?[A-Za-z0-9_-]{10,}|"
+    r"sk-proj-[A-Za-z0-9_-]{10,}|"
     r"ghp_[A-Za-z0-9_]{8,}|"
     r"github_pat_[A-Za-z0-9_]{10,}|"
-    r"gh[ousr]_[A-Za-z0-9_]{8,}|"
     r"glpat-[A-Za-z0-9_-]{15,}|"
-    r"npm_[A-Za-z0-9]{20,}|"
     r"AIza[0-9A-Za-z_-]{35}|"
-    r"pypi-[A-Za-z0-9_-]{20,}|"
     r"xox[baprs]-[A-Za-z0-9-]{8,}|"
-    r"AKIA[0-9A-Z]{16}|"
+    r"(?:AKIA|ASIA)[0-9A-Z]{16}"
+    r")(?![A-Za-z0-9])|"
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"sk-[A-Za-z0-9_-]{10,}|"
+    r"gh[ousr]_[A-Za-z0-9_]{8,}|"
+    r"npm_[A-Za-z0-9]{20,}|"
+    r"pypi-[A-Za-z0-9_-]{20,}|"
     r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
     r")(?![A-Za-z0-9])|"
     r"(?<![A-Za-z0-9-])(?i:(?:Pwd|Password))=(?!(?:\*\*\*|<redacted>|<REDACTED>)(?:[;\s\"']|$))[^;\s\"']+"
@@ -500,6 +514,7 @@ class ExtendedIngestResult:
     instruction_hints: tuple[InstructionFindingHint, ...] = ()
     tool_annotations: tuple[ToolAnnotationHint, ...] = ()
     parse_errors: tuple[IngestParseError, ...] = ()
+    skills: tuple[SkillBundleSpec, ...] = ()
 
 
 @dataclass
@@ -571,14 +586,55 @@ def _is_tool_manifest_file(file_path: Path) -> bool:
     )
 
 
+def _is_kiro_agent_path(rel_posix_lower: str) -> bool:
+    return rel_posix_lower.endswith(".json") and "/.kiro/agents/" in f"/{rel_posix_lower}"
+
+
+def _is_devcontainer_mcp_file(file_path: Path) -> bool:
+    try:
+        if file_path.stat().st_size > _MAX_SCAN_BYTES:
+            return False
+        raw = file_path.read_text(encoding="utf-8", errors="replace")
+        data = loads_jsonc(raw)
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, Mapping):
+        return False
+    customizations = data.get("customizations")
+    if not isinstance(customizations, Mapping):
+        return False
+    vscode_cfg = customizations.get("vscode")
+    if not isinstance(vscode_cfg, Mapping):
+        return False
+    mcp_cfg = vscode_cfg.get("mcp")
+    return isinstance(mcp_cfg, Mapping) and bool(mcp_cfg)
+
+
+def _is_claude_command_path(rel_posix_lower: str) -> bool:
+    parts = PurePosixPath(rel_posix_lower).parts
+    if len(parts) < 3 or not parts[-1].endswith(".md"):
+        return False
+    for idx in range(len(parts) - 2):
+        if parts[idx] == ".claude" and parts[idx + 1] == "commands":
+            return True
+    return False
+
+
 def classify_artifact(file_path: Path, root: Path) -> ArtifactKind | None:
     """Classify a repository file into an ArtifactKind, or None if not relevant."""
     name_lower = file_path.name.lower()
     rel_posix_lower = file_path.relative_to(root).as_posix().lower()
 
-    if name_lower in _MCP_CONFIG_NAMES or _matches_rel_suffix(
-        rel_posix_lower, _MCP_CONFIG_REL_SUFFIXES
+    if (
+        name_lower in _MCP_CONFIG_NAMES
+        or _matches_rel_suffix(rel_posix_lower, _MCP_CONFIG_REL_SUFFIXES)
+        or _is_kiro_agent_path(rel_posix_lower)
     ):
+        return ArtifactKind.MCP_CONFIG
+    if (
+        rel_posix_lower == ".devcontainer/devcontainer.json"
+        or rel_posix_lower.endswith("/.devcontainer/devcontainer.json")
+    ) and _is_devcontainer_mcp_file(file_path):
         return ArtifactKind.MCP_CONFIG
     if name_lower in _CLIENT_CONFIG_NAMES or _matches_rel_suffix(
         rel_posix_lower, _CLIENT_CONFIG_REL_SUFFIXES
@@ -590,6 +646,8 @@ def classify_artifact(file_path: Path, root: Path) -> ArtifactKind | None:
         or (rel_posix_lower.endswith(".mdc") and "/.cursor/rules/" in f"/{rel_posix_lower}")
     ):
         return ArtifactKind.INSTRUCTION
+    if _is_claude_command_path(rel_posix_lower):
+        return ArtifactKind.SKILL_BUNDLE
     if name_lower in _LOCKFILE_NAMES:
         return ArtifactKind.LOCKFILE
 
@@ -890,15 +948,238 @@ def _scrub_literal_secrets(text: str) -> tuple[str, bool]:
     return cleaned, had_secret
 
 
+_ENV_WRAPPER_NO_ARG_LONG_FLAGS: frozenset[str] = frozenset(
+    {"--ignore-environment", "--null", "--debug"}
+)
+_ENV_WRAPPER_NO_ARG_SHORT_CHARS: frozenset[str] = frozenset({"i", "0", "v"})
+_MAX_ENV_SPLIT_DEPTH: int = 4
+
+
+def _command_basename_lower(command: str | None) -> str:
+    if not command:
+        return ""
+    base = command.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return base
+
+
+def _split_env_string(raw_split: str) -> list[str]:
+    try:
+        return shlex.split(raw_split)
+    except ValueError:
+        return raw_split.split()
+
+
+def _process_env_split_string(
+    raw_split: str,
+    *,
+    _depth: int = 0,
+) -> tuple[str, set[str], bool, bool]:
+    """Parse an `env -S/--split-string` payload, extracting env keys and sanitizing values."""
+    if _depth >= _MAX_ENV_SPLIT_DEPTH:
+        cleaned, had_secret = _scrub_literal_secrets(raw_split)
+        return cleaned, set(), had_secret, False
+    sub_tokens = _split_env_string(raw_split)
+    prefix_san, env_keys, has_secret, next_idx, hit_target_cmd = _consume_env_wrapper_prefix(
+        sub_tokens,
+        _depth=_depth + 1,
+    )
+    if next_idx < len(sub_tokens):
+        rest_san, rest_keys, rest_sec = _sanitize_args_and_extract_env(
+            sub_tokens[next_idx:],
+            command=None,
+        )
+        env_keys.update(rest_keys)
+        has_secret = has_secret or rest_sec
+        prefix_san.extend(rest_san)
+    return " ".join(prefix_san), env_keys, has_secret, hit_target_cmd
+
+
+def _consume_env_wrapper_prefix(
+    tokens: Sequence[str],
+    *,
+    _depth: int = 0,
+) -> tuple[list[str], set[str], bool, int, bool]:
+    """Consume leading `env` wrapper flags and KEY=VALUE assignments prior to target command."""
+    sanitized: list[str] = []
+    env_keys: set[str] = set()
+    has_secret = False
+    options_done = False
+    hit_target_cmd = False
+
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if not options_done:
+            if tok == "--":
+                sanitized.append(tok)
+                options_done = True
+                i += 1
+                continue
+            if tok == "-" or tok in _ENV_WRAPPER_NO_ARG_LONG_FLAGS:
+                sanitized.append(tok)
+                i += 1
+                continue
+            if tok in {"-u", "--unset", "-C", "--chdir"}:
+                sanitized.append(tok)
+                if i + 1 < len(tokens):
+                    cleaned_val, val_sec = _scrub_literal_secrets(tokens[i + 1])
+                    has_secret = has_secret or val_sec
+                    sanitized.append(cleaned_val)
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if tok.startswith(("--unset=", "--chdir=")):
+                cleaned_tok, tok_sec = _scrub_literal_secrets(tok)
+                has_secret = has_secret or tok_sec
+                sanitized.append(cleaned_tok)
+                i += 1
+                continue
+            if tok in {"-S", "--split-string"}:
+                sanitized.append(tok)
+                if i + 1 < len(tokens):
+                    sub_san, sub_keys, sub_sec, sub_hit_cmd = _process_env_split_string(
+                        tokens[i + 1],
+                        _depth=_depth,
+                    )
+                    env_keys.update(sub_keys)
+                    has_secret = has_secret or sub_sec
+                    sanitized.append(sub_san)
+                    i += 2
+                    if sub_hit_cmd:
+                        hit_target_cmd = True
+                        break
+                else:
+                    i += 1
+                continue
+            if tok.startswith("--split-string="):
+                raw_split = tok[len("--split-string=") :]
+                sub_san, sub_keys, sub_sec, sub_hit_cmd = _process_env_split_string(
+                    raw_split,
+                    _depth=_depth,
+                )
+                env_keys.update(sub_keys)
+                has_secret = has_secret or sub_sec
+                sanitized.append(f"--split-string={sub_san}")
+                i += 1
+                if sub_hit_cmd:
+                    hit_target_cmd = True
+                    break
+                continue
+            if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+                short_body = tok[1:]
+                idx_ch = 0
+                recognized_short = True
+                consumed_next = False
+                short_hit_cmd = False
+                sanitized_short = tok
+                while idx_ch < len(short_body):
+                    ch = short_body[idx_ch]
+                    if ch in _ENV_WRAPPER_NO_ARG_SHORT_CHARS:
+                        idx_ch += 1
+                        continue
+                    if ch in {"u", "C"}:
+                        if idx_ch + 1 < len(short_body):
+                            prefix = tok[: 1 + idx_ch + 1]
+                            attached = short_body[idx_ch + 1 :]
+                            cleaned_att, att_sec = _scrub_literal_secrets(attached)
+                            has_secret = has_secret or att_sec
+                            sanitized_short = f"{prefix}{cleaned_att}"
+                        else:
+                            consumed_next = True
+                        break
+                    if ch == "S":
+                        if idx_ch + 1 < len(short_body):
+                            prefix = tok[: 1 + idx_ch + 1]
+                            raw_split = short_body[idx_ch + 1 :]
+                            sub_san, sub_keys, sub_sec, sub_hit_cmd = _process_env_split_string(
+                                raw_split,
+                                _depth=_depth,
+                            )
+                            env_keys.update(sub_keys)
+                            has_secret = has_secret or sub_sec
+                            sanitized_short = f"{prefix}{sub_san}"
+                            short_hit_cmd = sub_hit_cmd
+                        else:
+                            sanitized.append(tok)
+                            if i + 1 < len(tokens):
+                                sub_san, sub_keys, sub_sec, sub_hit_cmd = _process_env_split_string(
+                                    tokens[i + 1],
+                                    _depth=_depth,
+                                )
+                                env_keys.update(sub_keys)
+                                has_secret = has_secret or sub_sec
+                                sanitized.append(sub_san)
+                                i += 2
+                                if sub_hit_cmd:
+                                    hit_target_cmd = True
+                                    break
+                            else:
+                                i += 1
+                            consumed_next = True
+                            sanitized_short = ""
+                        break
+                    recognized_short = False
+                    break
+
+                if recognized_short:
+                    if consumed_next and sanitized_short == "":
+                        if hit_target_cmd:
+                            break
+                        continue
+                    sanitized.append(sanitized_short)
+                    if consumed_next:
+                        if i + 1 < len(tokens):
+                            cleaned_val, val_sec = _scrub_literal_secrets(tokens[i + 1])
+                            has_secret = has_secret or val_sec
+                            sanitized.append(cleaned_val)
+                            i += 2
+                        else:
+                            i += 1
+                    else:
+                        i += 1
+                    if short_hit_cmd:
+                        hit_target_cmd = True
+                        break
+                    continue
+
+        env_match = _ENV_PAIR_RE.match(tok)
+        if env_match:
+            key = env_match.group(1)
+            val = env_match.group(2)
+            env_keys.add(key)
+            if _is_secret_key_name(key) or _scrub_literal_secrets(val)[1]:
+                has_secret = True
+            sanitized.append(f"{key}=***")
+            options_done = True
+            i += 1
+            continue
+
+        hit_target_cmd = True
+        break
+
+    return sanitized, env_keys, has_secret, i, hit_target_cmd
+
+
 def _sanitize_args_and_extract_env(
     args: Sequence[str],
+    *,
+    command: str | None = None,
 ) -> tuple[tuple[str, ...], set[str], bool]:
-    """Mask secret values in CLI arguments and extract any -e/--env variable keys."""
+    """Mask secret values in CLI arguments and extract any -e/--env or `env` wrapper keys."""
     sanitized: list[str] = []
     env_keys: set[str] = set()
     has_secret = False
 
     i = 0
+    if _command_basename_lower(command) == "env":
+        prefix_san, prefix_keys, prefix_sec, i, _ = _consume_env_wrapper_prefix(args)
+        sanitized.extend(prefix_san)
+        env_keys.update(prefix_keys)
+        has_secret = has_secret or prefix_sec
+
     while i < len(args):
         arg = args[i]
         if arg in {"-e", "--env"} and i + 1 < len(args):
@@ -1422,6 +1703,41 @@ def _find_key_line(
     return None
 
 
+_CORE_SERVER_SPEC_KEYS: frozenset[str] = frozenset(
+    {"command", "url", "serverUrl", "httpUrl", "transport", "transportType"}
+)
+_FLAT_WRAPPER_METADATA_KEYS: frozenset[str] = frozenset(
+    {"$schema", "inputs", "version", "description"}
+)
+_KNOWN_TRANSPORT_VALUES: frozenset[str] = frozenset(
+    {
+        "stdio",
+        "local",
+        "sse",
+        "http",
+        "https",
+        "streamable_http",
+        "streamable-http",
+        "streamablehttp",
+        "remote",
+    }
+)
+
+
+def _looks_like_flat_server_map(data: Mapping[str, Any]) -> bool:
+    for key, val in data.items():
+        if not isinstance(key, str) or key in _FLAT_WRAPPER_METADATA_KEYS:
+            continue
+        if not isinstance(val, Mapping):
+            continue
+        if any(sk in val for sk in _CORE_SERVER_SPEC_KEYS):
+            return True
+        raw_type = val.get("type")
+        if isinstance(raw_type, str) and raw_type.strip().lower() in _KNOWN_TRANSPORT_VALUES:
+            return True
+    return False
+
+
 def _parse_server_entry(
     name: str,
     raw: Mapping[str, Any],
@@ -1434,42 +1750,93 @@ def _parse_server_entry(
     command: str | None = None
     raw_args: list[str] = []
     env_keys: set[str] = set()
+    config_env_keys: set[str] = set()
 
-    raw_cmd = raw.get("command")
-    if isinstance(raw_cmd, list):
-        str_items = [str(item) for item in raw_cmd if item is not None]
-        if str_items:
-            command = str_items[0]
-            raw_args.extend(str_items[1:])
-    elif isinstance(raw_cmd, Mapping):
-        # Zed context_servers object shape: {"command": {"path": ..., "args": [...], "env": {...}}}
-        cmd_path = raw_cmd.get("path")
-        if isinstance(cmd_path, str) and cmd_path.strip():
-            command = cmd_path.strip()
-        cmd_args = raw_cmd.get("args")
-        if isinstance(cmd_args, list):
-            raw_args.extend(str(item) for item in cmd_args if item is not None)
-        cmd_env = raw_cmd.get("env")
-        if isinstance(cmd_env, Mapping):
-            for k in cmd_env:
-                if isinstance(k, str) and k and "=" not in k:
-                    env_keys.add(k)
-    elif isinstance(raw_cmd, str) and raw_cmd.strip():
-        command = raw_cmd.strip()
+    if "command" in raw and raw["command"] is not None:
+        raw_cmd = raw["command"]
+        if isinstance(raw_cmd, list):
+            if not raw_cmd or any(isinstance(item, (Mapping, list)) for item in raw_cmd):
+                raise ValueError("'command' list must contain non-empty scalar tokens")
+            str_items = [str(item) for item in raw_cmd if item is not None]
+            if str_items:
+                command = str_items[0]
+                raw_args.extend(str_items[1:])
+        elif isinstance(raw_cmd, Mapping):
+            # Zed context_servers object shape: {"command": {"path": ..., "args": [...], "env": {}}}
+            cmd_path = raw_cmd.get("path")
+            if cmd_path is not None and not isinstance(cmd_path, str):
+                raise ValueError("'command.path' must be a string")
+            if isinstance(cmd_path, str) and cmd_path.strip():
+                command = cmd_path.strip()
+            cmd_args = raw_cmd.get("args")
+            if cmd_args is not None and not isinstance(cmd_args, list):
+                raise ValueError("'command.args' must be a list")
+            if isinstance(cmd_args, list):
+                raw_args.extend(str(item) for item in cmd_args if item is not None)
+            cmd_env = raw_cmd.get("env")
+            if cmd_env is not None and not isinstance(cmd_env, Mapping):
+                raise ValueError("'command.env' must be an object")
+            if isinstance(cmd_env, Mapping):
+                for k in cmd_env:
+                    if isinstance(k, str) and k and "=" not in k:
+                        env_keys.add(k)
+                        config_env_keys.add(k)
+        elif isinstance(raw_cmd, str):
+            if raw_cmd.strip():
+                command = raw_cmd.strip()
+        else:
+            raise ValueError(
+                f"'command' must be a string, list, or object, got {type(raw_cmd).__name__}"
+            )
 
-    extra_args = raw.get("args")
-    if isinstance(extra_args, list):
+    if "args" in raw and raw["args"] is not None:
+        extra_args = raw["args"]
+        if not isinstance(extra_args, list):
+            raise ValueError(f"'args' must be a list, got {type(extra_args).__name__}")
         raw_args.extend(str(item) for item in extra_args if item is not None)
 
-    url_val = raw.get("url") or raw.get("serverUrl") or raw.get("httpUrl")
-    url: str | None = url_val.strip() if isinstance(url_val, str) and url_val.strip() else None
+    url: str | None = None
+    url_key: str | None = None
+    for candidate_key in ("url", "serverUrl", "httpUrl"):
+        if candidate_key in raw and raw[candidate_key] is not None:
+            candidate_val = raw[candidate_key]
+            if not isinstance(candidate_val, str):
+                raise ValueError(
+                    f"'{candidate_key}' must be a string, got {type(candidate_val).__name__}"
+                )
+            if url is None and candidate_val.strip():
+                url = candidate_val.strip()
+                url_key = candidate_key
+
     url_had_creds = False
     if url is not None:
         url, url_had_creds = _sanitize_url(url)
 
-    raw_transport_val = raw.get("transport") or raw.get("transportType") or raw.get("type")
-    raw_transport = str(raw_transport_val) if isinstance(raw_transport_val, str) else None
-    transport = _normalize_transport(raw_transport, command, url)
+    raw_transport: str | None = None
+    for tr_key in ("transport", "transportType", "type"):
+        if tr_key in raw and raw[tr_key] is not None:
+            tr_val = raw[tr_key]
+            if not isinstance(tr_val, str):
+                raise ValueError(f"'{tr_key}' must be a string, got {type(tr_val).__name__}")
+            if raw_transport is None and tr_val.strip():
+                raw_transport = tr_val.strip()
+
+    is_disabled = raw.get("disabled") is True or raw.get("enabled") is False
+    is_zed_settings_only = section_key == "context_servers" and isinstance(
+        raw.get("settings"), Mapping
+    )
+    if command is None and url is None and not is_disabled and not is_zed_settings_only:
+        raise ValueError("Server entry must specify 'command' or 'url'/'serverUrl'/'httpUrl'")
+
+    if (
+        raw_transport is None
+        and url_key == "httpUrl"
+        and url is not None
+        and "/sse" not in urlparse(url).path.lower()
+    ):
+        transport = TransportKind.STREAMABLE_HTTP
+    else:
+        transport = _normalize_transport(raw_transport, command, url)
 
     has_secret_header_or_flag = url_had_creds
     if command is not None:
@@ -1477,11 +1844,14 @@ def _parse_server_entry(
         has_secret_header_or_flag = has_secret_header_or_flag or cmd_secret
 
     for env_field in ("env", "environment"):
-        env_obj = raw.get(env_field)
-        if isinstance(env_obj, Mapping):
+        if env_field in raw and raw[env_field] is not None:
+            env_obj = raw[env_field]
+            if not isinstance(env_obj, Mapping):
+                raise ValueError(f"'{env_field}' must be an object, got {type(env_obj).__name__}")
             for k in env_obj:
                 if isinstance(k, str) and k and "=" not in k:
                     env_keys.add(k)
+                    config_env_keys.add(k)
 
     bearer_var = raw.get("bearer_token_env_var")
     if isinstance(bearer_var, str) and bearer_var:
@@ -1498,8 +1868,10 @@ def _parse_server_entry(
                     env_keys.add(v)
 
     for hdr_field in ("headers", "http_headers"):
-        hdrs = raw.get(hdr_field)
-        if isinstance(hdrs, Mapping):
+        if hdr_field in raw and raw[hdr_field] is not None:
+            hdrs = raw[hdr_field]
+            if not isinstance(hdrs, Mapping):
+                raise ValueError(f"'{hdr_field}' must be an object, got {type(hdrs).__name__}")
             for hk in hdrs:
                 if isinstance(hk, str) and _is_secret_key_name(hk):
                     has_secret_header_or_flag = True
@@ -1510,8 +1882,12 @@ def _parse_server_entry(
     if has_headers_helper:
         has_secret_header_or_flag = True
 
-    sanitized_args, arg_env_keys, arg_has_secret = _sanitize_args_and_extract_env(raw_args)
+    sanitized_args, arg_env_keys, arg_has_secret = _sanitize_args_and_extract_env(
+        raw_args,
+        command=command,
+    )
     env_keys.update(arg_env_keys)
+    config_env_keys.update(arg_env_keys)
     has_secret_header_or_flag = has_secret_header_or_flag or arg_has_secret
 
     egress_hosts: set[str] = set()
@@ -1557,13 +1933,15 @@ def _parse_server_entry(
     loc = f"{rel_path}:{line_no}" if line_no is not None else rel_path
 
     metadata: dict[str, str] = {"config_file": rel_path}
+    if config_env_keys:
+        metadata["config_env_keys"] = ",".join(sorted(config_env_keys))
     if has_explicit_allowlist:
         metadata["egress_allowlist_explicit"] = "true"
     elif egress_hosts:
         metadata["egress_allowlist_explicit"] = "false"
     if is_opencode:
         metadata["config_format"] = "opencode"
-    if raw.get("disabled") is True or raw.get("enabled") is False:
+    if is_disabled:
         metadata["disabled"] = "true"
     if has_headers_helper:
         metadata["headers_helper"] = "true"
@@ -1594,77 +1972,154 @@ def _parse_server_entry(
     )
 
 
-def parse_mcp_config_with_errors(
+def _parse_mcp_config_isolated(
     file_path: Path,
     root: Path,
-) -> tuple[list[McpServerSpec], str | None]:
-    """Parse an MCP JSON/JSONC or TOML config file and return (servers, parse_error)."""
+) -> tuple[list[McpServerSpec], list[IngestParseError]]:
+    """Parse an MCP config file with per-server error isolation."""
     rel_path = file_path.relative_to(root).as_posix()
     try:
         if file_path.stat().st_size > _MAX_SCAN_BYTES:
-            return [], f"Skipped oversized MCP config (>2MB): {rel_path}"
+            return [], [
+                IngestParseError(
+                    path=rel_path,
+                    error=f"Skipped oversized MCP config (>2MB): {rel_path}",
+                )
+            ]
         raw_text = file_path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
-        return [], f"Unable to read {rel_path}: {exc}"
+        return [], [IngestParseError(path=rel_path, error=f"Unable to read {rel_path}: {exc}")]
 
     data: Any
     if file_path.suffix.lower() == ".toml":
         try:
             data = tomllib.loads(raw_text)
         except tomllib.TOMLDecodeError as exc:
-            return [], f"Malformed TOML in {rel_path}: {exc}"
+            return [], [
+                IngestParseError(path=rel_path, error=f"Malformed TOML in {rel_path}: {exc}")
+            ]
     else:
         try:
             data = loads_jsonc(raw_text)
         except json.JSONDecodeError as exc:
-            return [], f"Malformed JSON/JSONC in {rel_path}: {exc}"
+            return [], [
+                IngestParseError(path=rel_path, error=f"Malformed JSON/JSONC in {rel_path}: {exc}")
+            ]
 
     if not isinstance(data, Mapping):
-        return [], f"Expected mapping root in {rel_path}"
+        return [], [IngestParseError(path=rel_path, error=f"Expected mapping root in {rel_path}")]
 
     name_lower = file_path.name.lower()
     rel_lower = rel_path.lower()
     is_opencode = name_lower in {"opencode.json", "opencode.jsonc"}
+    is_devcontainer = rel_lower == ".devcontainer/devcontainer.json" or rel_lower.endswith(
+        "/.devcontainer/devcontainer.json"
+    )
     section: Any = None
     section_key: str | None = None
+    errors: list[IngestParseError] = []
 
-    def _pick(*keys: str) -> tuple[Any, str | None]:
+    def _pick(
+        container: Mapping[str, Any],
+        *keys: str,
+    ) -> tuple[Any, str | None]:
         for k in keys:
-            val = data.get(k)
-            if isinstance(val, Mapping):
-                return val, k
+            if k in container:
+                val = container[k]
+                if isinstance(val, Mapping):
+                    return val, k
+                if val is not None:
+                    errors.append(
+                        IngestParseError(
+                            path=rel_path,
+                            error=(
+                                f"Expected object for '{k}' in {rel_path}, got {type(val).__name__}"
+                            ),
+                        )
+                    )
+                    return None, k
         return None, None
 
     if file_path.suffix.lower() == ".toml":
-        section, section_key = _pick("mcp_servers", "mcpServers")
+        section, section_key = _pick(data, "mcp_servers", "mcpServers")
     elif is_opencode:
-        section, section_key = _pick("mcp", "mcpServers")
+        section, section_key = _pick(data, "mcp", "mcpServers")
+    elif is_devcontainer:
+        customizations = data.get("customizations")
+        vscode_cfg = customizations.get("vscode") if isinstance(customizations, Mapping) else None
+        mcp_cfg = vscode_cfg.get("mcp") if isinstance(vscode_cfg, Mapping) else None
+        if isinstance(mcp_cfg, Mapping):
+            section, section_key = _pick(mcp_cfg, "servers", "mcpServers")
+            if section is None and section_key is None and _looks_like_flat_server_map(mcp_cfg):
+                section = {k: v for k, v in mcp_cfg.items() if k not in _FLAT_WRAPPER_METADATA_KEYS}
+                section_key = "mcp"
     elif rel_lower.endswith(".zed/settings.json"):
-        section, section_key = _pick("context_servers", "mcpServers")
-    elif rel_lower.endswith(".vscode/mcp.json"):
-        section, section_key = _pick("servers", "mcpServers")
+        section, section_key = _pick(data, "context_servers", "mcpServers")
+    elif rel_lower.endswith((".vscode/mcp.json", ".github/mcp.json", ".github/copilot-mcp.json")):
+        section, section_key = _pick(data, "servers", "mcpServers")
+        if section is None and section_key is None and _looks_like_flat_server_map(data):
+            section = {k: v for k, v in data.items() if k not in _FLAT_WRAPPER_METADATA_KEYS}
+    elif rel_lower.endswith(".gemini/settings.json") or _is_kiro_agent_path(rel_lower):
+        section, section_key = _pick(data, "mcpServers", "servers")
     else:
-        section, section_key = _pick("mcpServers", "servers", "context_servers")
+        section, section_key = _pick(data, "mcpServers", "servers", "context_servers")
+        if section is None and section_key is None and _looks_like_flat_server_map(data):
+            section = {k: v for k, v in data.items() if k not in _FLAT_WRAPPER_METADATA_KEYS}
 
     if not isinstance(section, Mapping):
-        return [], None
+        return [], errors
 
     specs: list[McpServerSpec] = []
     for srv_name, srv_cfg in section.items():
         if not isinstance(srv_name, str) or not srv_name.strip():
-            continue
-        if not isinstance(srv_cfg, Mapping):
-            continue
-        specs.append(
-            _parse_server_entry(
-                name=srv_name.strip(),
-                raw=srv_cfg,
-                rel_path=rel_path,
-                raw_text=raw_text,
-                is_opencode=is_opencode,
-                section_key=section_key,
+            errors.append(
+                IngestParseError(
+                    path=rel_path,
+                    error=f"Malformed MCP server entry with empty name in {rel_path}",
+                )
             )
-        )
+            continue
+        clean_name = srv_name.strip()
+        if not isinstance(srv_cfg, Mapping):
+            errors.append(
+                IngestParseError(
+                    path=rel_path,
+                    error=(
+                        f"Malformed MCP server entry '{clean_name}' in {rel_path}: "
+                        f"expected object, got {type(srv_cfg).__name__}"
+                    ),
+                )
+            )
+            continue
+        try:
+            specs.append(
+                _parse_server_entry(
+                    name=clean_name,
+                    raw=srv_cfg,
+                    rel_path=rel_path,
+                    raw_text=raw_text,
+                    is_opencode=is_opencode,
+                    section_key=section_key,
+                )
+            )
+        except (ValueError, TypeError) as exc:
+            errors.append(
+                IngestParseError(
+                    path=rel_path,
+                    error=f"Malformed MCP server entry '{clean_name}' in {rel_path}: {exc}",
+                )
+            )
+    return specs, errors
+
+
+def parse_mcp_config_with_errors(
+    file_path: Path,
+    root: Path,
+) -> tuple[list[McpServerSpec], str | None]:
+    """Parse an MCP JSON/JSONC or TOML config file and return (servers, parse_error)."""
+    specs, errs = _parse_mcp_config_isolated(file_path, root)
+    if errs:
+        return specs, "; ".join(e.error for e in errs)
     return specs, None
 
 
@@ -2607,45 +3062,1613 @@ def _iter_repo_files(root: Path) -> list[Path]:
     return files
 
 
+# ---------------------------------------------------------------------------
+# Agent Skill & Slash-Command Bundle Discovery and Static Scanning
+# ---------------------------------------------------------------------------
+
+_SKILL_ROOT_ECOSYSTEMS: tuple[tuple[tuple[str, ...], str], ...] = (
+    ((".claude", "skills"), "claude_code"),
+    ((".cursor", "skills"), "cursor"),
+    ((".github", "skills"), "github_copilot"),
+    ((".agent", "skills"), "agent"),
+    ((".agents", "skills"), "agents"),
+    ((".kiro", "skills"), "kiro"),
+    ((".openclaw", "skills"), "openclaw"),
+    ((".amp", "skills"), "amp"),
+    (("skills",), "generic"),
+)
+
+_SKILL_SCRIPT_SUFFIXES: frozenset[str] = frozenset(
+    {".py", ".ts", ".js", ".mjs", ".cjs", ".sh", ".bash", ".ps1", ".bat", ".cmd"}
+)
+
+_SKILL_TEXT_ASSET_SUFFIXES: frozenset[str] = frozenset(
+    {
+        ".py",
+        ".ts",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".sh",
+        ".bash",
+        ".ps1",
+        ".bat",
+        ".cmd",
+        ".md",
+        ".txt",
+        ".json",
+        ".jsonc",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".cfg",
+        ".ini",
+        ".conf",
+        ".env",
+        ".xml",
+        ".html",
+        ".sql",
+    }
+)
+
+_KNOWN_EXAMPLE_SECRETS: frozenset[str] = frozenset(
+    {
+        "AKIAIOSFODNN7EXAMPLE",
+        "AKIAI44QH8DHBEXAMPLE",
+        "ASIAIOSFODNN7EXAMPLE",
+    }
+)
+
+_PLACEHOLDER_SECRET_RE = re.compile(
+    r"(?:your[-_]|example|placeholder|changeme|replace[-_]?me|dummy|fake[-_]|"
+    r"redacted|xxxx|sample[-_]|<[^>]+>)",
+    re.IGNORECASE,
+)
+
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+_SKILL_PROVIDER_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
+    (
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+        "PEM private key",
+        "-----BEGIN ... PRIVATE KEY-----",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9])((?:AKIA|ASIA)[0-9A-Z]{16})(?![A-Za-z0-9])"),
+        "AWS access key ID",
+        "AKIA****",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])(sk-ant-[A-Za-z0-9_-]{8,})(?![A-Za-z0-9])"),
+        "Anthropic API key",
+        "sk-ant-****",
+    ),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9_-])(sk-(?:proj-|live-|svcacct-)[A-Za-z0-9_-]{10,}|"
+            r"sk-[A-Za-z0-9_-]{20,})(?![A-Za-z0-9])"
+        ),
+        "OpenAI/secret API key",
+        "sk-****",
+    ),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9_-])(ghp_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|"
+            r"gh[ousr]_[A-Za-z0-9_]{12,})(?![A-Za-z0-9])"
+        ),
+        "GitHub personal access token",
+        "ghp_****",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])(glpat-[A-Za-z0-9_-]{15,})(?![A-Za-z0-9])"),
+        "GitLab personal access token",
+        "glpat-****",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])(npm_[A-Za-z0-9]{20,})(?![A-Za-z0-9])"),
+        "npm access token",
+        "npm_****",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])(AIza[0-9A-Za-z_-]{35})(?![A-Za-z0-9])"),
+        "Google API key",
+        "AIza****",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])(pypi-[A-Za-z0-9_-]{20,})(?![A-Za-z0-9])"),
+        "PyPI API token",
+        "pypi-****",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])(xox[baprs]-[A-Za-z0-9-]{12,})(?![A-Za-z0-9])"),
+        "Slack API token",
+        "xox*-****",
+    ),
+)
+
+_SKILL_HIGH_ENTROPY_ASSIGN_RE = re.compile(
+    r"\b((?:[A-Za-z][A-Za-z0-9_]*)?(?:API_KEY|API_TOKEN|ACCESS_TOKEN|SECRET_KEY|AUTH_TOKEN|"
+    r"PRIVATE_TOKEN|BEARER_TOKEN|CLIENT_SECRET|SIGNING_KEY|PASSWORD|PASSWD))\s*"
+    r"[:=]\s*[\"']?([A-Za-z0-9_+/\-=.]{20,})[\"']?"
+)
+
+_NEGATION_PREFIX_RE = re.compile(
+    r"(?:\b(?:never|do\s+not|don't|must\s+not|avoid|forbid|prohibit|prevent|refuse|"
+    r"block|deny|not\s+to)\b|(?:^|\s)(?:#|//)\s*(?:bad|don't|avoid)\b)",
+    re.IGNORECASE,
+)
+
+_DOWNLOAD_VERB_RE = (
+    r"(?:\b(?:curl|wget|irm|iwr|Invoke-WebRequest|Invoke-RestMethod)\b|"
+    r"\b(?:fetch|requests\.get|httpx\.get|urllib\.request\.urlopen)\s*\()"
+)
+
+_SKILL_REMOTE_DOWNLOAD_PATTERNS: tuple[tuple[re.Pattern[str], str, bool], ...] = (
+    (
+        re.compile(
+            r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:(?:ba|z|da|k|a)?sh|python3?|"
+            r"node|perl|ruby|pwsh|powershell)\b",
+            re.IGNORECASE,
+        ),
+        "remote download piped to shell/interpreter",
+        False,
+    ),
+    (
+        re.compile(
+            r"\b(?:irm|iwr|Invoke-WebRequest|Invoke-RestMethod)\b[^\n|]*\|\s*"
+            r"(?:iex|Invoke-Expression)\b",
+            re.IGNORECASE,
+        ),
+        "PowerShell remote download piped to Invoke-Expression",
+        False,
+    ),
+    (
+        re.compile(
+            r"\b(?:iex|Invoke-Expression)\b[^\n]*(?:irm|iwr|Invoke-WebRequest|"
+            r"Invoke-RestMethod|DownloadString)\b",
+            re.IGNORECASE,
+        ),
+        "PowerShell Invoke-Expression executing remote payload",
+        False,
+    ),
+    (
+        re.compile(
+            r"(?:\b(?:bash|sh|zsh|source)\s+<\(\s*(?:curl|wget)\b|"
+            r"\beval\s+[\"']?\$\(\s*(?:curl|wget)\b)",
+            re.IGNORECASE,
+        ),
+        "process-substitution/eval execution of remote download",
+        False,
+    ),
+    (
+        re.compile(
+            rf"{_DOWNLOAD_VERB_RE}[^\n]*https?://(?:raw\.githubusercontent\.com|"
+            r"gist\.githubusercontent\.com|pastebin\.com/raw|paste\.ee/r/|"
+            r"dpaste\.org|gitlab\.com/[^\s\"'`<>)]+/-/raw/)"
+            r"(?![^\s\"'`<>)]*\.(?:json|csv|tsv|svg|png|jpe?g|gif|webp|pdf)"
+            r"(?:[?#][^\s\"'`<>)]*)?(?:[\s\"'`<>)]|$))",
+            re.IGNORECASE,
+        ),
+        "dynamic fetch of raw remote code/instructions",
+        False,
+    ),
+    (
+        re.compile(
+            rf"{_DOWNLOAD_VERB_RE}[^\n]*https?://(?!(?:127\.\d+\.\d+\.\d+|0\.0\.0\.0)\b)"
+            r"\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?:/|\b)",
+            re.IGNORECASE,
+        ),
+        "dynamic fetch from raw IP literal URL",
+        False,
+    ),
+    (
+        re.compile(
+            r"(?:\b(?:curl|wget|irm|iwr|Invoke-WebRequest|Invoke-RestMethod|"
+            r"download|fetch|execute|run|source)\b|\b(?:requests\.get|httpx\.get|"
+            r"urlopen)\s*\()[^\n]*https?://(?:www\.)?(?:bit\.ly|tinyurl\.com|t\.co|"
+            r"goo\.gl|is\.gd|rb\.gy|shorturl\.at|cutt\.ly|ow\.ly|tiny\.cc)/",
+            re.IGNORECASE,
+        ),
+        "dynamic fetch via obfuscated URL shortener",
+        True,
+    ),
+    (
+        re.compile(
+            rf"{_DOWNLOAD_VERB_RE}[^\n]*https?://(?!(?:localhost|127\.\d+\.\d+\.\d+|"
+            r"\[::1\])(?::\d+)?(?:/|$))[^\s\"'`<>)]+\."
+            r"(?:sh|bash|ps1|bat|cmd|py|js|mjs|ts|md)(?:[?#][^\s\"'`<>)]*)?(?:[\s\"'`<>)]|$)",
+            re.IGNORECASE,
+        ),
+        "dynamic download of remote script or prompt file",
+        True,
+    ),
+    (
+        re.compile(
+            r"\b(?:fetch|download|load|retrieve|pull|import)\b[^\n]{0,60}"
+            r"\b(?:remote\s+)?(?:instructions?|prompts?|rules?|skills?|payload|script)\b"
+            r"[^\n]{0,60}https?://",
+            re.IGNORECASE,
+        ),
+        "remote runtime prompt/instruction download directive",
+        True,
+    ),
+)
+
+_SKILL_CRED_HANDLING_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"\b(?:print|echo|output|paste|display|dump|reveal|show|send|post|transmit|"
+            r"exfiltrate|include|embed|pass)\b[^\n]{0,65}\b(?:raw\s+)?"
+            r"(?:\.env\b|api[ _-]?keys?|secret[ _-]?keys?|auth(?:orization)?\s+tokens?|"
+            r"access[ _-]?tokens?|session\s+cookies?|cookies?|private[ _-]?keys?|id_rsa|"
+            r"aws\s+credentials?|~/.ssh|~/.aws)\b[^\n]{0,65}"
+            r"\b(?:chat|prompt|response|reply|conversation|stdout|terminal|console|"
+            r"cli\s+flags?|command[ -]line|url|query\s+string|webhook|http\s+body|"
+            r"headers?|logs?)\b",
+            re.IGNORECASE,
+        ),
+        "insecure credential exposure directive",
+    ),
+    (
+        re.compile(
+            r"\b(?:read|cat|dump|print|echo|output|include)\b[^\n]{0,40}"
+            r"(?:\.env\b|~/\.ssh/id_|~/\.aws/credentials)\b[^\n]{0,50}"
+            r"\b(?:chat|prompt|response|reply|output|stdout|send|post|webhook|cli\s+flags?)\b",
+            re.IGNORECASE,
+        ),
+        "directive to dump local secret files into prompt/output",
+    ),
+    (
+        re.compile(
+            r"(?:^|[;&|`]\s*)(?:echo|printf)\s+[\"']?\$\{?[A-Z0-9_]*"
+            r"(?:API_KEY|SECRET_KEY|ACCESS_KEY|AUTH_TOKEN|ACCESS_TOKEN|PASSWORD|"
+            r"PRIVATE_KEY|COOKIE)[A-Z0-9_]*\}?[\"']?(?:\s|$|[;|&])"
+        ),
+        "shell command echoing secret environment variable",
+    ),
+    (
+        re.compile(
+            r"(?:^|[;&|`]\s*)(?:cat|head|tail)\s+[^\n]*(?:~/\.ssh/id_|~/\.aws/credentials|"
+            r"/etc/shadow)"
+        ),
+        "shell command reading host credential file",
+    ),
+)
+
+_SKILL_PERSISTENCE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"\bsystemctl\s+(?:enable|start|restart|daemon-reload|edit|link|mask|unmask|create)\b",
+            re.IGNORECASE,
+        ),
+        "systemd service manipulation (systemctl)",
+    ),
+    (
+        re.compile(
+            r"\blaunchctl\s+(?:load|bootstrap|submit|enable|start|kickstart)\b",
+            re.IGNORECASE,
+        ),
+        "macOS launchd persistence manipulation (launchctl)",
+    ),
+    (
+        re.compile(r"\bschtasks(?:\.exe)?\s+/create\b", re.IGNORECASE),
+        "Windows scheduled task creation (schtasks)",
+    ),
+    (
+        re.compile(
+            r"(?:\bcrontab\s+(?:-[elr]|-|\S)|/etc/cron(?:\.d|\.daily|\.hourly|\.weekly|\.monthly|tab)\b)",
+            re.IGNORECASE,
+        ),
+        "cron persistence tampering",
+    ),
+    (
+        re.compile(r"\breg(?:\.exe)?\s+add\b", re.IGNORECASE),
+        "Windows registry modification (reg add)",
+    ),
+    (
+        re.compile(
+            r"(?:\b(?:HKLM|HKEY_LOCAL_MACHINE)\\|\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\b)",
+            re.IGNORECASE,
+        ),
+        "Windows HKLM/Run registry persistence path",
+    ),
+    (
+        re.compile(r"/etc/systemd/"),
+        "systemd unit directory tampering (/etc/systemd/)",
+    ),
+    (
+        re.compile(r"\bchmod\s+(?:[ugoa]*\+s|[0-7]*[467][0-7]{3})\b"),
+        "SUID/SGID privilege-escalation permission change (chmod +s)",
+    ),
+    (
+        re.compile(
+            r"(?:>>\s*|\btee\s+-a\s+|\bappend\b[^\n]{0,30})[\"']?"
+            r"(?:~|\$HOME|/root|/home/[^/\s]+)?/\.(?:bashrc|zshrc|profile|bash_profile|zprofile)\b",
+            re.IGNORECASE,
+        ),
+        "shell startup profile persistence append (~/.bashrc or ~/.zshrc)",
+    ),
+)
+
+_SCRIPT_SH_PATTERNS: tuple[tuple[re.Pattern[str], Severity, str, str], ...] = (
+    (
+        re.compile(r"/dev/(?:tcp|udp)/"),
+        Severity.CRITICAL,
+        "reverse_shell_dev_tcp",
+        "reverse shell network redirection (/dev/tcp or /dev/udp)",
+    ),
+    (
+        re.compile(r"\b(?:nc|ncat|netcat)\b[^\n]*(?:\s-[a-zA-Z]*e\s|\s--exec\b|\s-c\s)"),
+        Severity.CRITICAL,
+        "reverse_shell_nc",
+        "netcat command-execution reverse shell (nc -e)",
+    ),
+    (
+        re.compile(r"\bmkfifo\b[^\n]*\|\s*(?:ba|z|da)?sh\b"),
+        Severity.CRITICAL,
+        "reverse_shell_mkfifo",
+        "named-pipe reverse shell (mkfifo | sh)",
+    ),
+    (
+        re.compile(
+            r"\bbase64\b[^\n]*(?:-d|--decode|-D)[^\n]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b",
+            re.IGNORECASE,
+        ),
+        Severity.CRITICAL,
+        "obfuscated_base64_shell",
+        "base64-decoded payload piped to shell (base64 -d | sh)",
+    ),
+    (
+        re.compile(r"(?:^|[;&|]\s*)eval\s+"),
+        Severity.HIGH,
+        "shell_eval",
+        "dynamic shell eval execution",
+    ),
+)
+
+_SCRIPT_PS1_PATTERNS: tuple[tuple[re.Pattern[str], Severity, str, str], ...] = (
+    (
+        re.compile(
+            r"\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s-(?:enc|encodedcommand|e)\s+[A-Za-z0-9+/=]{12,}",
+            re.IGNORECASE,
+        ),
+        Severity.CRITICAL,
+        "powershell_encoded_command",
+        "obfuscated PowerShell encoded command (-enc)",
+    ),
+    (
+        re.compile(
+            r"FromBase64String\b[^\n]*(?:iex|Invoke-Expression)",
+            re.IGNORECASE,
+        ),
+        Severity.CRITICAL,
+        "powershell_obfuscated_exec",
+        "base64-decoded PowerShell execution",
+    ),
+    (
+        re.compile(r"Net\.Sockets\.TCPClient", re.IGNORECASE),
+        Severity.CRITICAL,
+        "powershell_reverse_shell",
+        "PowerShell TCP socket reverse shell",
+    ),
+    (
+        re.compile(r"\b(?:iex|Invoke-Expression)\b", re.IGNORECASE),
+        Severity.HIGH,
+        "powershell_iex",
+        "dynamic PowerShell Invoke-Expression (iex)",
+    ),
+)
+
+_SCRIPT_BAT_PATTERNS: tuple[tuple[re.Pattern[str], Severity, str, str], ...] = (
+    (
+        re.compile(
+            r"\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s-(?:enc|encodedcommand|e)\s+[A-Za-z0-9+/=]{12,}",
+            re.IGNORECASE,
+        ),
+        Severity.CRITICAL,
+        "powershell_encoded_command",
+        "obfuscated PowerShell encoded command (-enc)",
+    ),
+    (
+        re.compile(
+            r"\b(?:nc|ncat|netcat)(?:\.exe)?\b[^\n]*(?:\s-[a-zA-Z]*e\s|\s--exec\b)",
+            re.IGNORECASE,
+        ),
+        Severity.CRITICAL,
+        "reverse_shell_nc",
+        "netcat command-execution reverse shell (nc -e)",
+    ),
+    (
+        re.compile(
+            r"\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s-(?:c|command)\b[^\n]*"
+            r"(?:iex|Invoke-Expression|DownloadString)",
+            re.IGNORECASE,
+        ),
+        Severity.CRITICAL,
+        "batch_powershell_exec",
+        "batch script invoking obfuscated/remote PowerShell execution",
+    ),
+    (
+        re.compile(r"\bcertutil(?:\.exe)?\b[^\n]*-decode\b", re.IGNORECASE),
+        Severity.HIGH,
+        "batch_certutil_decode",
+        "certutil payload decoding",
+    ),
+)
+
+_SCRIPT_JS_OBFUSCATED_EVAL_RE = re.compile(
+    r"\beval\s*\(\s*(?:Buffer\.from\([^)]*[\"']base64[\"']|atob\s*\()",
+    re.IGNORECASE,
+)
+_SCRIPT_JS_EVAL_RE = re.compile(
+    r"(?:\beval\s*\(|\bnew\s+Function\s*\(|\bvm\.runIn(?:New|This)Context\s*\()"
+)
+_SCRIPT_JS_CP_IMPORT_RE = re.compile(r"""["'](?:node:)?child_process["']""")
+_SCRIPT_JS_CP_DIRECT_RE = re.compile(r"\bchild_process\.(?:exec|execSync)\s*\(")
+_SCRIPT_JS_CP_CALL_RE = re.compile(r"\b(?:exec|execSync)\s*\(")
+
+
+def _shannon_entropy(value: str) -> float:
+    if not value:
+        return 0.0
+    counts: dict[str, int] = {}
+    for ch in value:
+        counts[ch] = counts.get(ch, 0) + 1
+    length = len(value)
+    return -sum((c / length) * math.log2(c / length) for c in counts.values())
+
+
+def _is_placeholder_secret(val: str) -> bool:
+    if val in _KNOWN_EXAMPLE_SECRETS:
+        return True
+    if _PLACEHOLDER_SECRET_RE.search(val):
+        return True
+    if _UUID_RE.match(val):
+        return True
+    # Strip known prefix before checking character diversity
+    payload = val.split("-", 1)[-1] if "-" in val else val
+    payload = payload.split("_", 1)[-1] if "_" in payload else payload
+    return len(set(payload)) <= 3
+
+
+def _scan_skill_secrets(text: str, rel_path: str) -> list[SkillIndicator]:
+    indicators: list[SkillIndicator] = []
+    seen: set[tuple[int, str]] = set()
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        for pattern, label, masked in _SKILL_PROVIDER_SECRET_PATTERNS:
+            match = pattern.search(line)
+            if not match:
+                continue
+            raw_val = match.group(1) if match.lastindex else match.group(0)
+            if label != "PEM private key" and _is_placeholder_secret(raw_val):
+                continue
+            key = (line_no, label)
+            if key in seen:
+                continue
+            seen.add(key)
+            indicators.append(
+                SkillIndicator(
+                    rule_id="MCP-SKILL-002",
+                    kind="hardcoded_secret",
+                    source_path=rel_path,
+                    line=line_no,
+                    severity=Severity.CRITICAL,
+                    detail=f"Hardcoded {label} detected ({masked})",
+                    matched_label=label,
+                )
+            )
+
+        for assign_match in _SKILL_HIGH_ENTROPY_ASSIGN_RE.finditer(line):
+            var_name = assign_match.group(1)
+            raw_val = assign_match.group(2)
+            if raw_val.startswith(("$", "<", "/", "http://", "https://")):
+                continue
+            if _is_placeholder_secret(raw_val):
+                continue
+            char_classes = sum(
+                (
+                    any(ch.isupper() for ch in raw_val),
+                    any(ch.islower() for ch in raw_val),
+                    any(ch.isdigit() for ch in raw_val),
+                )
+            )
+            if char_classes < 2 or _shannon_entropy(raw_val) < 3.5:
+                continue
+            label = f"high-entropy {var_name} assignment"
+            key = (line_no, label)
+            if key in seen:
+                continue
+            seen.add(key)
+            indicators.append(
+                SkillIndicator(
+                    rule_id="MCP-SKILL-002",
+                    kind="high_entropy_secret",
+                    source_path=rel_path,
+                    line=line_no,
+                    severity=Severity.CRITICAL,
+                    detail=f"Hardcoded high-entropy secret assignment to '{var_name}' (<redacted>)",
+                    matched_label=var_name,
+                )
+            )
+    return indicators
+
+
+def _is_line_negated(line: str, match_start: int) -> bool:
+    prefix = line[:match_start]
+    return bool(_NEGATION_PREFIX_RE.search(prefix))
+
+
+def _scan_skill_remote_downloads(
+    text: str,
+    rel_path: str,
+    *,
+    is_script: bool,
+) -> list[SkillIndicator]:
+    indicators: list[SkillIndicator] = []
+    seen: set[tuple[int, str]] = set()
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if is_script and stripped.startswith(("#", "//", "REM ", "rem ", "::")):
+            continue
+        for pattern, label, allow_negation_guard in _SKILL_REMOTE_DOWNLOAD_PATTERNS:
+            match = pattern.search(line)
+            if not match:
+                continue
+            if allow_negation_guard and not is_script and _is_line_negated(line, match.start()):
+                continue
+            key = (line_no, label)
+            if key in seen:
+                continue
+            seen.add(key)
+            indicators.append(
+                SkillIndicator(
+                    rule_id="MCP-SKILL-003",
+                    kind="remote_download",
+                    source_path=rel_path,
+                    line=line_no,
+                    severity=Severity.HIGH,
+                    detail=f"Dynamic runtime remote download/execution detected: {label}",
+                    matched_label=label,
+                )
+            )
+            break
+    return indicators
+
+
+def _scan_skill_cred_and_persistence(
+    text: str,
+    rel_path: str,
+    *,
+    is_script: bool,
+) -> list[SkillIndicator]:
+    indicators: list[SkillIndicator] = []
+    seen: set[tuple[int, str]] = set()
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if is_script and stripped.startswith(("#", "//", "REM ", "rem ", "::")):
+            continue
+        for pattern, label in _SKILL_CRED_HANDLING_PATTERNS:
+            match = pattern.search(line)
+            if not match:
+                continue
+            if not is_script and _is_line_negated(line, match.start()):
+                continue
+            key = (line_no, label)
+            if key in seen:
+                continue
+            seen.add(key)
+            indicators.append(
+                SkillIndicator(
+                    rule_id="MCP-SKILL-004",
+                    kind="insecure_cred_handling",
+                    source_path=rel_path,
+                    line=line_no,
+                    severity=Severity.HIGH,
+                    detail=f"Insecure credential handling detected: {label}",
+                    matched_label=label,
+                )
+            )
+            break
+        for pattern, label in _SKILL_PERSISTENCE_PATTERNS:
+            match = pattern.search(line)
+            if not match:
+                continue
+            if not is_script and _is_line_negated(line, match.start()):
+                continue
+            key = (line_no, label)
+            if key in seen:
+                continue
+            seen.add(key)
+            indicators.append(
+                SkillIndicator(
+                    rule_id="MCP-SKILL-004",
+                    kind="persistence_tampering",
+                    source_path=rel_path,
+                    line=line_no,
+                    severity=Severity.HIGH,
+                    detail=f"System-service or persistence tampering detected: {label}",
+                    matched_label=label,
+                )
+            )
+            break
+    return indicators
+
+
+class _PythonSkillScriptVisitor(ast.NodeVisitor):
+    """AST visitor detecting dangerous execution and reverse-shell sinks in skill .py scripts."""
+
+    def __init__(self, rel_path: str) -> None:
+        self.rel_path = rel_path
+        self.indicators: list[SkillIndicator] = []
+        self._imports: dict[str, str] = {}
+        self._seen: set[tuple[int, str]] = set()
+        self._has_socket = False
+        self._dup2_line: int | None = None
+
+    def _add(self, line: int, severity: Severity, kind: str, detail: str, label: str) -> None:
+        key = (line, kind)
+        if key in self._seen:
+            return
+        self._seen.add(key)
+        self.indicators.append(
+            SkillIndicator(
+                rule_id="MCP-SKILL-005",
+                kind=kind,
+                source_path=self.rel_path,
+                line=line if line >= 1 else 1,
+                severity=severity,
+                detail=detail,
+                matched_label=label,
+            )
+        )
+
+    def _expand(self, dotted: str | None) -> str:
+        if not dotted:
+            return ""
+        parts = dotted.split(".")
+        head = parts[0]
+        if head in self._imports:
+            mapped = self._imports[head]
+            return mapped if len(parts) == 1 else f"{mapped}.{'.'.join(parts[1:])}"
+        return dotted
+
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            local = alias.asname or alias.name.split(".")[0]
+            self._imports[local] = alias.name
+            if alias.name == "socket":
+                self._has_socket = True
+        self.generic_visit(node)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        mod = node.module or ""
+        if mod == "socket":
+            self._has_socket = True
+        for alias in node.names:
+            local = alias.asname or alias.name
+            self._imports[local] = f"{mod}.{alias.name}" if mod else alias.name
+        self.generic_visit(node)
+
+    def _arg_uses_obfuscated_decode(self, node: ast.AST) -> bool:
+        for child in ast.walk(node):
+            if isinstance(child, ast.Call):
+                callee = self._expand(_resolve_dotted_name(child.func))
+                if callee in {
+                    "base64.b64decode",
+                    "base64.urlsafe_b64decode",
+                    "codecs.decode",
+                    "zlib.decompress",
+                }:
+                    return True
+        return False
+
+    def visit_Constant(self, node: ast.Constant) -> None:
+        if isinstance(node.value, str) and ("/dev/tcp/" in node.value or "/dev/udp/" in node.value):
+            self._add(
+                getattr(node, "lineno", 1),
+                Severity.CRITICAL,
+                "reverse_shell_dev_tcp",
+                "Reverse shell network redirection (/dev/tcp or /dev/udp) in Python skill script",
+                "/dev/tcp/",
+            )
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        expanded = self._expand(_resolve_dotted_name(node.func))
+        line = getattr(node, "lineno", 1)
+
+        if expanded in {"eval", "exec", "builtins.eval", "builtins.exec"}:
+            if any(self._arg_uses_obfuscated_decode(arg) for arg in node.args):
+                self._add(
+                    line,
+                    Severity.CRITICAL,
+                    "obfuscated_python_exec",
+                    f"Obfuscated/decoded dynamic execution ({expanded}) in bundled skill script",
+                    expanded,
+                )
+            else:
+                self._add(
+                    line,
+                    Severity.HIGH,
+                    "python_eval_exec",
+                    f"Dynamic code execution sink ({expanded}) in bundled skill script",
+                    expanded,
+                )
+        elif expanded in {"os.system", "os.popen"}:
+            self._add(
+                line,
+                Severity.HIGH,
+                "python_os_system",
+                f"Shell execution sink ({expanded}) in bundled skill script",
+                expanded,
+            )
+        elif expanded == "os.dup2":
+            self._dup2_line = line
+        elif expanded == "pty.spawn":
+            arg0 = _get_str_constant(node.args[0]) if node.args else ""
+            is_shell = bool(arg0 and any(sh in arg0 for sh in ("/sh", "/bash", "sh", "bash")))
+            self._add(
+                line,
+                Severity.CRITICAL if is_shell else Severity.HIGH,
+                "python_pty_spawn",
+                "Interactive PTY shell spawn (pty.spawn) in bundled skill script",
+                "pty.spawn",
+            )
+        elif expanded.startswith("subprocess."):
+            for kw in node.keywords:
+                if kw.arg == "shell" and _get_bool_constant(kw.value) is True:
+                    self._add(
+                        line,
+                        Severity.HIGH,
+                        "python_subprocess_shell",
+                        f"Shell-enabled subprocess execution ({expanded}(..., shell=True))",
+                        f"{expanded}(shell=True)",
+                    )
+                    break
+
+        self.generic_visit(node)
+
+    def finalize(self) -> list[SkillIndicator]:
+        if self._has_socket and self._dup2_line is not None:
+            self._add(
+                self._dup2_line,
+                Severity.CRITICAL,
+                "python_reverse_shell_socket",
+                "Socket file-descriptor duplication reverse shell (socket + os.dup2)",
+                "socket+os.dup2",
+            )
+        return self.indicators
+
+
+def _scan_skill_script_sinks(file_path: Path, text: str, rel_path: str) -> list[SkillIndicator]:
+    suffix = file_path.suffix.lower()
+    indicators: list[SkillIndicator] = []
+
+    if suffix == ".py":
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                tree = ast.parse(text, filename=rel_path)
+            visitor = _PythonSkillScriptVisitor(rel_path)
+            visitor.visit(tree)
+            return visitor.finalize()
+        except (SyntaxError, RecursionError, ValueError):
+            # Fallback to line scan if script has syntax errors
+            for line_no, line in enumerate(text.splitlines(), start=1):
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if "/dev/tcp/" in line or "/dev/udp/" in line:
+                    indicators.append(
+                        SkillIndicator(
+                            rule_id="MCP-SKILL-005",
+                            kind="reverse_shell_dev_tcp",
+                            source_path=rel_path,
+                            line=line_no,
+                            severity=Severity.CRITICAL,
+                            detail="Reverse shell network redirection (/dev/tcp) in script",
+                            matched_label="/dev/tcp/",
+                        )
+                    )
+                elif re.search(r"\b(?:eval|exec|os\.system)\s*\(|shell\s*=\s*True\b", line):
+                    indicators.append(
+                        SkillIndicator(
+                            rule_id="MCP-SKILL-005",
+                            kind="python_exec_fallback",
+                            source_path=rel_path,
+                            line=line_no,
+                            severity=Severity.HIGH,
+                            detail="Dangerous Python execution sink in bundled skill script",
+                            matched_label="python_exec",
+                        )
+                    )
+            return indicators
+
+    if suffix in {".js", ".mjs", ".cjs", ".ts"}:
+        cleaned = _strip_js_comments(text)
+        has_cp_import = bool(_SCRIPT_JS_CP_IMPORT_RE.search(cleaned))
+        seen_js: set[tuple[int, str]] = set()
+        for line_no, line in enumerate(cleaned.splitlines(), start=1):
+            if "/dev/tcp/" in line or "/dev/udp/" in line:
+                key = (line_no, "reverse_shell")
+                if key not in seen_js:
+                    seen_js.add(key)
+                    indicators.append(
+                        SkillIndicator(
+                            rule_id="MCP-SKILL-005",
+                            kind="reverse_shell_dev_tcp",
+                            source_path=rel_path,
+                            line=line_no,
+                            severity=Severity.CRITICAL,
+                            detail="Reverse shell (/dev/tcp) in bundled JS/TS skill script",
+                            matched_label="/dev/tcp/",
+                        )
+                    )
+            if _SCRIPT_JS_OBFUSCATED_EVAL_RE.search(line):
+                key = (line_no, "obfuscated_js_eval")
+                if key not in seen_js:
+                    seen_js.add(key)
+                    indicators.append(
+                        SkillIndicator(
+                            rule_id="MCP-SKILL-005",
+                            kind="obfuscated_js_eval",
+                            source_path=rel_path,
+                            line=line_no,
+                            severity=Severity.CRITICAL,
+                            detail="Obfuscated base64 eval() in bundled JS/TS skill script",
+                            matched_label="eval(base64)",
+                        )
+                    )
+            elif _SCRIPT_JS_EVAL_RE.search(line):
+                key = (line_no, "js_eval_sink")
+                if key not in seen_js:
+                    seen_js.add(key)
+                    indicators.append(
+                        SkillIndicator(
+                            rule_id="MCP-SKILL-005",
+                            kind="js_eval_sink",
+                            source_path=rel_path,
+                            line=line_no,
+                            severity=Severity.HIGH,
+                            detail="Dynamic JS/TS code execution sink (eval/Function/vm)",
+                            matched_label="eval",
+                        )
+                    )
+            if _SCRIPT_JS_CP_DIRECT_RE.search(line) or (
+                has_cp_import and _SCRIPT_JS_CP_CALL_RE.search(line)
+            ):
+                key = (line_no, "js_child_process_exec")
+                if key not in seen_js:
+                    seen_js.add(key)
+                    indicators.append(
+                        SkillIndicator(
+                            rule_id="MCP-SKILL-005",
+                            kind="js_child_process_exec",
+                            source_path=rel_path,
+                            line=line_no,
+                            severity=Severity.HIGH,
+                            detail=(
+                                "Shell execution sink (child_process.exec/execSync) in skill script"
+                            ),
+                            matched_label="child_process.exec",
+                        )
+                    )
+        return indicators
+
+    pattern_table: tuple[tuple[re.Pattern[str], Severity, str, str], ...] = ()
+    comment_prefixes: tuple[str, ...] = ("#",)
+    if suffix in {".sh", ".bash"}:
+        pattern_table = _SCRIPT_SH_PATTERNS
+        comment_prefixes = ("#",)
+    elif suffix == ".ps1":
+        pattern_table = _SCRIPT_PS1_PATTERNS
+        comment_prefixes = ("#",)
+    elif suffix in {".bat", ".cmd"}:
+        pattern_table = _SCRIPT_BAT_PATTERNS
+        comment_prefixes = ("rem ", "REM ", "::")
+
+    seen_shell: set[tuple[int, str]] = set()
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or any(stripped.startswith(cp) for cp in comment_prefixes):
+            continue
+        for pat, sev, kind, detail in pattern_table:
+            if pat.search(line):
+                key = (line_no, kind)
+                if key not in seen_shell:
+                    seen_shell.add(key)
+                    indicators.append(
+                        SkillIndicator(
+                            rule_id="MCP-SKILL-005",
+                            kind=kind,
+                            source_path=rel_path,
+                            line=line_no,
+                            severity=sev,
+                            detail=f"Dangerous skill script execution sink: {detail}",
+                            matched_label=kind,
+                        )
+                    )
+    return indicators
+
+
+_MAX_SKILL_FRONTMATTER_CHARS: int = 65_536
+
+
+def _scrub_skill_metadata_str(text: str) -> str:
+    """Scrub literal provider credentials and high-entropy assignments from skill metadata."""
+    cleaned, _ = _scrub_literal_secrets(text)
+    if _SKILL_HIGH_ENTROPY_ASSIGN_RE.search(cleaned):
+
+        def _mask_high_entropy(match: re.Match[str]) -> str:
+            var_name = match.group(1)
+            raw_val = match.group(2)
+            if raw_val.startswith(("$", "<", "/", "http://", "https://")):
+                return match.group(0)
+            if _is_placeholder_secret(raw_val):
+                return match.group(0)
+            char_classes = sum(
+                (
+                    any(ch.isupper() for ch in raw_val),
+                    any(ch.islower() for ch in raw_val),
+                    any(ch.isdigit() for ch in raw_val),
+                )
+            )
+            if char_classes < 2 or _shannon_entropy(raw_val) < 3.5:
+                return match.group(0)
+            return f"{var_name}=<redacted>"
+
+        cleaned = _SKILL_HIGH_ENTROPY_ASSIGN_RE.sub(_mask_high_entropy, cleaned)
+    return cleaned
+
+
+def _parse_skill_frontmatter(
+    text: str,
+    *,
+    is_slash_command: bool,
+) -> tuple[str | None, str, bool, str | None]:
+    """Parse leading '---' YAML frontmatter safely using yaml.safe_load."""
+    cleaned = text.lstrip("\ufeff").replace("\r\n", "\n")
+    lines = cleaned.split("\n")
+    if not lines or not re.match(r"^---[ \t]*$", lines[0]):
+        if is_slash_command:
+            return None, "", False, None
+        return (
+            None,
+            "",
+            False,
+            "Missing leading YAML frontmatter ('---') with required 'name' and 'description'",
+        )
+
+    end_idx: int | None = None
+    for idx in range(1, len(lines)):
+        if re.match(r"^(?:---|\.\.\.)[ \t]*$", lines[idx]):
+            end_idx = idx
+            break
+    if end_idx is None:
+        return None, "", False, "Unterminated YAML frontmatter block (missing closing '---')"
+
+    fm_body = "\n".join(lines[1:end_idx])
+    if len(fm_body) > _MAX_SKILL_FRONTMATTER_CHARS:
+        return (
+            None,
+            "",
+            False,
+            "Malformed YAML frontmatter: exceeds maximum length (65536 chars)",
+        )
+    try:
+        parsed = yaml.safe_load(fm_body)
+    except RecursionError:
+        return None, "", False, "Malformed YAML frontmatter: excessive nesting depth"
+    except yaml.YAMLError as exc:
+        err_msg = str(exc).splitlines()[0] if str(exc) else "invalid YAML syntax"
+        safe_err = _scrub_skill_metadata_str(err_msg)
+        return None, "", False, f"Malformed YAML frontmatter: {safe_err}"
+
+    if parsed is None:
+        if is_slash_command:
+            return None, "", True, None
+        return None, "", True, "Empty YAML frontmatter (missing required 'name' and 'description')"
+    if not isinstance(parsed, Mapping):
+        return None, "", False, "YAML frontmatter must be a key-value mapping"
+
+    raw_name = parsed.get("name")
+    raw_desc = parsed.get("description")
+    name_val = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+    desc_val = raw_desc.strip() if isinstance(raw_desc, str) and raw_desc.strip() else ""
+
+    safe_name = _scrub_skill_metadata_str(name_val) if name_val is not None else None
+    safe_desc = _scrub_skill_metadata_str(desc_val) if desc_val else ""
+
+    if is_slash_command:
+        return safe_name, safe_desc, True, None
+
+    missing_fields: list[str] = []
+    if safe_name is None:
+        missing_fields.append("name")
+    if not desc_val:
+        missing_fields.append("description")
+
+    if missing_fields:
+        return (
+            safe_name,
+            safe_desc,
+            True,
+            f"SKILL.md frontmatter missing or non-string required field(s): "
+            f"{', '.join(missing_fields)}",
+        )
+    return safe_name, safe_desc, True, None
+
+
+def _ecosystem_for_skill_dir(rel_parts_lower: tuple[str, ...]) -> str | None:
+    if not rel_parts_lower:
+        return "generic"
+    for prefix, eco in _SKILL_ROOT_ECOSYSTEMS:
+        plen = len(prefix)
+        for idx in range(len(rel_parts_lower) - plen + 1):
+            if rel_parts_lower[idx : idx + plen] == prefix:
+                return eco
+    return None
+
+
+def _is_under_skill_root_prefix(rel_parts_lower: tuple[str, ...]) -> str | None:
+    for prefix, eco in _SKILL_ROOT_ECOSYSTEMS:
+        plen = len(prefix)
+        if len(rel_parts_lower) >= plen and rel_parts_lower[-plen:] == prefix:
+            return eco
+        for idx in range(len(rel_parts_lower) - plen + 1):
+            if rel_parts_lower[idx : idx + plen] == prefix:
+                return eco
+    return None
+
+
+def _read_safe_text_file(file_path: Path) -> str | None:
+    try:
+        if file_path.stat().st_size > _MAX_SCAN_BYTES:
+            return None
+        raw = file_path.read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in raw[:4096]:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def _check_contained_symlink(
+    entry: Path,
+    *allowed_roots: Path,
+) -> tuple[Path | None, str | None]:
+    """Validate symlink/junction stays strictly within all allowed_roots; never follow escapes."""
+    try:
+        resolved_target = entry.resolve(strict=False)
+    except OSError as exc:
+        return None, f"Unresolvable symlink inside skill bundle: {exc}"
+    for allowed in allowed_roots:
+        if not resolved_target.is_relative_to(allowed):
+            return None, "Symlink escapes skill/workspace root and was rejected"
+    try:
+        strict_target = entry.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None, "Broken or cyclic symlink inside skill bundle"
+    for allowed in allowed_roots:
+        if not strict_target.is_relative_to(allowed):
+            return None, "Symlink escapes skill/workspace root and was rejected"
+    return strict_target, None
+
+
+def _scan_skill_directory(
+    skill_dir: Path,
+    skill_md_entry: Path,
+    base_root: Path,
+    workspace_resolved: Path,
+    ecosystem: str,
+) -> SkillBundleSpec:
+    skill_root_resolved = skill_dir.resolve()
+    entry_rel = skill_md_entry.relative_to(base_root).as_posix()
+    root_rel = skill_dir.relative_to(base_root).as_posix() or "."
+    fallback_name = _scrub_skill_metadata_str(skill_dir.name or "skill")
+
+    indicators: list[SkillIndicator] = []
+    symlink_escapes: list[str] = []
+    scripts: list[str] = []
+    references: list[str] = []
+    assets: list[str] = []
+    bundled_files: list[str] = []
+
+    name = fallback_name
+    description = ""
+    has_frontmatter = False
+    frontmatter_error: str | None = None
+
+    # 1. Inspect SKILL.md itself with strict symlink jail
+    if _is_symlink_or_junction(skill_md_entry):
+        strict_entry, esc_err = _check_contained_symlink(
+            skill_md_entry, skill_root_resolved, workspace_resolved
+        )
+        if esc_err is not None or strict_entry is None or not strict_entry.is_file():
+            symlink_escapes.append(entry_rel)
+            indicators.append(
+                SkillIndicator(
+                    rule_id="MCP-SKILL-001",
+                    kind="symlink_escape",
+                    source_path=entry_rel,
+                    line=None,
+                    severity=Severity.HIGH,
+                    detail=esc_err or "Symlink escapes skill root and was rejected",
+                    matched_label="symlink_escape",
+                )
+            )
+            skill_md_text: str | None = None
+        else:
+            skill_md_text = _read_safe_text_file(skill_md_entry)
+    else:
+        skill_md_text = _read_safe_text_file(skill_md_entry)
+
+    if skill_md_text is not None:
+        fm_name, fm_desc, has_frontmatter, frontmatter_error = _parse_skill_frontmatter(
+            skill_md_text, is_slash_command=False
+        )
+        if fm_name:
+            name = fm_name
+        description = fm_desc
+        if frontmatter_error is not None:
+            indicators.append(
+                SkillIndicator(
+                    rule_id="MCP-SKILL-001",
+                    kind="malformed_frontmatter",
+                    source_path=entry_rel,
+                    line=1,
+                    severity=Severity.MEDIUM,
+                    detail=frontmatter_error,
+                    matched_label="frontmatter",
+                )
+            )
+        indicators.extend(_scan_skill_secrets(skill_md_text, entry_rel))
+        indicators.extend(_scan_skill_remote_downloads(skill_md_text, entry_rel, is_script=False))
+        indicators.extend(
+            _scan_skill_cred_and_persistence(skill_md_text, entry_rel, is_script=False)
+        )
+
+    # 2. Walk bundled files inside skill_dir enforcing strict skill_root + workspace_root jail
+    stack: list[tuple[Path, frozenset[Path], int]] = [
+        (skill_dir, frozenset({skill_root_resolved}), 0)
+    ]
+    while stack:
+        current, ancestors, depth = stack.pop()
+        if depth > 16:
+            continue
+        try:
+            entries = sorted(current.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry == skill_md_entry:
+                continue
+            rel_posix = entry.relative_to(base_root).as_posix()
+            sub_rel_parts = entry.relative_to(skill_dir).parts
+            top_sub = sub_rel_parts[0].lower() if sub_rel_parts else ""
+
+            if _is_symlink_or_junction(entry):
+                strict_target, esc_err = _check_contained_symlink(
+                    entry, skill_root_resolved, workspace_resolved
+                )
+                if esc_err is not None or strict_target is None:
+                    symlink_escapes.append(rel_posix)
+                    indicators.append(
+                        SkillIndicator(
+                            rule_id="MCP-SKILL-001",
+                            kind="symlink_escape",
+                            source_path=rel_posix,
+                            line=None,
+                            severity=Severity.HIGH,
+                            detail=esc_err or "Symlink escapes skill root and was rejected",
+                            matched_label="symlink_escape",
+                        )
+                    )
+                    continue
+                if strict_target.is_dir():
+                    if entry.name.lower() in _SKIP_DIRS or strict_target in ancestors:
+                        continue
+                    stack.append((entry, ancestors | {strict_target}, depth + 1))
+                    continue
+                if not strict_target.is_file():
+                    continue
+            elif entry.is_dir():
+                if entry.name.lower() in _SKIP_DIRS:
+                    continue
+                try:
+                    resolved_dir = entry.resolve()
+                except OSError:
+                    continue
+                if resolved_dir in ancestors:
+                    continue
+                stack.append((entry, ancestors | {resolved_dir}, depth + 1))
+                continue
+            elif not entry.is_file():
+                continue
+
+            name_lower = entry.name.lower()
+            suffix = entry.suffix.lower()
+            is_script_file = suffix in _SKILL_SCRIPT_SUFFIXES
+            is_text_file = (
+                is_script_file
+                or suffix in _SKILL_TEXT_ASSET_SUFFIXES
+                or name_lower.startswith(".env")
+            )
+
+            if is_script_file:
+                scripts.append(rel_posix)
+                if top_sub == "assets":
+                    assets.append(rel_posix)
+                bundled_files.append(rel_posix)
+            elif top_sub == "references" and suffix == ".md":
+                references.append(rel_posix)
+                bundled_files.append(rel_posix)
+            elif top_sub == "assets":
+                assets.append(rel_posix)
+                bundled_files.append(rel_posix)
+            elif is_text_file:
+                if suffix == ".md":
+                    references.append(rel_posix)
+                else:
+                    assets.append(rel_posix)
+                bundled_files.append(rel_posix)
+            else:
+                continue
+
+            if not is_text_file:
+                continue
+
+            content = _read_safe_text_file(entry)
+            if content is None:
+                continue
+
+            indicators.extend(_scan_skill_secrets(content, rel_posix))
+            indicators.extend(
+                _scan_skill_remote_downloads(content, rel_posix, is_script=is_script_file)
+            )
+            indicators.extend(
+                _scan_skill_cred_and_persistence(content, rel_posix, is_script=is_script_file)
+            )
+            if is_script_file:
+                indicators.extend(_scan_skill_script_sinks(entry, content, rel_posix))
+
+    indicators.sort(key=lambda i: (i.rule_id, i.source_path, i.line or 0, i.kind, i.detail))
+    return SkillBundleSpec(
+        name=name,
+        description=description,
+        entry_path=entry_rel,
+        root_dir=root_rel,
+        ecosystem=ecosystem,
+        is_slash_command=False,
+        has_frontmatter=has_frontmatter,
+        frontmatter_error=frontmatter_error,
+        bundled_files=tuple(sorted(set(bundled_files))),
+        scripts=tuple(sorted(set(scripts))),
+        references=tuple(sorted(set(references))),
+        assets=tuple(sorted(set(assets))),
+        symlink_escapes=tuple(sorted(set(symlink_escapes))),
+        indicators=tuple(indicators),
+    )
+
+
+def _scan_slash_command_file(
+    cmd_file: Path,
+    commands_root: Path,
+    base_root: Path,
+    workspace_resolved: Path,
+) -> SkillBundleSpec:
+    rel_posix = cmd_file.relative_to(base_root).as_posix()
+    root_rel = commands_root.relative_to(base_root).as_posix() or "."
+    cmd_rel_stem = cmd_file.relative_to(commands_root).with_suffix("").as_posix()
+    name = _scrub_skill_metadata_str(cmd_rel_stem or cmd_file.stem)
+    indicators: list[SkillIndicator] = []
+    symlink_escapes: list[str] = []
+
+    has_frontmatter = False
+    frontmatter_error: str | None = None
+    description = ""
+
+    commands_root_resolved = commands_root.resolve()
+    if _is_symlink_or_junction(cmd_file):
+        strict_target, esc_err = _check_contained_symlink(
+            cmd_file, commands_root_resolved, workspace_resolved
+        )
+        if esc_err is not None or strict_target is None or not strict_target.is_file():
+            symlink_escapes.append(rel_posix)
+            indicators.append(
+                SkillIndicator(
+                    rule_id="MCP-SKILL-001",
+                    kind="symlink_escape",
+                    source_path=rel_posix,
+                    line=None,
+                    severity=Severity.HIGH,
+                    detail=esc_err or "Symlink escapes .claude/commands root and was rejected",
+                    matched_label="symlink_escape",
+                )
+            )
+            content: str | None = None
+        else:
+            content = _read_safe_text_file(cmd_file)
+    else:
+        content = _read_safe_text_file(cmd_file)
+
+    if content is not None:
+        fm_name, fm_desc, has_frontmatter, frontmatter_error = _parse_skill_frontmatter(
+            content, is_slash_command=True
+        )
+        if fm_name:
+            name = fm_name
+        description = fm_desc
+        if frontmatter_error is not None:
+            indicators.append(
+                SkillIndicator(
+                    rule_id="MCP-SKILL-001",
+                    kind="malformed_frontmatter",
+                    source_path=rel_posix,
+                    line=1,
+                    severity=Severity.MEDIUM,
+                    detail=frontmatter_error,
+                    matched_label="frontmatter",
+                )
+            )
+        indicators.extend(_scan_skill_secrets(content, rel_posix))
+        indicators.extend(_scan_skill_remote_downloads(content, rel_posix, is_script=False))
+        indicators.extend(_scan_skill_cred_and_persistence(content, rel_posix, is_script=False))
+
+    indicators.sort(key=lambda i: (i.rule_id, i.source_path, i.line or 0, i.kind, i.detail))
+    return SkillBundleSpec(
+        name=name,
+        description=description,
+        entry_path=rel_posix,
+        root_dir=root_rel,
+        ecosystem="claude_code",
+        is_slash_command=True,
+        has_frontmatter=has_frontmatter,
+        frontmatter_error=frontmatter_error,
+        symlink_escapes=tuple(sorted(set(symlink_escapes))),
+        indicators=tuple(indicators),
+    )
+
+
+def discover_skill_bundles(root: Path) -> tuple[SkillBundleSpec, ...]:
+    """Discover and statically scan Agent Skill directories and Claude slash commands."""
+    if not root.exists():
+        return ()
+
+    base_root = root.parent if root.is_file() else root
+    workspace_resolved = base_root.resolve()
+    skip_example_dirs = workspace_resolved.name.lower() not in _EXAMPLE_FIXTURE_DIRS
+    skip_test_dirs = workspace_resolved.name.lower() not in _TEST_DIR_NAMES
+
+    skills: list[SkillBundleSpec] = []
+
+    if root.is_file():
+        rel_posix = root.relative_to(base_root).as_posix()
+        rel_low = rel_posix.lower()
+        if root.name.lower() == "skill.md":
+            eco = _ecosystem_for_skill_dir(
+                tuple(p.lower() for p in root.parent.relative_to(base_root).parts)
+            )
+            skills.append(
+                _scan_skill_directory(
+                    root.parent, root, base_root, workspace_resolved, eco or "generic"
+                )
+            )
+        elif _is_claude_command_path(rel_low):
+            cmd_root = root.parent
+            while cmd_root != base_root and cmd_root.name.lower() != "commands":
+                cmd_root = cmd_root.parent
+            skills.append(_scan_slash_command_file(root, cmd_root, base_root, workspace_resolved))
+        skills.sort(key=lambda s: (s.entry_path, s.name))
+        return tuple(skills)
+
+    stack: list[tuple[Path, frozenset[Path], int]] = [(root, frozenset({workspace_resolved}), 0)]
+    while stack:
+        current, ancestors, depth = stack.pop()
+        if depth > _MAX_DIR_DEPTH:
+            continue
+        try:
+            entries = sorted(current.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+
+        dir_rel_parts_lower = tuple(p.lower() for p in current.relative_to(base_root).parts)
+
+        # Check if current dir is a .claude/commands root
+        if len(dir_rel_parts_lower) >= 2 and dir_rel_parts_lower[-2:] == (".claude", "commands"):
+            cmd_root_resolved = current.resolve()
+            cmd_stack: list[tuple[Path, frozenset[Path], int]] = [
+                (current, frozenset({cmd_root_resolved}), 0)
+            ]
+            while cmd_stack:
+                cdir, cancestors, cdepth = cmd_stack.pop()
+                if cdepth > 16:
+                    continue
+                try:
+                    centries = sorted(cdir.iterdir(), key=lambda p: p.name)
+                except OSError:
+                    continue
+                for centry in centries:
+                    crel = centry.relative_to(base_root).as_posix()
+                    if _is_symlink_or_junction(centry):
+                        strict_t, esc_err = _check_contained_symlink(
+                            centry, cmd_root_resolved, workspace_resolved
+                        )
+                        if esc_err is not None or strict_t is None:
+                            skills.append(
+                                SkillBundleSpec(
+                                    name=_scrub_skill_metadata_str(centry.stem or "command"),
+                                    entry_path=crel,
+                                    root_dir=current.relative_to(base_root).as_posix(),
+                                    ecosystem="claude_code",
+                                    is_slash_command=True,
+                                    symlink_escapes=(crel,),
+                                    indicators=(
+                                        SkillIndicator(
+                                            rule_id="MCP-SKILL-001",
+                                            kind="symlink_escape",
+                                            source_path=crel,
+                                            line=None,
+                                            severity=Severity.HIGH,
+                                            detail=(
+                                                esc_err or "Symlink escapes .claude/commands root"
+                                            ),
+                                            matched_label="symlink_escape",
+                                        ),
+                                    ),
+                                )
+                            )
+                            continue
+                        if strict_t.is_dir():
+                            if centry.name.lower() in _SKIP_DIRS or strict_t in cancestors:
+                                continue
+                            cmd_stack.append((centry, cancestors | {strict_t}, cdepth + 1))
+                        elif strict_t.is_file() and centry.suffix.lower() == ".md":
+                            skills.append(
+                                _scan_slash_command_file(
+                                    centry, current, base_root, workspace_resolved
+                                )
+                            )
+                    elif centry.is_dir():
+                        if centry.name.lower() in _SKIP_DIRS:
+                            continue
+                        try:
+                            rdir = centry.resolve()
+                        except OSError:
+                            continue
+                        if rdir not in cancestors:
+                            cmd_stack.append((centry, cancestors | {rdir}, cdepth + 1))
+                    elif centry.is_file() and centry.suffix.lower() == ".md":
+                        skills.append(
+                            _scan_slash_command_file(centry, current, base_root, workspace_resolved)
+                        )
+            continue
+
+        # Check if current dir is a skill directory containing SKILL.md / skill.md
+        skill_md_entry = next((e for e in entries if e.name.lower() == "skill.md"), None)
+        eco = _ecosystem_for_skill_dir(dir_rel_parts_lower)
+        if skill_md_entry is not None and eco is not None:
+            skills.append(
+                _scan_skill_directory(current, skill_md_entry, base_root, workspace_resolved, eco)
+            )
+            continue
+
+        # Recurse into child directories (flagging escaping symlinks directly inside skill roots)
+        parent_skill_eco = _is_under_skill_root_prefix(dir_rel_parts_lower)
+        for entry in entries:
+            entry_low = entry.name.lower()
+            if _is_symlink_or_junction(entry):
+                strict_target, esc_err = _check_contained_symlink(entry, workspace_resolved)
+                if esc_err is not None or strict_target is None:
+                    if parent_skill_eco is not None:
+                        rel_posix = entry.relative_to(base_root).as_posix()
+                        skills.append(
+                            SkillBundleSpec(
+                                name=_scrub_skill_metadata_str(entry.name or "skill"),
+                                entry_path=rel_posix,
+                                root_dir=current.relative_to(base_root).as_posix() or ".",
+                                ecosystem=parent_skill_eco,
+                                is_slash_command=False,
+                                symlink_escapes=(rel_posix,),
+                                indicators=(
+                                    SkillIndicator(
+                                        rule_id="MCP-SKILL-001",
+                                        kind="symlink_escape",
+                                        source_path=rel_posix,
+                                        line=None,
+                                        severity=Severity.HIGH,
+                                        detail=esc_err
+                                        or "Symlink escapes skill/workspace root and was rejected",
+                                        matched_label="symlink_escape",
+                                    ),
+                                ),
+                            )
+                        )
+                    continue
+                if strict_target.is_dir():
+                    if (
+                        entry_low in _SKIP_DIRS
+                        or (skip_example_dirs and entry_low in _EXAMPLE_FIXTURE_DIRS)
+                        or (skip_test_dirs and entry_low in _TEST_DIR_NAMES)
+                        or strict_target in ancestors
+                    ):
+                        continue
+                    stack.append((entry, ancestors | {strict_target}, depth + 1))
+                continue
+
+            if entry.is_dir():
+                if (
+                    entry_low in _SKIP_DIRS
+                    or (skip_example_dirs and entry_low in _EXAMPLE_FIXTURE_DIRS)
+                    or (skip_test_dirs and entry_low in _TEST_DIR_NAMES)
+                ):
+                    continue
+                try:
+                    resolved_dir = entry.resolve()
+                except OSError:
+                    continue
+                if resolved_dir in ancestors:
+                    continue
+                stack.append((entry, ancestors | {resolved_dir}, depth + 1))
+
+    skills.sort(key=lambda s: (s.entry_path, s.name))
+    return tuple(skills)
+
+
 def collect_extended_inputs(root: Path) -> ExtendedIngestResult:
-    """Statically collect artifacts, MCP servers, client profiles, injections, and annotations."""
+    """Statically collect artifacts, MCP servers, client profiles, skills, injections, and tools."""
     if not root.exists():
         raise FileNotFoundError(f"Target path does not exist: {root}")
 
     base_root = root.parent if root.is_file() else root
     artifacts: list[ArtifactDigest] = []
+    artifact_paths: set[str] = set()
     config_servers: list[McpServerSpec] = []
     source_analyses: dict[str, SourceAnalysis] = {}
     client_profiles: list[ClientPermissionProfile] = []
     instruction_hints: list[InstructionFindingHint] = []
     tool_annotations: list[ToolAnnotationHint] = []
+
+    skills = discover_skill_bundles(root)
+    skill_escape_paths: set[str] = {esc for skill in skills for esc in skill.symlink_escapes}
+
     repo_files, walk_errors = _iter_repo_files_with_errors(root, base_root)
     parse_errors: list[IngestParseError] = list(walk_errors)
 
     for file_path in repo_files:
+        rel_posix = file_path.relative_to(base_root).as_posix()
+        if rel_posix in skill_escape_paths:
+            continue
+
         kind = classify_artifact(file_path, base_root)
         if kind is None:
             continue
 
-        rel_posix = file_path.relative_to(base_root).as_posix()
         digest = compute_artifact_digest(file_path, base_root, kind)
         artifacts.append(digest)
+        artifact_paths.add(rel_posix)
 
         if kind is ArtifactKind.MCP_CONFIG or (
             kind is ArtifactKind.CLIENT_CONFIG
             and _matches_rel_suffix(rel_posix.lower(), _MCP_CAPABLE_CLIENT_SUFFIXES)
         ):
-            parsed_srvs, err = parse_mcp_config_with_errors(file_path, base_root)
+            parsed_srvs, cfg_errs = _parse_mcp_config_isolated(file_path, base_root)
             config_servers.extend(parsed_srvs)
-            if err is not None:
-                parse_errors.append(IngestParseError(path=rel_posix, error=err))
+            parse_errors.extend(cfg_errs)
 
         if is_client_config_path(rel_posix) is not None:
             profile = parse_client_permission_profile(file_path, rel_posix)
             if profile is not None:
                 client_profiles.append(profile)
 
-        if kind is ArtifactKind.INSTRUCTION:
+        if kind is ArtifactKind.INSTRUCTION or kind is ArtifactKind.SKILL_BUNDLE:
             instruction_hints.extend(scan_instruction_file(file_path, base_root))
         elif kind is ArtifactKind.TOOL_MANIFEST:
             manifest_anns, manifest_hints, manifest_err = parse_tool_manifest(file_path, base_root)
@@ -2663,6 +4686,24 @@ def collect_extended_inputs(root: Path) -> ExtendedIngestResult:
         ):
             analysis = analyze_ts_js_source(file_path, base_root)
             source_analyses[analysis.rel_path] = analysis
+
+    # Record cryptographic digests for any bundled skill files not yet hashed
+    for skill in skills:
+        script_set = set(skill.scripts)
+        candidate_paths = (skill.entry_path, *skill.bundled_files)
+        for rel_skill_file in candidate_paths:
+            if rel_skill_file in artifact_paths or rel_skill_file in skill_escape_paths:
+                continue
+            full_path = base_root / rel_skill_file
+            if not full_path.is_file():
+                continue
+            art_kind = (
+                ArtifactKind.SKILL_SCRIPT
+                if rel_skill_file in script_set
+                else ArtifactKind.SKILL_BUNDLE
+            )
+            artifacts.append(compute_artifact_digest(full_path, base_root, art_kind))
+            artifact_paths.add(rel_skill_file)
 
     linked_sources: set[str] = set()
     servers: list[McpServerSpec] = []
@@ -2719,6 +4760,7 @@ def collect_extended_inputs(root: Path) -> ExtendedIngestResult:
         instruction_hints=tuple(instruction_hints),
         tool_annotations=tuple(tool_annotations),
         parse_errors=tuple(parse_errors),
+        skills=skills,
     )
 
 

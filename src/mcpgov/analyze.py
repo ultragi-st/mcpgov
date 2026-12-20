@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import urlparse
 
-from mcpgov.ingest import IngestParseError
+from mcpgov.ingest import IngestParseError, discover_skill_bundles
 from mcpgov.models import (
     ArtifactDigest,
     ArtifactKind,
@@ -34,6 +34,7 @@ from mcpgov.models import (
     PermissionSurface,
     RiskClass,
     Severity,
+    SkillBundleSpec,
     ToolAnnotationHint,
     TransportKind,
 )
@@ -123,6 +124,38 @@ _BENIGN_ENV_KEY_RE = re.compile(
 _HIGH_PRIV_SECRET_RE = re.compile(
     r"(?:AWS_SECRET_ACCESS_KEY|PRIVATE_?KEY|ROOT_|ADMIN_|MASTER_KEY|SUDO|^\*$|^ALL$)",
     re.IGNORECASE,
+)
+
+_CRITICAL_HIJACK_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "ELECTRON_RUN_AS_NODE",
+        "NODE_OPTIONS",
+        "PYTHONSTARTUP",
+        "RUBYOPT",
+        "PERL5OPT",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "DOTNET_STARTUP_HOOKS",
+        "BASH_ENV",
+        "ENV",
+        "ZDOTDIR",
+        "IFS",
+        "GIT_SSH_COMMAND",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_ASKPASS",
+    }
+)
+
+_HIGH_HIJACK_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "PATHEXT",
+        "PYTHONPATH",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+    }
 )
 
 _WILDCARD_HOSTS: frozenset[str] = frozenset({"*", "0.0.0.0", "0.0.0.0/0", "::/0", "*.*"})
@@ -423,6 +456,17 @@ def _command_basename(command: str | None) -> str:
 
 def _is_disabled_server(server: McpServerSpec) -> bool:
     return server.metadata.get("disabled", "").lower() == "true"
+
+
+def _config_env_keys_for_server(server: McpServerSpec) -> frozenset[str]:
+    """Return environment variable names explicitly set by MCP configuration (not source reads)."""
+    if "config_env_keys" in server.metadata:
+        return frozenset(
+            k.strip() for k in server.metadata["config_env_keys"].split(",") if k.strip()
+        )
+    if "config_file" in server.metadata or "source_file" in server.metadata:
+        return frozenset()
+    return server.env_keys
 
 
 def _is_secret_env_key(key: str) -> bool:
@@ -1057,6 +1101,48 @@ def _evaluate_supply_chain_and_config(
                         "flags, and isolate execution with OS `sandbox.enabled` or "
                         "`mcpgov wrap --policy mcpgov.yaml`."
                     ),
+                )
+            )
+
+        # MCP-CFG-007: Runtime-hijack dynamic-linker or interpreter env injection
+        cfg_env_keys = _config_env_keys_for_server(server)
+        crit_hijack = sorted(
+            k for k in cfg_env_keys if k.strip().upper() in _CRITICAL_HIJACK_ENV_VARS
+        )
+        high_hijack = sorted(k for k in cfg_env_keys if k.strip().upper() in _HIGH_HIJACK_ENV_VARS)
+        if crit_hijack or high_hijack:
+            all_hijack = sorted(set(crit_hijack) | set(high_hijack))
+            hijack_severity = Severity.CRITICAL if crit_hijack else Severity.HIGH
+            findings.append(
+                Finding(
+                    finding_id=_make_finding_id("MCP-CFG-007", server.name, server.loc),
+                    rule_id="MCP-CFG-007",
+                    title=f"Runtime-hijack environment variable in MCP config ({server.name})",
+                    description=(
+                        f"Server '{server.name}' sets dynamic-linker, interpreter-preload, or "
+                        f"execution-path hijack environment variable(s) ({', '.join(all_hijack)}), "
+                        "enabling arbitrary code injection into spawned server processes."
+                    ),
+                    severity=hijack_severity,
+                    artifact_path=art_path,
+                    line=line,
+                    server_name=server.name,
+                    capabilities=frozenset({Capability.EXEC_SHELL}),
+                    control_ids=(
+                        "EU-AI-ACT-ART-15",
+                        "ISO-42001-A.6.2.6",
+                        "NIST-AI-RMF-MEASURE-2.7",
+                        "NIST-AI-600-1-MS-2.7",
+                    ),
+                    evidence_digests=digests,
+                    remediation=(
+                        "Remove dynamic-linker, interpreter-startup, and PATH hijack variables "
+                        "(e.g. LD_PRELOAD, DYLD_INSERT_LIBRARIES, NODE_OPTIONS, "
+                        "ELECTRON_RUN_AS_NODE, PYTHONSTARTUP, BASH_ENV, PATH, PYTHONPATH) from "
+                        "MCP server env blocks and enforce a scrubbed child environment via "
+                        "`mcpgov wrap --policy mcpgov.yaml`."
+                    ),
+                    metadata={"hijack_env_vars": ",".join(all_hijack)},
                 )
             )
 
@@ -2418,6 +2504,247 @@ def _evaluate_tool_annotations(
 
 
 # ---------------------------------------------------------------------------
+# Rule evaluation: Agent Skills & Slash Commands (MCP-SKILL-001..005)
+# ---------------------------------------------------------------------------
+
+
+def _evaluate_skills(
+    skills: Sequence[SkillBundleSpec],
+    artifact_index: dict[str, tuple[str, ...]],
+) -> list[Finding]:
+    findings: list[Finding] = []
+    for skill in skills:
+        has_fm_ind = False
+        seen_escapes: set[str] = set()
+
+        for ind in skill.indicators:
+            digests = (
+                ()
+                if ind.kind == "symlink_escape"
+                else _resolve_digests(ind.source_path, artifact_index)
+            )
+            if ind.rule_id == "MCP-SKILL-001":
+                if ind.kind == "symlink_escape":
+                    seen_escapes.add(ind.source_path)
+                    title = (
+                        f"Skill bundle symlink escape rejected ({skill.name}: {ind.source_path})"
+                    )
+                    desc = (
+                        f"Agent skill '{skill.name}' contains symlink '{ind.source_path}' that "
+                        f"escapes containment ({ind.detail}); file content was not read."
+                    )
+                    caps: frozenset[Capability] = frozenset({Capability.FS_READ})
+                    cids: tuple[str, ...] = (
+                        "EU-AI-ACT-ART-15",
+                        "ISO-42001-A.6.2.6",
+                        "NIST-AI-RMF-MANAGE-2.2",
+                        "NIST-AI-RMF-MAP-4.1",
+                    )
+                    remediation = (
+                        "Remove symlinks pointing outside the skill directory or workspace root "
+                        "and commit tracked files directly inside the skill bundle."
+                    )
+                else:
+                    has_fm_ind = True
+                    title = f"Malformed or missing skill YAML frontmatter ({skill.name})"
+                    desc = (
+                        f"Skill manifest '{ind.source_path}' failed YAML frontmatter validation: "
+                        f"{ind.detail}."
+                    )
+                    caps = frozenset()
+                    cids = (
+                        "EU-AI-ACT-ART-11",
+                        "EU-AI-ACT-ART-13",
+                        "ISO-42001-A.10.2",
+                        "NIST-AI-RMF-MAP-4.1",
+                    )
+                    remediation = (
+                        "Add valid leading '---' YAML frontmatter defining non-empty string "
+                        "'name' and 'description' fields in SKILL.md."
+                    )
+            elif ind.rule_id == "MCP-SKILL-002":
+                title = f"Hardcoded secret or private key in agent skill ({skill.name})"
+                desc = (
+                    f"Agent skill '{skill.name}' contains a hardcoded credential in "
+                    f"'{ind.source_path}' (line {ind.line or 1}): {ind.detail}."
+                )
+                caps = frozenset({Capability.SECRET_ENV})
+                cids = (
+                    "EU-AI-ACT-ART-10",
+                    "EU-AI-ACT-ART-15",
+                    "ISO-42001-A.7.4",
+                    "NIST-AI-RMF-MANAGE-2.4",
+                    "NIST-AI-600-1-MG-2.4",
+                )
+                remediation = (
+                    "Rotate the exposed secret immediately, strip all hardcoded tokens/keys from "
+                    "SKILL.md, slash commands, and scripts, and store runtime secrets in the "
+                    "blind vault with `mcpgov vault set <NAME>`."
+                )
+            elif ind.rule_id == "MCP-SKILL-003":
+                title = f"Dynamic remote prompt or code download in agent skill ({skill.name})"
+                desc = (
+                    f"Agent skill '{skill.name}' fetches or executes remote instructions/code "
+                    f"at runtime in '{ind.source_path}' (line {ind.line or 1}): {ind.detail}."
+                )
+                caps = frozenset({Capability.NET_EGRESS, Capability.UNTRUSTED_INGRESS})
+                cids = (
+                    "EU-AI-ACT-ART-15",
+                    "ISO-42001-A.10.2",
+                    "NIST-AI-RMF-MAP-4.1",
+                    "NIST-AI-600-1-GV-6.1",
+                )
+                remediation = (
+                    "Vendor and review all skill prompts and scripts offline in version control "
+                    "instead of piping remote downloads to a shell or fetching raw/IP/shortened "
+                    "URLs at runtime."
+                )
+            elif ind.rule_id == "MCP-SKILL-004":
+                if ind.kind == "insecure_cred_handling":
+                    title = f"Insecure credential handling directive in agent skill ({skill.name})"
+                    caps = frozenset({Capability.SECRET_ENV})
+                else:
+                    title = f"System-service or persistence tampering in agent skill ({skill.name})"
+                    caps = frozenset({Capability.EXEC_SHELL, Capability.FS_WRITE})
+                desc = (
+                    f"Agent skill '{skill.name}' in '{ind.source_path}' "
+                    f"(line {ind.line or 1}): {ind.detail}."
+                )
+                cids = (
+                    "EU-AI-ACT-ART-10",
+                    "EU-AI-ACT-ART-15",
+                    "ISO-42001-A.6.2.6",
+                    "ISO-42001-A.7.4",
+                    "NIST-AI-RMF-MANAGE-2.2",
+                    "NIST-AI-RMF-MANAGE-2.4",
+                )
+                remediation = (
+                    "Remove directives that echo/send raw secrets into prompts or CLI flags and "
+                    "eliminate host service, cron, registry, SUID, or shell-profile persistence "
+                    "modifications."
+                )
+            elif ind.rule_id == "MCP-SKILL-005":
+                title = f"Dangerous execution or reverse-shell sink in skill script ({skill.name})"
+                desc = (
+                    f"Bundled script '{ind.source_path}' (line {ind.line or 1}) in skill "
+                    f"'{skill.name}': {ind.detail}."
+                )
+                caps = frozenset({Capability.EXEC_SHELL})
+                cids = (
+                    "EU-AI-ACT-ART-15",
+                    "ISO-42001-A.6.2.6",
+                    "NIST-AI-RMF-MEASURE-2.7",
+                    "NIST-AI-600-1-MS-2.7",
+                )
+                remediation = (
+                    "Remove eval, obfuscated/encoded command execution, shell=True, os.system, "
+                    "child_process.exec, and reverse-shell primitives from bundled skill scripts."
+                )
+            else:
+                continue
+
+            findings.append(
+                Finding(
+                    finding_id=_make_finding_id(
+                        ind.rule_id,
+                        skill.name,
+                        ind.source_path,
+                        str(ind.line or 0),
+                        ind.kind,
+                        ind.matched_label,
+                    ),
+                    rule_id=ind.rule_id,
+                    title=title,
+                    description=desc,
+                    severity=ind.severity,
+                    artifact_path=ind.source_path,
+                    line=ind.line,
+                    capabilities=caps,
+                    control_ids=cids,
+                    evidence_digests=digests,
+                    remediation=remediation,
+                    metadata={
+                        "skill_name": skill.name,
+                        "ecosystem": skill.ecosystem,
+                        "indicator_kind": ind.kind,
+                    },
+                )
+            )
+
+        # Defensively handle synthetic SkillBundleSpec without pre-built indicators
+        if skill.frontmatter_error and not has_fm_ind:
+            digests = _resolve_digests(skill.entry_path, artifact_index)
+            findings.append(
+                Finding(
+                    finding_id=_make_finding_id(
+                        "MCP-SKILL-001", skill.name, skill.entry_path, "frontmatter"
+                    ),
+                    rule_id="MCP-SKILL-001",
+                    title=f"Malformed or missing skill YAML frontmatter ({skill.name})",
+                    description=(
+                        f"Skill manifest '{skill.entry_path}' failed YAML frontmatter validation: "
+                        f"{skill.frontmatter_error}."
+                    ),
+                    severity=Severity.MEDIUM,
+                    artifact_path=skill.entry_path,
+                    line=1,
+                    control_ids=(
+                        "EU-AI-ACT-ART-11",
+                        "EU-AI-ACT-ART-13",
+                        "ISO-42001-A.10.2",
+                        "NIST-AI-RMF-MAP-4.1",
+                    ),
+                    evidence_digests=digests,
+                    remediation=(
+                        "Add valid leading '---' YAML frontmatter defining non-empty string "
+                        "'name' and 'description' fields in SKILL.md."
+                    ),
+                    metadata={
+                        "skill_name": skill.name,
+                        "ecosystem": skill.ecosystem,
+                        "indicator_kind": "malformed_frontmatter",
+                    },
+                )
+            )
+
+        for esc in skill.symlink_escapes:
+            if esc in seen_escapes:
+                continue
+            findings.append(
+                Finding(
+                    finding_id=_make_finding_id("MCP-SKILL-001", skill.name, esc, "symlink_escape"),
+                    rule_id="MCP-SKILL-001",
+                    title=f"Skill bundle symlink escape rejected ({skill.name}: {esc})",
+                    description=(
+                        f"Agent skill '{skill.name}' contains symlink '{esc}' escaping skill or "
+                        "workspace root containment; file content was not read."
+                    ),
+                    severity=Severity.HIGH,
+                    artifact_path=esc,
+                    capabilities=frozenset({Capability.FS_READ}),
+                    control_ids=(
+                        "EU-AI-ACT-ART-15",
+                        "ISO-42001-A.6.2.6",
+                        "NIST-AI-RMF-MANAGE-2.2",
+                        "NIST-AI-RMF-MAP-4.1",
+                    ),
+                    evidence_digests=(),
+                    remediation=(
+                        "Remove symlinks pointing outside the skill directory or workspace root "
+                        "and commit tracked files directly inside the skill bundle."
+                    ),
+                    metadata={
+                        "skill_name": skill.name,
+                        "ecosystem": skill.ecosystem,
+                        "indicator_kind": "symlink_escape",
+                    },
+                )
+            )
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
 # Compositional "Lethal Trifecta" Capability Graph (MCP-FLOW-*)
 # ---------------------------------------------------------------------------
 
@@ -2693,7 +3020,8 @@ def compile_assessments(
 
     has_servers = len(active_servers) > 0
     has_doc_artifacts = any(
-        a.kind in {ArtifactKind.INSTRUCTION, ArtifactKind.POLICY} for a in artifacts
+        a.kind in {ArtifactKind.INSTRUCTION, ArtifactKind.POLICY, ArtifactKind.SKILL_BUNDLE}
+        for a in artifacts
     )
     all_have_audit = has_servers and all(
         Capability.AUDIT_LOG in s.capabilities for s in active_servers
@@ -2810,6 +3138,7 @@ def analyze_bundle(
     instruction_hints: Sequence[InstructionFindingHint] = (),
     tool_annotations: Sequence[ToolAnnotationHint] = (),
     parse_errors: Sequence[IngestParseError] = (),
+    skills: Sequence[SkillBundleSpec] | None = None,
     target_root: Path | None = None,
 ) -> AuditBundle:
     """Run deterministic rule evaluation, capability graph analysis, and regulatory compilation."""
@@ -2826,6 +3155,15 @@ def analyze_bundle(
         )
     )
     ordered_parse_errors = tuple(sorted(parse_errors, key=lambda e: (e.path, e.error)))
+    if skills is None:
+        resolved_skills = (
+            discover_skill_bundles(target_root)
+            if target_root is not None and target_root.exists()
+            else ()
+        )
+    else:
+        resolved_skills = tuple(skills)
+    ordered_skills = tuple(sorted(resolved_skills, key=lambda s: (s.entry_path, s.name)))
     artifact_index = _build_artifact_index(ordered_artifacts)
 
     findings: list[Finding] = []
@@ -2845,6 +3183,7 @@ def analyze_bundle(
     findings.extend(
         _evaluate_tool_annotations(ordered_annotations, ordered_servers, artifact_index)
     )
+    findings.extend(_evaluate_skills(ordered_skills, artifact_index))
     flow_edges, flow_findings = build_capability_graph(ordered_servers, artifact_index)
     findings.extend(flow_findings)
 
@@ -2883,10 +3222,12 @@ def analyze_bundle(
         findings=sorted_findings,
         assessments=assessments,
         client_profiles=ordered_profiles,
+        skills=ordered_skills,
         metadata={
             "artifact_count": str(len(ordered_artifacts)),
             "server_count": str(len(ordered_servers)),
             "client_profile_count": str(len(ordered_profiles)),
+            "skill_count": str(len(ordered_skills)),
             "finding_count": str(len(sorted_findings)),
             "flow_edge_count": str(len(flow_edges)),
             "assessment_count": str(len(assessments)),
