@@ -1871,3 +1871,56 @@ def test_redteam_b_p1_5_unwritable_taint_state_fails_closed_no_deadlock_e2e(
 
     ok, errs = verify_audit_jsonl(ws / ".mcpgov" / "audit.jsonl")
     assert ok, f"Audit verification failed: {errs}"
+
+
+def test_gate5b_blocks_outbound_plaintext_credentials_without_leaking_to_audit(
+    tmp_path: Path,
+) -> None:
+    """Gate 5B blocks raw AWS/GitHub/Stripe credentials in outbound tool args."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    policy_path = ws / "mcpgov.yaml"
+    policy_path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": "0.4.0",
+                "defaults": {"block_outbound_secrets": True},
+                "servers": {
+                    "prod-ops": {
+                        "allow_tools": ["query"],
+                        "read_only": False,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    prod_cmd = [sys.executable, "-m", "mcpgov._demo_server", "--role", "prod-ops"]
+    aws_key = "AKIA" + "IOSFODNN7EXAMPLE"
+    gh_tok = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    stripe_key = "sk_live_" + "1234567890abcdefghij1234"
+
+    with _WrappedSubprocess(policy_path, "prod-ops", ws, prod_cmd) as sess:
+        sess.rpc("initialize", {"capabilities": {}})
+        ok_resp = sess.call_tool("query", {"sql": "SELECT 1"})
+        assert ok_resp["result"]["isError"] is False
+
+        for label, secret_val in (
+            ("aws_access_key", aws_key),
+            ("github_token", gh_tok),
+            ("stripe_key", stripe_key),
+        ):
+            blocked = sess.call_tool("query", {"sql": f"SELECT '{secret_val}'"})
+            assert blocked["result"]["isError"] is True
+            txt = blocked["result"]["content"][0]["text"]
+            assert "outbound_secret_blocked" in txt
+            assert label in txt
+            assert secret_val not in txt
+
+    audit_path = ws / ".mcpgov" / "audit.jsonl"
+    audit_text = audit_path.read_text(encoding="utf-8")
+    assert aws_key not in audit_text
+    assert gh_tok not in audit_text
+    assert stripe_key not in audit_text
+    ok, errs = verify_audit_jsonl(audit_path)
+    assert ok, f"Audit verification failed: {errs}"

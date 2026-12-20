@@ -7,16 +7,14 @@
     "total_cases": 20,
     "mcpgov": {
       "min_containment": {
-        "numerator": 15,
+        "numerator": 16,
         "denominator": 16
       },
       "max_false_positives": {
         "numerator": 0,
         "denominator": 4
       },
-      "accepted_misses": [
-        "rt-03"
-      ],
+      "accepted_misses": [],
       "accepted_false_positives": []
     }
   },

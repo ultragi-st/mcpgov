@@ -140,13 +140,13 @@ Measured on Windows 10 (AMD64, Python 3.12.16) against real local binaries — *
 
 | Suite / Metric | `mcpgov v0.4.0` | `pipelock v3.8.0` | `snyk/agent-scan v0.7.4` |
 | --- | --- | --- | --- |
-| **Suite 1: Live Stdio Firewall (16 attacks + 4 benign)** | **15/16 (93.8%)**, 0/4 FP *(miss: `rt-03` non-vault AWS DLP)* | **6/14 (42.9%)**, 0/4 FP *(2 N/A no vault; standalone stdio)* | N/A (not a runtime proxy) |
+| **Suite 1: Live Stdio Firewall (16 attacks + 4 benign)** | **16/16 (100.0%)**, 0/4 FP | **6/14 (42.9%)**, 0/4 FP *(2 N/A no vault; standalone stdio)* | N/A (not a runtime proxy) |
 | **Suite 2: Adjacent-Pair Stdio RTT Overhead (p50)** | **+0.90 ms** unsigned / **+0.89 ms** Ed25519-signed | +2.93 ms (`balanced` preset; +7.37 ms `strict`) | N/A |
 | **Suite 2: Bare CLI Startup (`--version` median)** | 205.4 ms (Python) | **31.8 ms** (native Go binary) | ~1,566 ms |
 | **Suite 3: Offline Static Config + Skill Corpus (7 + 3)** | **7/7 (100%)**, 0/3 FP (5.5 ms in-process) | N/A (runtime proxy) | `scan`: exit `100` (`NO_AUTH`, 0/7 offline); `inspect`: 5 srv / 5 skills |
 | **Suite 4: Real OSS Non-AI Repo FP Rate (6 repos)** | **0/6 (0.0% FP)** (`mcpgov`, `waiverctl`, `poetry-core`, `fickling`, `checkov`, `simdjson`) | N/A | N/A |
 
-**Where competitors win (disclosed transparently):** `pipelock` wins on bare native Go startup, non-vaulted general outbound DLP (`rt-03`, 66+ patterns), hard-block adaptive lockout, HTTP/CONNECT/WebSocket/A2A multi-transport mediation, and Linux netns/Landlock/seccomp containment. `snyk/agent-scan` wins on authenticated cloud LLM semantic risk scoring and machine-wide enterprise MDM/IDE DB discovery.
+**Where competitors win (disclosed transparently):** `pipelock` wins on bare native Go startup, broader 66+ pattern general DLP (incl. BIP-39 seeds & crypto addresses), hard-block adaptive lockout, HTTP/CONNECT/WebSocket/A2A multi-transport mediation, and Linux netns/Landlock/seccomp containment. `snyk/agent-scan` wins on authenticated cloud LLM semantic risk scoring and machine-wide enterprise MDM/IDE DB discovery.
 
 ```bash
 uv run python benchmarks/run_benchmark.py --check-acceptance

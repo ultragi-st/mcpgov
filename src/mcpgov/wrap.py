@@ -139,6 +139,7 @@ DEFAULT_POLICY_DEFAULTS: dict[str, Any] = {
     "block_elicitation": True,
     "jail_roots": True,
     "redact_output_secrets": True,
+    "block_outbound_secrets": True,
     "allow_jsonrpc_batches": False,
     "on_tool_hash_drift": "block_tool",
     "deny_mode": "tool_error",
@@ -494,8 +495,13 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ),
     (
         "aws_access_key",
-        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+        re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
         "[REDACTED:mcpgov:aws_access_key]",
+    ),
+    (
+        "stripe_key",
+        re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b"),
+        "[REDACTED:mcpgov:stripe_key]",
     ),
     (
         "github_token",
@@ -3719,6 +3725,32 @@ class StdioEnforcer:
                 if has_id:
                     self._send_to_client(self._deny_response(req_id, arg_rule, arg_reason))
                 return
+
+            # Gate 5B: Outbound non-vault plaintext credential DLP (before Gate 6B blind handles)
+            if self._defaults.get("block_outbound_secrets", True):
+                _, outbound_kinds = redact_secrets_in_obj(arguments)
+                if outbound_kinds:
+                    unique_kinds = sorted(set(outbound_kinds))
+                    reason = (
+                        "Blocked outbound plaintext credential in tool arguments "
+                        f"({', '.join(unique_kinds)}); use a mcpgov://secret/<NAME> "
+                        "blind vault handle instead"
+                    )
+                    self._audit.log(
+                        event="tool_call",
+                        decision="deny",
+                        method="tools/call",
+                        tool=tool_name,
+                        rule="outbound_secret_blocked",
+                        reason=reason,
+                        severity="CRITICAL",
+                        args_sha256=pre_sub_args_sha256,
+                    )
+                    if has_id:
+                        self._send_to_client(
+                            self._deny_response(req_id, "outbound_secret_blocked", reason)
+                        )
+                    return
 
             # Gate 6: Cross-server runtime taint guard (Lethal Trifecta circuit breaker)
             merged_arg_rules = self._merged_arg_rules(tool_name)

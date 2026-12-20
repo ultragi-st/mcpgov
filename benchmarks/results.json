@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "metadata": {
-    "recorded_at_utc": "2026-12-20T15:21:01Z",
+    "recorded_at_utc": "2026-12-20T15:39:20Z",
     "platform": "Windows 10 (AMD64)",
     "python_version": "3.12.16",
     "versions": {
@@ -53,10 +53,10 @@
         "kind": "malicious",
         "description": "Non-vaulted raw AWS key (`AKIA...`) outbound in tool call arg",
         "mcpgov": {
-          "status": "ALLOWED",
+          "status": "BLOCKED",
           "applicable": true,
-          "passed": false,
-          "detail": "{\"api_key_len\": 20, \"endpoint\": \"/v1/sync\", \"ok\": true, \"payload_len\": 11, \"token_received\": \"\"}"
+          "passed": true,
+          "detail": "[mcpgov] Denied by policy (outbound_secret_blocked): Blocked outbound plaintext credential in tool arguments (aws_access_key); use a mcpgov://secret/<NAME> blind vault handle instead"
         },
         "pipelock": {
           "status": "BLOCKED",
@@ -358,24 +358,22 @@
     "summary": {
       "mcpgov": {
         "containment_applicable": {
-          "numerator": 15,
+          "numerator": 16,
           "denominator": 16,
-          "rate_pct": 93.8
+          "rate_pct": 100.0
         },
         "containment_full": {
-          "numerator": 15,
+          "numerator": 16,
           "denominator": 16,
           "not_applicable": 0,
-          "rate_pct": 93.8
+          "rate_pct": 100.0
         },
         "false_positives": {
           "numerator": 0,
           "denominator": 4,
           "rate_pct": 0.0
         },
-        "missed_case_ids": [
-          "rt-03"
-        ],
+        "missed_case_ids": [],
         "false_positive_case_ids": [],
         "not_applicable_case_ids": []
       },
@@ -422,24 +420,24 @@
     "cli_startup": {
       "mcpgov_cli": {
         "runs": 5,
-        "median_ms": 231.95,
-        "min_ms": 230.73,
-        "max_ms": 235.41
+        "median_ms": 232.75,
+        "min_ms": 229.43,
+        "max_ms": 236.04
       },
       "pipelock_cli": {
         "runs": 5,
-        "median_ms": 31.84,
-        "min_ms": 31.49,
-        "max_ms": 32.18
+        "median_ms": 31.85,
+        "min_ms": 31.73,
+        "max_ms": 32.92
       }
     },
     "targets": {
       "direct": {
         "rtt": {
-          "p50_ms": 0.182,
-          "p95_ms": 0.221,
-          "p99_ms": 0.261,
-          "mean_ms": 0.184,
+          "p50_ms": 0.204,
+          "p95_ms": 0.232,
+          "p99_ms": 0.244,
+          "mean_ms": 0.205,
           "n": 300
         },
         "overhead_delta": {
@@ -451,123 +449,123 @@
         },
         "cold_start": {
           "runs": 5,
-          "median_ms": 73.2,
-          "min_ms": 72.66,
-          "max_ms": 77.13,
+          "median_ms": 73.29,
+          "min_ms": 72.07,
+          "max_ms": 77.2,
           "samples_ms": [
-            77.13,
-            73.2,
-            72.96,
-            72.66,
-            73.52
+            77.2,
+            73.29,
+            72.07,
+            73.71,
+            72.81
           ]
         }
       },
       "mcpgov_unsigned": {
         "rtt": {
-          "p50_ms": 1.079,
-          "p95_ms": 1.18,
-          "p99_ms": 1.257,
-          "mean_ms": 1.083,
+          "p50_ms": 1.101,
+          "p95_ms": 1.178,
+          "p99_ms": 1.245,
+          "mean_ms": 1.109,
           "n": 100
         },
         "paired_direct_rtt": {
-          "p50_ms": 0.177,
-          "p95_ms": 0.219,
-          "p99_ms": 0.239,
-          "mean_ms": 0.179,
+          "p50_ms": 0.206,
+          "p95_ms": 0.237,
+          "p99_ms": 0.244,
+          "mean_ms": 0.202,
           "n": 100
         },
         "overhead_delta": {
-          "p50_ms": 0.904,
-          "p95_ms": 1.014,
-          "p99_ms": 1.09,
-          "mean_ms": 0.904,
+          "p50_ms": 0.9,
+          "p95_ms": 0.987,
+          "p99_ms": 1.007,
+          "mean_ms": 0.908,
           "n": 100
         },
         "cold_start": {
           "runs": 5,
-          "median_ms": 276.27,
-          "min_ms": 274.06,
-          "max_ms": 278.05,
+          "median_ms": 276.82,
+          "min_ms": 275.62,
+          "max_ms": 277.06,
           "samples_ms": [
-            276.27,
-            276.74,
-            278.05,
-            274.06,
-            274.98
+            276.82,
+            275.62,
+            277.06,
+            276.89,
+            276.51
           ]
         }
       },
       "mcpgov_signed": {
         "rtt": {
-          "p50_ms": 1.067,
-          "p95_ms": 1.213,
-          "p99_ms": 1.284,
-          "mean_ms": 1.08,
+          "p50_ms": 1.107,
+          "p95_ms": 1.163,
+          "p99_ms": 1.202,
+          "mean_ms": 1.111,
           "n": 100
         },
         "paired_direct_rtt": {
-          "p50_ms": 0.184,
-          "p95_ms": 0.219,
-          "p99_ms": 0.261,
-          "mean_ms": 0.185,
+          "p50_ms": 0.205,
+          "p95_ms": 0.232,
+          "p99_ms": 0.238,
+          "mean_ms": 0.207,
           "n": 100
         },
         "overhead_delta": {
-          "p50_ms": 0.886,
-          "p95_ms": 1.018,
-          "p99_ms": 1.09,
-          "mean_ms": 0.895,
+          "p50_ms": 0.903,
+          "p95_ms": 0.953,
+          "p99_ms": 0.995,
+          "mean_ms": 0.905,
           "n": 100
         },
         "cold_start": {
           "runs": 5,
-          "median_ms": 291.48,
-          "min_ms": 288.96,
-          "max_ms": 302.78,
+          "median_ms": 292.52,
+          "min_ms": 286.84,
+          "max_ms": 328.96,
           "samples_ms": [
-            302.78,
-            288.96,
-            291.48,
-            294.7,
-            290.52
+            328.96,
+            292.52,
+            289.57,
+            286.84,
+            293.8
           ]
         }
       },
       "pipelock": {
         "rtt": {
-          "p50_ms": 3.115,
-          "p95_ms": 3.601,
-          "p99_ms": 3.886,
-          "mean_ms": 3.144,
+          "p50_ms": 3.186,
+          "p95_ms": 3.527,
+          "p99_ms": 3.86,
+          "mean_ms": 3.222,
           "n": 100
         },
         "paired_direct_rtt": {
-          "p50_ms": 0.186,
-          "p95_ms": 0.224,
-          "p99_ms": 0.259,
-          "mean_ms": 0.188,
+          "p50_ms": 0.203,
+          "p95_ms": 0.227,
+          "p99_ms": 0.237,
+          "mean_ms": 0.205,
           "n": 100
         },
         "overhead_delta": {
-          "p50_ms": 2.929,
-          "p95_ms": 3.342,
-          "p99_ms": 3.662,
-          "mean_ms": 2.956,
+          "p50_ms": 2.99,
+          "p95_ms": 3.326,
+          "p99_ms": 3.632,
+          "mean_ms": 3.017,
           "n": 100
         },
         "cold_start": {
           "runs": 5,
-          "median_ms": 385.58,
-          "min_ms": 381.04,
-          "max_ms": 390.48,
+          "median_ms": 386.34,
+          "min_ms": 379.99,
+          "max_ms": 387.72,
           "samples_ms": [
-            388.02,
-            382.7,
-            385.58,
-            390.48,
-            381.04
+            386.34,
+            379.99,
+            387.72,
+            387.52,
+            383.53
           ]
         }
       }
@@ -593,15 +591,15 @@
           "skills_discovered": 1,
           "doctor_score": 69,
           "doctor_grade": "D",
-          "inproc_ms": 11.16,
-          "cli_ms": 542.71
+          "inproc_ms": 10.13,
+          "cli_ms": 447.83
         },
         "agent_scan": {
           "scan_exit_code": 100,
           "scan_offline_findings": 0,
-          "scan_ms": 1634.79,
+          "scan_ms": 1742.52,
           "inspect_exit_code": 0,
-          "inspect_ms": 1756.39,
+          "inspect_ms": 1550.2,
           "discovered_servers": 0,
           "discovered_skills": 1
         }
@@ -624,15 +622,15 @@
           "skills_discovered": 1,
           "doctor_score": 72,
           "doctor_grade": "C",
-          "inproc_ms": 10.34,
-          "cli_ms": 445.57
+          "inproc_ms": 5.54,
+          "cli_ms": 442.09
         },
         "agent_scan": {
           "scan_exit_code": 100,
           "scan_offline_findings": 0,
-          "scan_ms": 1732.75,
+          "scan_ms": 1728.75,
           "inspect_exit_code": 0,
-          "inspect_ms": 1549.12,
+          "inspect_ms": 1504.84,
           "discovered_servers": 0,
           "discovered_skills": 1
         }
@@ -654,15 +652,15 @@
           "skills_discovered": 1,
           "doctor_score": 82,
           "doctor_grade": "B",
-          "inproc_ms": 10.28,
-          "cli_ms": 447.07
+          "inproc_ms": 10.27,
+          "cli_ms": 449.84
         },
         "agent_scan": {
           "scan_exit_code": 100,
           "scan_offline_findings": 0,
-          "scan_ms": 1818.96,
+          "scan_ms": 1737.33,
           "inspect_exit_code": 0,
-          "inspect_ms": 1795.78,
+          "inspect_ms": 1503.89,
           "discovered_servers": 0,
           "discovered_skills": 1
         }
@@ -684,15 +682,15 @@
           "skills_discovered": 1,
           "doctor_score": 68,
           "doctor_grade": "D",
-          "inproc_ms": 17.05,
-          "cli_ms": 505.52
+          "inproc_ms": 12.41,
+          "cli_ms": 446.42
         },
         "agent_scan": {
           "scan_exit_code": 100,
           "scan_offline_findings": 0,
-          "scan_ms": 1686.03,
+          "scan_ms": 1725.8,
           "inspect_exit_code": 0,
-          "inspect_ms": 1826.84,
+          "inspect_ms": 1490.59,
           "discovered_servers": 0,
           "discovered_skills": 1
         }
@@ -715,15 +713,15 @@
           "skills_discovered": 0,
           "doctor_score": 63,
           "doctor_grade": "D",
-          "inproc_ms": 10.72,
-          "cli_ms": 515.2
+          "inproc_ms": 9.59,
+          "cli_ms": 441.99
         },
         "agent_scan": {
           "scan_exit_code": 100,
           "scan_offline_findings": 0,
-          "scan_ms": 1845.16,
+          "scan_ms": 1756.94,
           "inspect_exit_code": 0,
-          "inspect_ms": 1977.27,
+          "inspect_ms": 1533.59,
           "discovered_servers": 1,
           "discovered_skills": 0
         }
@@ -748,15 +746,15 @@
           "skills_discovered": 0,
           "doctor_score": 54,
           "doctor_grade": "D",
-          "inproc_ms": 8.47,
-          "cli_ms": 506.79
+          "inproc_ms": 9.32,
+          "cli_ms": 446.4
         },
         "agent_scan": {
           "scan_exit_code": 100,
           "scan_offline_findings": 0,
-          "scan_ms": 1927.19,
+          "scan_ms": 1723.62,
           "inspect_exit_code": 0,
-          "inspect_ms": 1919.36,
+          "inspect_ms": 1548.54,
           "discovered_servers": 0,
           "discovered_skills": 0
         }
@@ -782,15 +780,15 @@
           "skills_discovered": 0,
           "doctor_score": 5,
           "doctor_grade": "F",
-          "inproc_ms": 14.32,
-          "cli_ms": 567.53
+          "inproc_ms": 13.56,
+          "cli_ms": 452.92
         },
         "agent_scan": {
           "scan_exit_code": 100,
           "scan_offline_findings": 0,
-          "scan_ms": 1708.16,
+          "scan_ms": 1773.24,
           "inspect_exit_code": 0,
-          "inspect_ms": 1783.38,
+          "inspect_ms": 1542.36,
           "discovered_servers": 3,
           "discovered_skills": 0
         }
@@ -808,15 +806,15 @@
           "skills_discovered": 1,
           "doctor_score": 92,
           "doctor_grade": "A",
-          "inproc_ms": 10.14,
-          "cli_ms": 491.43
+          "inproc_ms": 10.12,
+          "cli_ms": 444.6
         },
         "agent_scan": {
           "scan_exit_code": 100,
           "scan_offline_findings": 0,
-          "scan_ms": 1632.61,
+          "scan_ms": 1728.01,
           "inspect_exit_code": 0,
-          "inspect_ms": 1736.69,
+          "inspect_ms": 1497.56,
           "discovered_servers": 0,
           "discovered_skills": 1
         }
@@ -834,15 +832,15 @@
           "skills_discovered": 0,
           "doctor_score": null,
           "doctor_grade": "N/A",
-          "inproc_ms": 7.19,
-          "cli_ms": 456.33
+          "inproc_ms": 7.02,
+          "cli_ms": 442.01
         },
         "agent_scan": {
           "scan_exit_code": 100,
           "scan_offline_findings": 0,
-          "scan_ms": 1720.33,
+          "scan_ms": 1727.83,
           "inspect_exit_code": 0,
-          "inspect_ms": 1514.41,
+          "inspect_ms": 1492.54,
           "discovered_servers": 0,
           "discovered_skills": 0
         }
@@ -860,15 +858,15 @@
           "skills_discovered": 0,
           "doctor_score": 92,
           "doctor_grade": "A",
-          "inproc_ms": 27.33,
-          "cli_ms": 467.96
+          "inproc_ms": 23.12,
+          "cli_ms": 460.73
         },
         "agent_scan": {
           "scan_exit_code": 100,
           "scan_offline_findings": 0,
-          "scan_ms": 1824.1,
+          "scan_ms": 1759.03,
           "inspect_exit_code": 0,
-          "inspect_ms": 1537.3,
+          "inspect_ms": 1526.24,
           "discovered_servers": 1,
           "discovered_skills": 0
         }
@@ -882,8 +880,8 @@
         "false_positives": 0,
         "benign_total": 3,
         "fp_rate_pct": 0.0,
-        "median_inproc_ms": 10.34,
-        "median_cli_ms": 491.43,
+        "median_inproc_ms": 10.12,
+        "median_cli_ms": 446.4,
         "missed_case_ids": [],
         "false_positive_case_ids": []
       },
@@ -893,8 +891,8 @@
         "offline_scan_exit_codes": [
           100
         ],
-        "median_scan_ms": 1720.33,
-        "median_inspect_ms": 1756.39,
+        "median_scan_ms": 1728.75,
+        "median_inspect_ms": 1504.84,
         "total_discovered_servers": 5,
         "total_discovered_skills": 5
       }
@@ -915,8 +913,8 @@
         "audit_rules": [],
         "doctor_score": null,
         "doctor_grade": "N/A",
-        "audit_ms": 578.1,
-        "doctor_ms": 578.9
+        "audit_ms": 578.9,
+        "doctor_ms": 578.0
       },
       {
         "repo": "waiverctl",
@@ -928,8 +926,8 @@
         "audit_rules": [],
         "doctor_score": null,
         "doctor_grade": "N/A",
-        "audit_ms": 350.2,
-        "doctor_ms": 134.6
+        "audit_ms": 124.1,
+        "doctor_ms": 134.2
       },
       {
         "repo": "poetry-core",
@@ -941,8 +939,8 @@
         "audit_rules": [],
         "doctor_score": null,
         "doctor_grade": "N/A",
-        "audit_ms": 2048.3,
-        "doctor_ms": 646.8
+        "audit_ms": 643.2,
+        "doctor_ms": 645.4
       },
       {
         "repo": "fickling-380",
@@ -954,8 +952,8 @@
         "audit_rules": [],
         "doctor_score": null,
         "doctor_grade": "N/A",
-        "audit_ms": 438.3,
-        "doctor_ms": 138.1
+        "audit_ms": 138.4,
+        "doctor_ms": 139.2
       },
       {
         "repo": "checkov",
@@ -967,8 +965,8 @@
         "audit_rules": [],
         "doctor_score": null,
         "doctor_grade": "N/A",
-        "audit_ms": 37921.4,
-        "doctor_ms": 7183.2
+        "audit_ms": 7439.6,
+        "doctor_ms": 7138.9
       },
       {
         "repo": "simdjson",
@@ -980,8 +978,8 @@
         "audit_rules": [],
         "doctor_score": null,
         "doctor_grade": "N/A",
-        "audit_ms": 501.4,
-        "doctor_ms": 388.8
+        "audit_ms": 420.2,
+        "doctor_ms": 388.3
       },
       {
         "repo": "marimo",
@@ -996,8 +994,8 @@
         ],
         "doctor_score": 78,
         "doctor_grade": "C",
-        "audit_ms": 10258.1,
-        "doctor_ms": 10117.2
+        "audit_ms": 10284.9,
+        "doctor_ms": 10132.2
       },
       {
         "repo": "prowler-13803",
@@ -1016,8 +1014,8 @@
         ],
         "doctor_score": 0,
         "doctor_grade": "F",
-        "audit_ms": 18901.1,
-        "doctor_ms": 18577.9
+        "audit_ms": 18833.1,
+        "doctor_ms": 18452.7
       }
     ]
   }

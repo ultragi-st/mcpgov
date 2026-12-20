@@ -137,6 +137,7 @@ class PolicyDefaults(BaseModel):
     block_elicitation: bool = True
     jail_roots: bool = True
     redact_output_secrets: bool = True
+    block_outbound_secrets: bool = True
     allow_jsonrpc_batches: bool = False
     on_tool_hash_drift: Literal["block_tool", "abort_session", "warn"] = "block_tool"
     deny_mode: Literal["tool_error", "jsonrpc_error"] = "tool_error"
