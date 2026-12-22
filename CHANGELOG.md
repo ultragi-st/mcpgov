@@ -2,13 +2,12 @@
 
 For versions before 0.6.0, see the [releases page](https://github.com/ultragi-st/mcpgov/releases).
 
-## Unreleased
+## 0.7.0 - 2026-12-22
+
+This version was tested on Windows and Linux. It was not tested on macOS, because GitHub had no Macs free. If something fails there, please open an issue.
 
 - **Guided menu.** `mcpgov` with nothing after it opens a menu in English or Spanish. It looks for risks, protects servers, saves keys and shows what was blocked. In scripts, it still ends with a usage error.
 - **Clearer list of keys.** `vault list` says in words who can use each key. Scripts must use `--format json`, which did not change.
-
-## 0.7.0 - 2026-12-22
-
 - **New policies are usable from the start.** `setup` and `init-policy` used to make almost every server read-only and allow no web address. Now servers can act, except for tools whose name says that they run commands or delete, and can reach public web addresses. Databases stay read-only and file servers stay inside the project folder. Existing policies do not change. For the old behavior, set `read_only: true` and `allow_any_public_domain: false`.
 - **Patterns in `deny_tools` ignore case.** `*delete*` now also refuses `DELETE_ROW`.
 
