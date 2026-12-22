@@ -20,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -29,6 +30,9 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from mcpgov.policy import parse_mcpgov_wrap_invocation
+from mcpgov.signing import nfc_canonicalize
 
 __all__ = [
     "LOCKFILE_SCHEMA_VERSION",
@@ -72,6 +76,10 @@ PROBE_MAX_TOOLS = 500
 PROBE_MAX_LINE_BYTES = 2 * 1024 * 1024  # 2 MiB per JSON-RPC line
 _MAX_STDERR_BYTES = 64 * 1024
 _DEFAULT_MAX_DESCRIPTION_CHARS = 4096
+_WIN_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_BASE_TOOL_KEYS: frozenset[str] = frozenset(
+    {"name", "description", "inputSchema", "outputSchema", "annotations"}
+)
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SARIF_SCHEMA_URI = "https://json.schemastore.org/sarif-2.1.0.json"
@@ -152,39 +160,41 @@ _KNOWN_UNRELATED_OPTION_FLAGS: frozenset[str] = frozenset(
 
 _ENV_PAIR_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
 
-_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'`<>()\[\]{}$]+")
+_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s\"'`<>()\[\]{}$]+")
 
 _PEM_PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"
 )
 
+# The lookahead + possessive run keeps these linear: an identifier is scanned once per start.
+_SENSITIVE_IDENT = (
+    r"(?=[A-Za-z0-9_-]*?(?:authorization|api[-_]?key|x-api-key|token|auth|secret|cookie|bearer|"
+    r"credential|pass(?:word)?))[A-Za-z0-9_-]++"
+)
 _SENSITIVE_HEADER_RE = re.compile(
-    r"^\s*([A-Za-z0-9_-]*(?:authorization|api[-_]?key|x-api-key|token|auth|secret|cookie|bearer|"
-    r"credential|pass(?:word)?)[A-Za-z0-9_-]*)\s*([:=])\s*(.+)$",
+    rf"^\s*({_SENSITIVE_IDENT})\s*([:=])\s*(.+)$",
     re.IGNORECASE | re.DOTALL,
 )
 
 _SENSITIVE_JSON_HEADER_RE = re.compile(
-    r"""(["'][A-Za-z0-9_-]*(?:authorization|api[-_]?key|x-api-key|token|auth|secret|cookie|bearer|"""
-    r"""credential|pass(?:word)?)[A-Za-z0-9_-]*["']\s*:\s*["'])([^"']*)(["'])""",
+    rf"""(["']{_SENSITIVE_IDENT}["']\s*:\s*["'])([^"']*)(["'])""",
     re.IGNORECASE,
 )
 
 _SENSITIVE_MULTI_HEADER_RE = re.compile(
-    r"(?:^|[,;\r\n]\s*)([A-Za-z0-9_-]*(?:authorization|api[-_]?key|x-api-key|token|auth|secret|"
-    r"cookie|bearer|credential|pass(?:word)?)[A-Za-z0-9_-]*)\s*([:=])\s*([^,;\r\n]+)",
+    rf"(?:^|[,;\r\n][^\S\r\n]*)({_SENSITIVE_IDENT})\s*([:=])\s*([^,;\r\n]+)",
     re.IGNORECASE,
 )
 
 _INLINE_HEADER_KV_RE = re.compile(
     r"(\b(?:Authorization|Proxy-Authorization|X-Api-Key|Api-Key|X-Auth-Token|Cookie|"
-    r"X-[A-Za-z0-9_-]*(?:token|auth|secret|key|pass|cred)[A-Za-z0-9_-]*)\s*:\s*)"
+    r"X-(?=[A-Za-z0-9_-]{0,64}?(?:token|auth|secret|key|pass|cred))[A-Za-z0-9_-]{1,128}+)\s*:\s*)"
     r"(?:(?:Bearer|Token|Basic|Api-Key)\s+)?([^\s,\"'\}]+)",
     re.IGNORECASE,
 )
 
 _INLINE_SECRET_FLAG_RE = re.compile(
-    rf"(?<![A-Za-z0-9_-])(--?[\w-]*{_SECRET_FLAG_KEYWORDS}[\w-]*)"
+    rf"(?<![\w-])((?=-[\w-]*?{_SECRET_FLAG_KEYWORDS})[\w-]++)"
     r"(\s*=\s*|\s+)(?:\"[^\"]*\"|'[^']*'|\S+)",
     re.IGNORECASE,
 )
@@ -553,29 +563,47 @@ class LockDiffReport:
 # ---------------------------------------------------------------------------
 
 
-def _to_json_value(value: Any) -> Any:
-    """Recursively coerce immutable Python containers/enums into plain JSON values."""
-    if value is None or isinstance(value, (bool, int, float, str)):
+_MAX_CANONICAL_DEPTH = 64
+
+
+def _to_json_value(value: Any, _depth: int = 0) -> Any:
+    """Recursively coerce immutable containers/enums into NFC-normalized plain JSON values."""
+    if _depth > _MAX_CANONICAL_DEPTH:
+        raise ValueError("Maximum JSON nesting depth exceeded")
+    if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, StrEnum):
-        return value.value
+        return unicodedata.normalize("NFC", value.value)
+    if isinstance(value, str):
+        return unicodedata.normalize("NFC", value)
     if isinstance(value, Path):
-        return _normalize_path(str(value))
+        return unicodedata.normalize("NFC", _normalize_path(str(value)))
     if isinstance(value, Mapping):
-        return {str(k): _to_json_value(v) for k, v in value.items()}
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            nk = unicodedata.normalize("NFC", str(k))
+            if nk in out:
+                raise ValueError(f"Duplicate key after NFC normalization: {nk!r}")
+            out[nk] = _to_json_value(v, _depth + 1)
+        return out
     if isinstance(value, (list, tuple)):
-        return [_to_json_value(v) for v in value]
+        return [_to_json_value(v, _depth + 1) for v in value]
     if isinstance(value, (set, frozenset)):
-        converted = [_to_json_value(v) for v in value]
+        converted = [_to_json_value(v, _depth + 1) for v in value]
         return sorted(converted, key=lambda x: canonical_json(x))
-    return str(value)
+    return unicodedata.normalize("NFC", str(value))
 
 
 def canonical_json(obj: Any) -> str:
-    """Serialize ``obj`` to deterministic RFC-8785-style NFC-normalized compact JSON."""
-    plain = _to_json_value(obj)
-    raw = json.dumps(plain, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return unicodedata.normalize("NFC", raw)
+    """Serialize ``obj`` to deterministic RFC-8785-style pre-serialized NFC compact JSON."""
+    plain = nfc_canonicalize(_to_json_value(obj))
+    return json.dumps(
+        plain,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
 
 
 def sha256_text(text: str) -> str:
@@ -593,6 +621,16 @@ def compute_tool_digests(
     Produces ``description_sha256``, ``schema_sha256``, and ``tool_sha256`` matching
     ``mcpgov.wrap.compute_tool_digests`` byte-for-byte identically.
     """
+    seen_tool_keys: set[str] = set()
+    extra_fields: dict[str, Any] = {}
+    for k, v in tool.items():
+        nk = unicodedata.normalize("NFC", str(k))
+        if nk in seen_tool_keys:
+            raise ValueError(f"Duplicate key after NFC normalization: {nk!r}")
+        seen_tool_keys.add(nk)
+        if nk not in _BASE_TOOL_KEYS and v is not None:
+            extra_fields[nk] = _to_json_value(v)
+
     name = unicodedata.normalize("NFC", str(tool.get("name", "")))
     desc_raw = tool.get("description")
     description_nfc = unicodedata.normalize("NFC", str(desc_raw)) if desc_raw is not None else ""
@@ -609,9 +647,12 @@ def compute_tool_digests(
     schema_sha256 = sha256_text(canonical_json(schema_payload))
 
     raw_annotations = tool.get("annotations")
-    annotations_for_hash: dict[str, Any] | None = (
-        _to_json_value(raw_annotations) if isinstance(raw_annotations, Mapping) else None
-    )
+    if isinstance(raw_annotations, Mapping):
+        annotations_for_hash: Any = _to_json_value(raw_annotations)
+    elif raw_annotations is None:
+        annotations_for_hash = None
+    else:
+        annotations_for_hash = _to_json_value(raw_annotations)
 
     tool_payload: dict[str, Any] = {
         "name": name,
@@ -619,6 +660,8 @@ def compute_tool_digests(
         "schema_sha256": schema_sha256,
         "annotations": annotations_for_hash,
     }
+    if extra_fields:
+        tool_payload["extra_fields"] = extra_fields
     tool_sha256 = sha256_text(canonical_json(tool_payload))
 
     sanitized_desc = _redact_inline_secrets(description_nfc)
@@ -639,9 +682,13 @@ def compute_tool_digests(
 
 def _compute_tools_catalog_sha256(tools_map: Mapping[str, Mapping[str, Any]]) -> str:
     """Compute deterministic SHA-256 over a server's sorted ``name -> tool_sha256`` map."""
-    digest_index = {
-        name: str(entry.get("tool_sha256") or "") for name, entry in sorted(tools_map.items())
-    }
+    digest_index: dict[str, Any] = {}
+    for name, entry in sorted(tools_map.items()):
+        dup_hashes = entry.get("duplicate_tool_sha256s")
+        if isinstance(dup_hashes, list) and len(dup_hashes) > 1:
+            digest_index[name] = [str(h) for h in dup_hashes]
+        else:
+            digest_index[name] = str(entry.get("tool_sha256") or "")
     return sha256_text(canonical_json(digest_index))
 
 
@@ -1244,115 +1291,6 @@ def _sanitize_env_keys(raw_keys: Iterable[str]) -> list[str]:
     return sorted(keys)
 
 
-_LOCK_PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?w?$")
-_LOCK_PY_VERSION_FLAG_RE = re.compile(r"^-\d+(?:\.\d+)*(?:-(?:32|64))?$")
-_LOCK_PYTHON_SHORT_FLAG_CHARS: frozenset[str] = frozenset("uBEsSIOqPvb")
-_LOCK_UV_RUN_VALUE_FLAGS: frozenset[str] = frozenset(
-    {
-        "--project",
-        "--directory",
-        "--python",
-        "-p",
-        "--with",
-        "-w",
-        "--with-editable",
-        "--with-requirements",
-        "--env-file",
-        "--extra",
-        "--group",
-        "--only-group",
-        "--no-group",
-        "--package",
-        "--cache-dir",
-        "--color",
-        "--config-file",
-    }
-)
-_LOCK_UV_RUN_BOOL_FLAGS: frozenset[str] = frozenset(
-    {
-        "--quiet",
-        "-q",
-        "--verbose",
-        "-v",
-        "--frozen",
-        "--locked",
-        "--offline",
-        "--no-sync",
-        "--no-project",
-        "--isolated",
-        "--no-dev",
-        "--all-extras",
-        "--no-config",
-        "--no-cache",
-        "--refresh",
-        "--managed-python",
-        "--no-managed-python",
-        "--no-python-downloads",
-    }
-)
-_LOCK_WRAP_VALUE_FLAGS: frozenset[str] = frozenset(
-    {
-        "--policy",
-        "--server",
-        "--lockfile",
-        "--workspace",
-        "--vault",
-        "--taint-state",
-        "--signing-key",
-    }
-)
-
-
-def _lock_cmd_basename(command: str) -> str:
-    base = command.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    for suffix in (".exe", ".cmd", ".bat"):
-        if base.endswith(suffix):
-            return base[: -len(suffix)]
-    return base
-
-
-def _lock_is_python_interpreter(cmd_base: str) -> bool:
-    return bool(_LOCK_PYTHON_BIN_RE.match(cmd_base)) or cmd_base in {"py", "pyw"}
-
-
-def _lock_match_python_m_mcpgov_wrap(cmd_base: str, args: Sequence[str]) -> int | None:
-    if not _lock_is_python_interpreter(cmd_base):
-        return None
-    idx = 0
-    n = len(args)
-    while idx < n:
-        tok = args[idx]
-        if tok == "-m":
-            if (
-                idx + 2 < n
-                and args[idx + 1] in {"mcpgov", "mcpgov.cli"}
-                and args[idx + 2] == "wrap"
-            ):
-                return idx + 2
-            return None
-        if tok in {"-X", "-W"}:
-            if idx + 1 >= n:
-                return None
-            idx += 2
-            continue
-        if len(tok) > 2 and tok[:2] in {"-X", "-W"}:
-            idx += 1
-            continue
-        if idx == 0 and cmd_base in {"py", "pyw"} and _LOCK_PY_VERSION_FLAG_RE.match(tok):
-            idx += 1
-            continue
-        if (
-            len(tok) >= 2
-            and tok.startswith("-")
-            and not tok.startswith("--")
-            and all(ch in _LOCK_PYTHON_SHORT_FLAG_CHARS for ch in tok[1:])
-        ):
-            idx += 1
-            continue
-        return None
-    return None
-
-
 def _detect_wrapped_by_mcpgov(
     command: str | None,
     args: Sequence[str],
@@ -1370,64 +1308,7 @@ def _detect_wrapped_by_mcpgov(
             return True
     if not command:
         return False
-    cmd_base = _lock_cmd_basename(command)
-    str_args = [str(a) for a in args]
-    wrap_idx: int | None = None
-    if cmd_base == "mcpgov":
-        if str_args and str_args[0] == "wrap":
-            wrap_idx = 0
-    elif _lock_is_python_interpreter(cmd_base):
-        wrap_idx = _lock_match_python_m_mcpgov_wrap(cmd_base, str_args)
-    elif cmd_base == "uv" and len(str_args) >= 3 and str_args[0] == "run":
-        idx = 1
-        n = len(str_args)
-        while idx < n:
-            tok = str_args[idx]
-            if tok == "--":
-                idx += 1
-                break
-            if tok in _LOCK_UV_RUN_VALUE_FLAGS:
-                if idx + 1 >= n:
-                    return False
-                idx += 2
-                continue
-            if tok in _LOCK_UV_RUN_BOOL_FLAGS:
-                idx += 1
-                continue
-            if (
-                tok.startswith("--")
-                and "=" in tok
-                and tok.split("=", 1)[0] in _LOCK_UV_RUN_VALUE_FLAGS
-            ):
-                idx += 1
-                continue
-            break
-        if idx < n:
-            sub_cmd = str_args[idx]
-            if "/" not in sub_cmd and "\\" not in sub_cmd:
-                sub_base = _lock_cmd_basename(sub_cmd)
-                if sub_base == "mcpgov" and idx + 1 < n and str_args[idx + 1] == "wrap":
-                    wrap_idx = idx + 1
-                elif _lock_is_python_interpreter(sub_base):
-                    rel_idx = _lock_match_python_m_mcpgov_wrap(sub_base, str_args[idx + 1 :])
-                    if rel_idx is not None:
-                        wrap_idx = idx + 1 + rel_idx
-    if wrap_idx is None:
-        return False
-
-    idx = wrap_idx + 1
-    found_sep = False
-    while idx < len(str_args):
-        tok = str_args[idx]
-        if tok == "--":
-            found_sep = True
-            idx += 1
-            break
-        if tok in _LOCK_WRAP_VALUE_FLAGS and idx + 1 < len(str_args):
-            idx += 2
-            continue
-        idx += 1
-    return found_sep and idx < len(str_args) and bool(str_args[idx].strip())
+    return parse_mcpgov_wrap_invocation(command, [str(a) for a in args]) is not None
 
 
 def _get_field(obj: Any, name: str, default: Any = None) -> Any:
@@ -1438,7 +1319,7 @@ def _get_field(obj: Any, name: str, default: Any = None) -> Any:
 
 def _normalize_server_input(raw: ServerLike | Mapping[str, Any]) -> dict[str, Any]:
     """Extract normalized fields from a duck-typed ``McpServerSpec`` or dict."""
-    name = str(_get_field(raw, "name", "") or "").strip()
+    name = unicodedata.normalize("NFC", str(_get_field(raw, "name", "") or "")).strip()
     if not name:
         raise LockfileError("Server specification is missing a non-empty 'name'")
 
@@ -1497,8 +1378,62 @@ def _normalize_server_input(raw: ServerLike | Mapping[str, Any]) -> dict[str, An
     }
 
 
+def _build_source_spec_entries(item: Mapping[str, Any]) -> list[dict[str, Any]]:
+    locs = list(item.get("source_locations") or ())
+    effective_locs = locs if locs else [""]
+    entries: list[dict[str, Any]] = []
+    for loc in effective_locs:
+        entries.append(
+            {
+                "location": str(loc),
+                "command": item["command"],
+                "args": list(item["args"]),
+                "url": item["url"],
+                "transport": item["transport"],
+                "pinned": bool(item["pinned"]),
+                "version_ref": item["version_ref"],
+                "wrapped_by_mcpgov": bool(item["wrapped_by_mcpgov"]),
+            }
+        )
+    return entries
+
+
+def _source_spec_sort_key(spec: Mapping[str, Any]) -> tuple[Any, ...]:
+    return (
+        str(spec.get("location") or ""),
+        str(spec.get("transport") or ""),
+        str(spec.get("command") or ""),
+        tuple(str(a) for a in (spec.get("args") or ())),
+        str(spec.get("url") or ""),
+        bool(spec.get("pinned")),
+        str(spec.get("version_ref") or ""),
+        bool(spec.get("wrapped_by_mcpgov")),
+    )
+
+
+def _compute_source_specs_sha256(source_specs: Sequence[Mapping[str, Any]]) -> str:
+    """Compute a deterministic SHA-256 over all source specs (ignoring ``:line`` shifts)."""
+    canonical_specs: list[dict[str, Any]] = []
+    for spec in source_specs:
+        loc_path, _ = _split_loc_line(str(spec.get("location") or ""))
+        canonical_specs.append(
+            {
+                "location": loc_path,
+                "command": spec.get("command"),
+                "args": [str(a) for a in (spec.get("args") or ())],
+                "url": spec.get("url"),
+                "transport": str(spec.get("transport") or "unknown"),
+                "pinned": bool(spec.get("pinned")),
+                "version_ref": spec.get("version_ref"),
+                "wrapped_by_mcpgov": bool(spec.get("wrapped_by_mcpgov")),
+            }
+        )
+    canonical_specs.sort(key=_source_spec_sort_key)
+    return sha256_text(canonical_json(canonical_specs))
+
+
 def _compute_server_spec_sha256(entry: Mapping[str, Any]) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "name": entry["name"],
         "transport": entry["transport"],
         "command": entry["command"],
@@ -1509,6 +1444,9 @@ def _compute_server_spec_sha256(entry: Mapping[str, Any]) -> str:
         "env_keys": entry["env_keys"],
         "wrapped_by_mcpgov": entry["wrapped_by_mcpgov"],
     }
+    source_specs = entry.get("source_specs")
+    if isinstance(source_specs, list) and len(source_specs) > 1:
+        payload["specs_sha256"] = _compute_source_specs_sha256(source_specs)
     return sha256_text(canonical_json(payload))
 
 
@@ -1579,12 +1517,23 @@ def _normalize_client_profile(raw: ClientProfileLike | Mapping[str, Any]) -> dic
 
 
 def _normalize_tools_dict(tools_seq: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Compute sorted ``tool_name -> tool_digest_entry`` map from tool definitions."""
+    """Compute sorted ``tool_name -> tool_digest_entry`` map while flagging duplicate NFC names."""
     entries: dict[str, dict[str, Any]] = {}
     for tool in tools_seq:
         digest = compute_tool_digests(tool)
-        if digest["name"]:
-            entries[digest["name"]] = digest
+        tname = digest["name"]
+        if not tname:
+            continue
+        if tname not in entries:
+            entries[tname] = digest
+        else:
+            existing = entries[tname]
+            dup_hashes = existing.get("duplicate_tool_sha256s")
+            if not isinstance(dup_hashes, list):
+                dup_hashes = [str(existing.get("tool_sha256") or "")]
+                existing["duplicate_tool_sha256s"] = dup_hashes
+            dup_hashes.append(str(digest["tool_sha256"]))
+            existing["duplicate_count"] = len(dup_hashes)
     return {name: entries[name] for name in sorted(entries)}
 
 
@@ -1595,13 +1544,14 @@ def _normalize_carried_tools(raw_tools: Mapping[str, Any]) -> dict[str, dict[str
         item = raw_tools[name]
         if not isinstance(item, Mapping):
             continue
-        tool_name = str(item.get("name") or name)
-        carried[tool_name] = {
+        tool_name = unicodedata.normalize("NFC", str(item.get("name") or name))
+        raw_ann = item.get("annotations")
+        entry: dict[str, Any] = {
             "name": tool_name,
             "description_sha256": str(item.get("description_sha256") or ""),
             "schema_sha256": str(item.get("schema_sha256") or ""),
             "tool_sha256": str(item.get("tool_sha256") or ""),
-            "annotations": _to_json_value(item.get("annotations") or {}),
+            "annotations": _to_json_value(raw_ann) if raw_ann is not None else {},
             "description_snapshot": _redact_inline_secrets(
                 str(
                     item.get("description_snapshot")
@@ -1611,6 +1561,11 @@ def _normalize_carried_tools(raw_tools: Mapping[str, Any]) -> dict[str, dict[str
                 )
             ),
         }
+        raw_dup_hashes = item.get("duplicate_tool_sha256s")
+        if isinstance(raw_dup_hashes, list) and len(raw_dup_hashes) > 1:
+            entry["duplicate_tool_sha256s"] = [str(h) for h in raw_dup_hashes]
+            entry["duplicate_count"] = len(raw_dup_hashes)
+        carried[tool_name] = entry
     return {k: carried[k] for k in sorted(carried)}
 
 
@@ -1650,14 +1605,16 @@ def build_lockfile(
     3. Carry-forward from ``existing_lock`` when ``spec_sha256`` matches and
        locked tools were previously captured.
     """
-    # Deduplicate/merge servers deterministically by name.
+    # Deduplicate/merge servers deterministically by name without losing secondary config specs.
     normalized_raw = [_normalize_server_input(s) for s in servers]
     normalized_raw.sort(key=lambda s: (s["name"], tuple(s["source_locations"])))
 
     merged_by_name: dict[str, dict[str, Any]] = {}
     for item in normalized_raw:
         name = item["name"]
+        spec_entries = _build_source_spec_entries(item)
         if name not in merged_by_name:
+            item["source_specs"] = sorted(spec_entries, key=_source_spec_sort_key)
             merged_by_name[name] = item
         else:
             existing = merged_by_name[name]
@@ -1666,8 +1623,12 @@ def build_lockfile(
             )
             existing["env_keys"] = sorted(set(existing["env_keys"]) | set(item["env_keys"]))
             existing["wrapped_by_mcpgov"] = (
-                existing["wrapped_by_mcpgov"] or item["wrapped_by_mcpgov"]
+                existing["wrapped_by_mcpgov"] and item["wrapped_by_mcpgov"]
             )
+            existing["pinned"] = existing["pinned"] and item["pinned"]
+            existing_specs: list[dict[str, Any]] = list(existing.get("source_specs") or ())
+            existing_specs.extend(spec_entries)
+            existing["source_specs"] = sorted(existing_specs, key=_source_spec_sort_key)
 
     existing_servers: Mapping[str, Any] = {}
     if isinstance(existing_lock, Mapping) and isinstance(existing_lock.get("servers"), Mapping):
@@ -1678,6 +1639,8 @@ def build_lockfile(
 
     for name in sorted(merged_by_name):
         srv = merged_by_name[name]
+        source_specs: list[dict[str, Any]] = srv["source_specs"]
+        specs_sha256 = _compute_source_specs_sha256(source_specs)
         spec_sha256 = _compute_server_spec_sha256(srv)
 
         tools_captured = False
@@ -1714,7 +1677,10 @@ def build_lockfile(
                 tools_captured = True
                 tools_catalog_sha256 = _compute_tools_catalog_sha256(tools_map)
 
-        locked_servers[name] = {
+        duplicate_tool_names = sorted(
+            tname for tname, entry in tools_map.items() if int(entry.get("duplicate_count", 1)) > 1
+        )
+        server_entry: dict[str, Any] = {
             "command": srv["command"],
             "args": srv["args"],
             "url": srv["url"],
@@ -1724,11 +1690,16 @@ def build_lockfile(
             "env_keys": srv["env_keys"],
             "wrapped_by_mcpgov": srv["wrapped_by_mcpgov"],
             "source_locations": srv["source_locations"],
+            "source_specs": source_specs,
+            "specs_sha256": specs_sha256,
             "spec_sha256": spec_sha256,
             "tools_captured": tools_captured,
             "tools_catalog_sha256": tools_catalog_sha256,
             "tools": tools_map,
         }
+        if duplicate_tool_names:
+            server_entry["duplicate_tool_names"] = duplicate_tool_names
+        locked_servers[name] = server_entry
 
     normalized_profiles = [_normalize_client_profile(p) for p in client_profiles]
     normalized_profiles.sort(key=lambda p: (p["client"], p["scope"], p["source_path"]))
@@ -1767,7 +1738,10 @@ def verify_lockfile_integrity(lock_data: Mapping[str, Any]) -> tuple[bool, str |
     if not isinstance(actual_sha, str) or not _SHA256_HEX_RE.match(actual_sha):
         return (False, "Lockfile missing valid 64-hex 'lockfile_sha256'")
 
-    expected_sha = _compute_lockfile_sha256(schema_version, servers, client_profiles)
+    try:
+        expected_sha = _compute_lockfile_sha256(schema_version, servers, client_profiles)
+    except (TypeError, ValueError, RecursionError) as exc:
+        return (False, f"Lockfile content is not canonicalizable: {exc}")
     if not hmac.compare_digest(actual_sha, expected_sha):
         return (
             False,
@@ -1777,27 +1751,138 @@ def verify_lockfile_integrity(lock_data: Mapping[str, Any]) -> tuple[bool, str |
     return (True, None)
 
 
-def load_lockfile(path: Path) -> dict[str, Any]:
-    """Read and parse a JSON lockfile from disk."""
+def _is_symlink_or_junction(path: Path) -> bool:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        if path.is_symlink():
+            return True
+        is_junc = getattr(path, "is_junction", None)
+        if callable(is_junc) and bool(is_junc()):
+            return True
+        if sys.platform == "win32":
+            st = os.lstat(path)
+            attrs = getattr(st, "st_file_attributes", 0)
+            if isinstance(attrs, int) and (attrs & _WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0:
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _reject_symlink_or_junction_path(raw_path: Path, root: Path | None = None) -> Path:
+    """Reject symlinks/junctions along ``raw_path`` and enforce containment in ``root``."""
+    expanded = Path(raw_path).expanduser()
+    if root is not None:
+        root_exp = Path(root).expanduser()
+        root_abs = root_exp if root_exp.is_absolute() else (Path.cwd() / root_exp)
+        resolved_root = root_abs.resolve()
+        base = expanded if expanded.is_absolute() else (resolved_root / expanded)
+        try:
+            rel = base.relative_to(resolved_root)
+        except ValueError:
+            try:
+                rel = base.relative_to(root_abs)
+            except ValueError as exc:
+                raise OSError(f"Refusing path outside root {resolved_root}: {raw_path}") from exc
+            walk_start = root_abs
+        else:
+            walk_start = resolved_root
+
+        cur = walk_start
+        for part in rel.parts:
+            if part == "..":
+                raise OSError(f"Refusing parent traversal in path: {raw_path}")
+            cur = cur / part
+            if _is_symlink_or_junction(cur):
+                raise OSError(f"Refusing symlink or junction in lockfile path: {cur}")
+        if _is_symlink_or_junction(base):
+            raise OSError(f"Refusing symlink or junction in lockfile path: {base}")
+        resolved_base = base.resolve()
+        if not resolved_base.is_relative_to(resolved_root):
+            raise OSError(
+                f"Refusing path escaping root {resolved_root}: {raw_path} -> {resolved_base}"
+            )
+        return base
+
+    base = expanded if expanded.is_absolute() else (Path.cwd() / expanded)
+    os_root_symlinks: frozenset[str] = (
+        frozenset({"/var", "/tmp", "/etc"}) if sys.platform == "darwin" else frozenset()
+    )
+    cur_anc: Path | None = None
+    for part in base.parts:
+        cur_anc = Path(part) if cur_anc is None else (cur_anc / part)
+        if str(cur_anc) in os_root_symlinks:
+            continue
+        if _is_symlink_or_junction(cur_anc):
+            raise OSError(f"Refusing symlink or junction in lockfile path: {cur_anc}")
+    if _is_symlink_or_junction(expanded):
+        raise OSError(f"Refusing symlink or junction in lockfile path: {expanded}")
+    return base
+
+
+def _json_object_no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON number: {token}")
+
+
+def load_lockfile(path: Path, *, root: Path | None = None) -> dict[str, Any]:
+    """Read and parse a JSON lockfile from disk, rejecting symlinks/junctions."""
+    try:
+        _reject_symlink_or_junction_path(path, root=root)
+        raw = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_json_object_no_duplicate_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (OSError, ValueError, RecursionError) as exc:
         raise LockfileError(f"Failed to load lockfile '{path}': {exc}") from exc
     if not isinstance(raw, dict):
         raise LockfileError(f"Lockfile '{path}' must contain a top-level JSON object")
     return raw
 
 
-def write_lockfile(lock_data: Mapping[str, Any], path: Path) -> None:
-    """Write a lockfile deterministically as UTF-8 formatted JSON."""
+def write_lockfile(
+    lock_data: Mapping[str, Any],
+    path: Path,
+    *,
+    root: Path | None = None,
+) -> None:
+    """Atomically write a lockfile as deterministic UTF-8 JSON, rejecting symlinks/junctions."""
+    _reject_symlink_or_junction_path(path, root=root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    rendered = json.dumps(_to_json_value(lock_data), indent=2, sort_keys=True, ensure_ascii=False)
-    path.write_text(rendered + "\n", encoding="utf-8")
+    rendered = (
+        json.dumps(
+            nfc_canonicalize(_to_json_value(lock_data)),
+            indent=2,
+            sort_keys=True,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        + "\n"
+    )
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(rendered)
+        _reject_symlink_or_junction_path(path, root=root)
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
-def load_tools_snapshot(path: Path) -> list[dict[str, Any]]:
+def load_tools_snapshot(path: Path, *, root: Path | None = None) -> list[dict[str, Any]]:
     """Load offline tool definitions from a JSON file (list, ``{tools:[]}``, or JSON-RPC)."""
     try:
+        _reject_symlink_or_junction_path(path, root=root)
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise LockfileError(f"Failed to load tools snapshot '{path}': {exc}") from exc
@@ -2046,7 +2131,286 @@ def _diff_server_tools(
                 )
             )
 
+    # Duplicate NFC tool names in current catalog -> ALWAYS RUG_PULL_SUSPECT (CRITICAL)
+    dup_names_set: set[str] = set()
+    raw_cur_dups = current_srv.get("duplicate_tool_names")
+    if isinstance(raw_cur_dups, list):
+        for dup_n in raw_cur_dups:
+            if isinstance(dup_n, str) and dup_n:
+                dup_names_set.add(dup_n)
+    for tname, cur_tool in current_tools.items():
+        if not isinstance(cur_tool, Mapping):
+            continue
+        dup_hashes = cur_tool.get("duplicate_tool_sha256s")
+        dup_count = cur_tool.get("duplicate_count")
+        if (isinstance(dup_hashes, list) and len(dup_hashes) > 1) or (
+            isinstance(dup_count, int) and dup_count > 1
+        ):
+            dup_names_set.add(str(tname))
+
+    for dup_name in sorted(dup_names_set):
+        cur_entry = current_tools.get(dup_name)
+        dup_hashes = (
+            cur_entry.get("duplicate_tool_sha256s") if isinstance(cur_entry, Mapping) else None
+        )
+        lock_entry = locked_tools.get(dup_name)
+        lock_sha = lock_entry.get("tool_sha256") if isinstance(lock_entry, Mapping) else None
+        items.append(
+            DiffItem(
+                category=DiffCategory.RUG_PULL_SUSPECT,
+                severity=DiffSeverity.CRITICAL,
+                code="MCPGOV-LOCK-006",
+                subject=f"server:{server_name}/tool:{dup_name}",
+                field="duplicate_tool_names",
+                message=(
+                    f"Duplicate NFC tool name '{dup_name}' detected on server '{server_name}' "
+                    "(tool shadowing / MCP rug-pull vector)"
+                ),
+                locked_value=lock_sha,
+                current_value=dup_hashes if isinstance(dup_hashes, list) else dup_name,
+                artifact_path=artifact_path,
+            )
+        )
+
     return items
+
+
+def _extract_server_source_specs(srv: Mapping[str, Any]) -> list[dict[str, Any]]:
+    raw_specs = srv.get("source_specs")
+    if isinstance(raw_specs, list) and raw_specs:
+        out: list[dict[str, Any]] = []
+        for s in raw_specs:
+            if isinstance(s, Mapping):
+                out.append(
+                    {
+                        "location": str(s.get("location") or ""),
+                        "command": s.get("command"),
+                        "args": [str(a) for a in (s.get("args") or ())],
+                        "url": s.get("url"),
+                        "transport": str(s.get("transport") or "unknown"),
+                        "pinned": bool(s.get("pinned")),
+                        "version_ref": s.get("version_ref"),
+                        "wrapped_by_mcpgov": bool(s.get("wrapped_by_mcpgov")),
+                    }
+                )
+        if out:
+            return out
+    locs = srv.get("source_locations")
+    loc_list = [str(x) for x in locs] if isinstance(locs, list) and locs else [""]
+    return [
+        {
+            "location": loc,
+            "command": srv.get("command"),
+            "args": [str(a) for a in (srv.get("args") or ())],
+            "url": srv.get("url"),
+            "transport": str(srv.get("transport") or "unknown"),
+            "pinned": bool(srv.get("pinned")),
+            "version_ref": srv.get("version_ref"),
+            "wrapped_by_mcpgov": bool(srv.get("wrapped_by_mcpgov")),
+        }
+        for loc in loc_list
+    ]
+
+
+def _spec_exec_tuple(spec: Mapping[str, Any]) -> tuple[Any, ...]:
+    return (
+        str(spec.get("transport") or "unknown"),
+        spec.get("command"),
+        tuple(str(a) for a in (spec.get("args") or ())),
+        spec.get("url"),
+        bool(spec.get("pinned")),
+        spec.get("version_ref"),
+        bool(spec.get("wrapped_by_mcpgov")),
+    )
+
+
+def _diff_server_source_specs(
+    server_name: str,
+    lock_srv: Mapping[str, Any],
+    cur_srv: Mapping[str, Any],
+    default_loc: str | None,
+) -> tuple[list[DiffItem], bool]:
+    """Diff multi-config per-source server specs so secondary config hijacks cannot hide."""
+    lock_specs = _extract_server_source_specs(lock_srv)
+    cur_specs = _extract_server_source_specs(cur_srv)
+    if len(lock_specs) <= 1 and len(cur_specs) <= 1:
+        return [], False
+
+    items: list[DiffItem] = []
+    subject = f"server:{server_name}"
+
+    lock_by_file: dict[str, list[dict[str, Any]]] = {}
+    for s in lock_specs:
+        fpath, _ = _split_loc_line(str(s.get("location") or ""))
+        lock_by_file.setdefault(fpath, []).append(s)
+
+    cur_by_file: dict[str, list[dict[str, Any]]] = {}
+    for s in cur_specs:
+        fpath, _ = _split_loc_line(str(s.get("location") or ""))
+        cur_by_file.setdefault(fpath, []).append(s)
+
+    # Compare configs present in both locked and current
+    for fpath in sorted(set(lock_by_file) & set(cur_by_file)):
+        l_group = sorted(lock_by_file[fpath], key=_spec_exec_tuple)
+        c_group = sorted(cur_by_file[fpath], key=_spec_exec_tuple)
+        if [_spec_exec_tuple(s) for s in l_group] == [_spec_exec_tuple(s) for s in c_group]:
+            continue
+        art = str(c_group[0].get("location") or fpath or default_loc or "") or None
+        if len(l_group) == 1 and len(c_group) == 1:
+            ls, cs = l_group[0], c_group[0]
+            if (
+                ls["command"] != cs["command"]
+                or ls["args"] != cs["args"]
+                or ls["url"] != cs["url"]
+                or ls["transport"] != cs["transport"]
+            ):
+                items.append(
+                    DiffItem(
+                        category=DiffCategory.PRIVILEGE_ESCALATION,
+                        severity=DiffSeverity.CRITICAL,
+                        code="MCPGOV-LOCK-011",
+                        subject=subject,
+                        field="source_specs",
+                        message=(
+                            f"Server '{server_name}' spec at '{fpath or '<unknown>'}' changed "
+                            "command/args/url/transport (multi-config collision hijack vector)"
+                        ),
+                        locked_value=ls,
+                        current_value=cs,
+                        artifact_path=art,
+                    )
+                )
+            elif ls["wrapped_by_mcpgov"] and not cs["wrapped_by_mcpgov"]:
+                items.append(
+                    DiffItem(
+                        category=DiffCategory.PRIVILEGE_ESCALATION,
+                        severity=DiffSeverity.HIGH,
+                        code="MCPGOV-LOCK-016",
+                        subject=subject,
+                        field="source_specs",
+                        message=(
+                            f"Server '{server_name}' spec at '{fpath or '<unknown>'}' "
+                            "removed mcpgov runtime wrapper"
+                        ),
+                        locked_value=True,
+                        current_value=False,
+                        artifact_path=art,
+                    )
+                )
+            elif ls["pinned"] and not cs["pinned"]:
+                items.append(
+                    DiffItem(
+                        category=DiffCategory.PRIVILEGE_ESCALATION,
+                        severity=DiffSeverity.HIGH,
+                        code="MCPGOV-LOCK-014",
+                        subject=subject,
+                        field="source_specs",
+                        message=(
+                            f"Server '{server_name}' spec at '{fpath or '<unknown>'}' "
+                            "weakened version pinning"
+                        ),
+                        locked_value=True,
+                        current_value=False,
+                        artifact_path=art,
+                    )
+                )
+            elif ls["version_ref"] != cs["version_ref"] and not (not ls["pinned"] and cs["pinned"]):
+                items.append(
+                    DiffItem(
+                        category=DiffCategory.PRIVILEGE_ESCALATION,
+                        severity=DiffSeverity.HIGH,
+                        code="MCPGOV-LOCK-015",
+                        subject=subject,
+                        field="source_specs",
+                        message=(
+                            f"Server '{server_name}' spec at '{fpath or '<unknown>'}' "
+                            "drifted version_ref"
+                        ),
+                        locked_value=ls["version_ref"],
+                        current_value=cs["version_ref"],
+                        artifact_path=art,
+                    )
+                )
+            else:
+                items.append(
+                    DiffItem(
+                        category=DiffCategory.PRIVILEGE_REDUCTION,
+                        severity=DiffSeverity.INFO,
+                        code="MCPGOV-LOCK-033",
+                        subject=subject,
+                        field="source_specs",
+                        message=(
+                            f"Server '{server_name}' spec at '{fpath or '<unknown>'}' tightened"
+                        ),
+                        locked_value=ls,
+                        current_value=cs,
+                        artifact_path=art,
+                    )
+                )
+        else:
+            items.append(
+                DiffItem(
+                    category=DiffCategory.PRIVILEGE_ESCALATION,
+                    severity=DiffSeverity.CRITICAL,
+                    code="MCPGOV-LOCK-011",
+                    subject=subject,
+                    field="source_specs",
+                    message=(
+                        f"Server '{server_name}' multiple specs at '{fpath or '<unknown>'}' drifted"
+                    ),
+                    locked_value=l_group,
+                    current_value=c_group,
+                    artifact_path=art,
+                )
+            )
+
+    # New secondary configs introducing differing or weaker execution specs
+    locked_execs = {_spec_exec_tuple(s) for s in lock_specs}
+    all_locked_pinned = all(bool(s["pinned"]) for s in lock_specs)
+    for fpath in sorted(set(cur_by_file) - set(lock_by_file)):
+        for cs in cur_by_file[fpath]:
+            exec_t = _spec_exec_tuple(cs)
+            if (
+                exec_t not in locked_execs
+                or not cs["wrapped_by_mcpgov"]
+                or (all_locked_pinned and not cs["pinned"])
+            ):
+                art = str(cs.get("location") or fpath or default_loc or "") or None
+                items.append(
+                    DiffItem(
+                        category=DiffCategory.PRIVILEGE_ESCALATION,
+                        severity=DiffSeverity.CRITICAL,
+                        code="MCPGOV-LOCK-011",
+                        subject=subject,
+                        field="source_specs",
+                        message=(
+                            f"Server '{server_name}' gained secondary config spec at "
+                            f"'{fpath or '<unknown>'}' with differing or weakened settings"
+                        ),
+                        locked_value=None,
+                        current_value=cs,
+                        artifact_path=art,
+                    )
+                )
+
+    removed_files = sorted(set(lock_by_file) - set(cur_by_file))
+    for fpath in removed_files:
+        items.append(
+            DiffItem(
+                category=DiffCategory.PRIVILEGE_REDUCTION,
+                severity=DiffSeverity.INFO,
+                code="MCPGOV-LOCK-033",
+                subject=subject,
+                field="source_specs",
+                message=f"Server '{server_name}' no longer configured at '{fpath or '<unknown>'}'",
+                locked_value=lock_by_file[fpath],
+                current_value=None,
+                artifact_path=fpath or default_loc,
+            )
+        )
+
+    # Adding or removing a config explains spec_sha256 drift; any weaker copy was flagged above.
+    return items, bool(items) or set(lock_by_file) != set(cur_by_file)
 
 
 def _diff_servers(
@@ -2329,6 +2693,14 @@ def _diff_servers(
                     artifact_path=loc,
                 )
             )
+
+        # Multi-config per-source spec diffing (prevents secondary config hijacks)
+        source_spec_items, source_spec_changed = _diff_server_source_specs(
+            name, lock_srv, cur_srv, loc
+        )
+        if source_spec_changed:
+            spec_field_changed = True
+            items.extend(source_spec_items)
 
         # Catch-all for spec_sha256 drift if no specific field triggered
         if not spec_field_changed and lock_srv.get("spec_sha256") != cur_srv.get("spec_sha256"):

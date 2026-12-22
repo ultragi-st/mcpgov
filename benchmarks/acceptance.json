@@ -1,8 +1,8 @@
 {
-  "_comment": "mcpgov pinned case-ID acceptance contract (adopted from pipelock's Gauntlet acceptance discipline). Aggregate floors alone cannot detect a silent swap where one previously passing case regresses while another improves; this file pins exact accepted miss and false-positive case IDs.",
+  "_comment": "The cases that mcpgov must pass. They are listed one by one, because a total does not show that one case got worse while another got better.",
   "schema_version": 1,
-  "recorded_on": "2026-12-20",
-  "mcpgov_version": "0.5.0",
+  "recorded_on": "2026-12-22",
+  "mcpgov_version": "0.6.0",
   "suite1_runtime_firewall": {
     "total_cases": 20,
     "mcpgov": {

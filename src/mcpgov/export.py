@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import uuid
 from collections import Counter
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any
 
 from mcpgov.models import (
@@ -17,6 +19,7 @@ from mcpgov.models import (
     ControlAssessment,
     Finding,
     FlowEdge,
+    Framework,
     McpServerSpec,
     Severity,
 )
@@ -35,311 +38,271 @@ _SARIF_VERSION = "2.1.0"
 _OSCAL_VERSION = "1.1.2"
 _TOOL_NAME = "mcpgov"
 _TOOL_INFO_URI = "https://github.com/ultragi-st/mcpgov"
+# Every rule id is a heading in docs/rules.md, so GitHub gives it a lower-case anchor.
+_RULES_DOC_URI = f"{_TOOL_INFO_URI}/blob/main/docs/rules.md"
 _UUID_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "https://mcpgov.dev/ns/oscal/v1")
 
 SARIF_RULE_METADATA: dict[str, dict[str, Any]] = {
     "MCP-SC-001": {
         "name": "UnpinnedMcpServerDependency",
-        "shortDescription": "Unpinned MCP server package, runner, or mutable version reference",
-        "fullDescription": (
-            "An MCP server is invoked via an ephemeral package/container runner without an exact "
-            "immutable version, commit SHA, or SHA-256 digest, or declares a mutable version ref."
-        ),
-        "help": (
-            "Pin ephemeral runners (npx/uvx/docker/deno/pipx) to exact versions, 40-char commit "
-            "SHAs, or SHA-256 container digests, or run `mcpgov harden`."
-        ),
+        "shortDescription": "Server version is not fixed",
+        "fullDescription": "A server starts from a package version that can change.",
+        "help": "Use an exact version, a 40-character commit SHA or a SHA-256 digest.",
         "tags": ("supply-chain", "pinning"),
     },
     "MCP-SC-002": {
         "name": "MissingDependencyLockfile",
-        "shortDescription": "Missing dependency lockfile for MCP server provenance",
-        "fullDescription": (
-            "Active MCP servers were discovered without a committed dependency lockfile to verify "
-            "transitive package provenance."
-        ),
-        "help": (
-            "Commit a lockfile (uv.lock, package-lock.json, pnpm-lock.yaml, yarn.lock, or hashed "
-            "requirements.txt) covering MCP server dependencies."
-        ),
+        "shortDescription": "No package lockfile",
+        "fullDescription": "There are MCP servers, but no package lockfile.",
+        "help": "Commit a package lockfile.",
         "tags": ("supply-chain", "provenance"),
     },
     "MCP-CFG-001": {
         "name": "ShellOrInterpreterExecInConfig",
-        "shortDescription": "Shell wrapper, inline eval, or command injection in config",
+        "shortDescription": "Server started through a shell or inline code",
         "fullDescription": (
-            "An MCP server configuration invokes a shell interpreter, inline interpreter execution "
-            "(python -c, node -e, deno eval, powershell -File/-Command/-enc), git -c core.*, "
-            "find -exec, or shell metacharacters."
+            "The configuration starts a shell or inline code, so text in the arguments can run "
+            "as a command."
         ),
-        "help": (
-            "Invoke the target executable directly via argv without shells or inline eval flags, "
-            "and enforce command boundaries with `mcpgov wrap --policy mcpgov.yaml`."
-        ),
+        "help": "Start the server program directly, with its arguments as a list.",
         "tags": ("command-injection", "shell-exec"),
     },
     "MCP-CFG-002": {
         "name": "InsecureOrDeprecatedTransport",
-        "shortDescription": "Cleartext non-loopback HTTP or deprecated SSE MCP transport",
-        "fullDescription": (
-            "A remote MCP server uses unencrypted HTTP over a non-loopback address or the "
-            "deprecated SSE transport instead of Streamable HTTP over TLS."
-        ),
-        "help": "Migrate remote MCP servers to Streamable HTTP over HTTPS (TLS 1.2+).",
+        "shortDescription": "Unencrypted or outdated connection",
+        "fullDescription": "Traffic is not encrypted, or the transport is deprecated.",
+        "help": "Use the Streamable HTTP transport over HTTPS.",
         "tags": ("transport-security", "tls"),
     },
     "MCP-CFG-003": {
         "name": "OverbroadSecretExposure",
-        "shortDescription": "Overbroad or unpinned-runner secret credential exposure",
+        "shortDescription": "Server receives more secrets than it should",
         "fullDescription": (
-            "An MCP server exposes secret environment variables to an unpinned ephemeral runner, "
-            "passes high-privilege/broad secrets, or combines secrets with risky capabilities "
-            "without human approval."
+            "A server receives secrets that it does not need, or that are too much for its risk."
         ),
         "help": (
-            "Pin third-party runners, scope least-privilege short-lived tokens per server, and "
-            "isolate credentials via `mcpgov wrap --policy mcpgov.yaml`."
+            "Give the server only the secrets it needs, with limited rights and a short life."
         ),
         "tags": ("secrets", "least-privilege"),
     },
     "MCP-CFG-004": {
         "name": "MissingOrWildcardEgressAllowlist",
-        "shortDescription": "Missing or wildcard network egress allowlist",
+        "shortDescription": "No limit on the hosts a server can contact",
         "fullDescription": (
-            "An MCP server with outbound network capabilities has no explicit non-wildcard "
-            "egress host allowlist."
+            "A server can use the network, and there is no list of allowed hosts or the list "
+            "contains a wildcard."
         ),
-        "help": (
-            "Enforce outbound domain boundaries with OS `sandbox.enabled` network rules or "
-            "`mcpgov wrap --policy mcpgov.yaml`."
-        ),
+        "help": "Allow only the hosts the server needs.",
         "tags": ("network-egress", "containment"),
     },
     "MCP-CFG-005": {
         "name": "PathTraversalOrOverbroadMount",
-        "shortDescription": "Workspace-escaping path traversal or overbroad host/container mount",
-        "fullDescription": (
-            "An MCP server passes '..' paths escaping the repository root, mounts broad/sensitive "
-            "host paths (/, C:\\, ~, ~/.ssh, ~/.aws, ~/.gnupg, /etc, docker.sock), or enables "
-            "--privileged / --network=host."
-        ),
-        "help": (
-            "Restrict mounts strictly within the workspace root, remove escaping '..' segments "
-            "and privileged container flags, and enforce OS `sandbox.enabled`."
-        ),
+        "shortDescription": "Path or mount outside the project",
+        "fullDescription": "A path or mount reaches outside the project (path traversal).",
+        "help": "Keep paths and mounts inside the project folder.",
         "tags": ("path-traversal", "filesystem-isolation"),
     },
     "MCP-CFG-006": {
         "name": "MalformedConfigFailClosed",
-        "shortDescription": "Malformed MCP configuration or tool manifest failed to parse",
+        "shortDescription": "File that cannot be read",
         "fullDescription": (
-            "A recognized MCP configuration file or tool manifest could not be parsed due to "
-            "JSON/JSONC/TOML syntax or structural errors; fail-closed reporting prevents silent "
-            "bypass of static governance checks."
+            "A configuration file or tool manifest cannot be read, so its content was not checked."
         ),
-        "help": (
-            "Repair syntax or schema errors in the configuration/manifest file and re-run "
-            "`mcpgov audit` to ensure complete static verification."
-        ),
+        "help": "Fix the file and run the audit again.",
         "tags": ("fail-closed", "configuration"),
+    },
+    "MCP-CFG-007": {
+        "name": "VariableThatLoadsCode",
+        "shortDescription": "Variable that can load other code",
+        "fullDescription": (
+            "The environment of a server sets a variable that can load other code when it starts."
+        ),
+        "help": "Remove the variable from the `env` block of the server.",
+        "tags": ("environment", "code-injection"),
     },
     "MCP-AST-001": {
         "name": "UnsandboxedShellOrDynamicEval",
-        "shortDescription": "Unsandboxed shell execution or dynamic code evaluation sink",
+        "shortDescription": "Commands or code run without a sandbox",
         "fullDescription": (
-            "Server source code invokes shell execution or dynamic eval/exec sinks without a "
-            "declared sandbox boundary."
+            "Server code runs shell commands or evaluates code, and no sandbox is declared."
         ),
-        "help": (
-            "Remove dynamic eval/shell sinks or isolate execution via OS `sandbox.enabled` and "
-            "`mcpgov wrap --policy mcpgov.yaml`."
-        ),
+        "help": "Remove the shell or `eval` call, or run the server in a sandbox.",
         "tags": ("code-execution", "sandbox"),
     },
     "MCP-AST-002": {
         "name": "UnsandboxedFilesystemWrite",
-        "shortDescription": "Unsandboxed filesystem write capability",
-        "fullDescription": (
-            "Server source code or configuration permits filesystem writes without a declared "
-            "sandbox or workspace root restriction."
-        ),
-        "help": (
-            "Confine writes to an explicit workspace root via OS `sandbox.enabled`, native "
-            "`permissions.deny`, and `mcpgov wrap --policy mcpgov.yaml`."
-        ),
+        "shortDescription": "File writes without a folder limit",
+        "fullDescription": "Server code writes files, and nothing limits it to a folder.",
+        "help": "Limit writes to one folder with a `path_jail` rule, a sandbox or deny rules.",
         "tags": ("filesystem", "sandbox"),
     },
     "MCP-AST-003": {
         "name": "UnconstrainedProgrammaticEgress",
-        "shortDescription": "Unconstrained programmatic network egress in tool implementation",
+        "shortDescription": "Network requests without a list of hosts",
         "fullDescription": (
-            "Tool code performs outbound HTTP/WebSocket/socket requests without an explicit "
-            "operator-approved egress host allowlist."
+            "Server code sends network requests, and there is no list of allowed hosts."
         ),
         "help": (
-            "Validate outbound URLs against a static allowlist in code and enforce egress limits "
-            "via OS `sandbox.enabled` or `mcpgov wrap --policy mcpgov.yaml`."
+            "Check each address against a fixed list of hosts, or limit the network in the sandbox."
         ),
         "tags": ("network-egress", "exfiltration"),
     },
     "MCP-PERM-001": {
         "name": "DestructiveOperationWithoutHitl",
-        "shortDescription": "Destructive MCP tool or capability lacks HITL approval",
+        "shortDescription": "Risky actions without human approval",
         "fullDescription": (
-            "An MCP server exposes destructive tools or mutating/exec capabilities without a "
-            "human-in-the-loop approval gate."
+            "A server can write, delete or run commands, and no person has to approve it."
         ),
-        "help": (
-            "Gate destructive operations with native client `permissions.ask`/`permissions.deny` "
-            "rules or `mcpgov wrap --policy mcpgov.yaml`."
-        ),
+        "help": "Ask a person before these tools run, or block them with `mcpgov wrap`.",
         "tags": ("human-oversight", "least-privilege"),
     },
     "MCP-PERM-002": {
         "name": "MissingAuditLogging",
-        "shortDescription": "Missing audit-logging hook for MCP server",
-        "fullDescription": (
-            "An MCP server exposes privileged capabilities or tools without verified structured "
-            "audit logging."
-        ),
-        "help": (
-            "Wrap the server with `mcpgov wrap --policy mcpgov.yaml` or emit structured audit "
-            "logs for all tool invocations."
-        ),
+        "shortDescription": "No log of what a server does",
+        "fullDescription": "No log was found for a server, so nobody can review its calls later.",
+        "help": "Start the server through `mcpgov wrap`, or add a log to the server.",
         "tags": ("audit-logging", "record-keeping"),
     },
     "MCP-FLOW-001": {
         "name": "LethalTrifectaExfiltrationPath",
-        "shortDescription": "Compositional Lethal Trifecta exfiltration path across MCP servers",
+        "shortDescription": "Private data can leave through a chain of servers",
         "fullDescription": (
-            "Combined MCP servers provide untrusted ingress, private data/secret access, and "
-            "unguarded network egress without a HITL gate or explicit strict egress allowlist."
+            "Together, the servers can read outside content, read private data and send data "
+            "out, without approval or a list of allowed hosts."
         ),
         "help": (
-            "Break the lethal trifecta with `mcpgov wrap --policy mcpgov.yaml`, native client "
-            "`permissions.deny`, OS `sandbox.enabled`, or workspace isolation."
+            "Break one link: ask for approval before data is sent, limit the hosts, or separate "
+            "the servers."
         ),
         "tags": ("lethal-trifecta", "data-exfiltration", "compositional-risk"),
     },
     "MCP-FLOW-002": {
         "name": "UntrustedIngressToShellExec",
-        "shortDescription": "Untrusted ingress to unguarded shell execution path",
+        "shortDescription": "Outside content can lead to shell commands",
         "fullDescription": (
-            "Untrusted external content ingested by one MCP server can drive unapproved shell "
-            "execution on another server."
+            "Text from outside can reach a server that runs shell commands, without human approval."
         ),
         "help": (
-            "Gate shell execution with `mcpgov wrap --policy mcpgov.yaml`, native client "
-            "`permissions.deny`, OS `sandbox.enabled`, or session isolation."
+            "Ask for approval before shell commands, or do not use both servers in the same "
+            "session."
         ),
         "tags": ("prompt-injection", "command-execution", "compositional-risk"),
     },
     "MCP-AGENT-001": {
         "name": "AgentAutoApproveOrBypassMode",
-        "shortDescription": "Unrestricted agent auto-approval, bypass mode, or classifier auto",
+        "shortDescription": "AI client acts without asking",
         "fullDescription": (
-            "An AI coding client profile disables human approval via yolo/bypass mode "
-            "(bypassPermissions, global.autoApprove, approval_policy=never without strict "
-            "sandbox, OpenCode allow-all, Gemini autoAccept/trust=true, Cursor wildcard "
-            "mcpAllowlist) or delegates approval to a non-deterministic LLM classifier."
+            "The AI client runs tools without asking a person, or lets a model decide what to "
+            "approve."
         ),
-        "help": (
-            "Disable blanket auto-approval and bypass modes, enforce deterministic "
-            "`permissions.deny`/`permissions.ask` rules and OS `sandbox.enabled`, or run "
-            "`mcpgov harden`."
-        ),
+        "help": "Turn off the automatic mode and ask for approval.",
         "tags": ("client-permissions", "human-oversight", "least-privilege"),
     },
     "MCP-AGENT-002": {
         "name": "ShellAllowlistBypass",
-        "shortDescription": "Shell allowlist permits wildcard, runner, or flag-injectable exec",
+        "shortDescription": "Allowed command can run other commands",
         "fullDescription": (
-            "An AI client shell allowlist auto-approves wildcards, shell/interpreter runners "
-            "(sh, bash, python, node, npx, uvx, docker, kubectl, env, xargs), or flag-injectable "
-            "binaries (git, find, tar, sed, awk, curl, wget) without matching DENY guards."
+            "The list of allowed shell commands is too wide, so other commands can run without "
+            "approval."
         ),
-        "help": (
-            "Replace wildcard and broad binary shell allow rules with narrow subcommands, add "
-            "explicit `permissions.deny` rules blocking dangerous flags (git -c, --ext-diff, "
-            "--upload-pack, find -exec, tar --checkpoint-action), and enable OS `sandbox.enabled`."
-        ),
+        "help": "Allow only the exact subcommands you need.",
         "tags": ("client-permissions", "shell-bypass", "command-injection"),
     },
     "MCP-AGENT-003": {
         "name": "CompositionalSelfApprovalEscalation",
-        "shortDescription": "Auto-approved writes without control-plane DENY protection",
+        "shortDescription": "AI client can edit its own rules",
         "fullDescription": (
-            "An AI client profile enables auto-approved filesystem writes (acceptEdits, "
-            "edit=allow, edits.autoApprove) without explicit DENY rules protecting agent "
-            "control-plane files (.claude/**, .mcp.json, .cursor/**, .vscode/**, .git/hooks/**, "
-            ".git/config, mcpgov.*), allowing the agent to rewrite its own permissions."
+            "File edits are approved automatically, and no deny rule protects the files that "
+            "limit the AI client."
         ),
-        "help": (
-            "Add explicit `permissions.deny` rules protecting `.claude/**`, `.mcp.json`, "
-            "`.cursor/**`, `.vscode/**`, `.git/hooks/**`, `.git/config`, and `mcpgov.*` "
-            "(or run `mcpgov harden`)."
-        ),
+        "help": "Add deny rules for those files. `mcpgov harden` shows them.",
         "tags": ("client-permissions", "self-escalation", "control-plane"),
     },
     "MCP-AGENT-004": {
         "name": "UntrustedRepoHooksOrSecretExposure",
-        "shortDescription": "Committed execution hooks, auto-MCP, external dirs, or secret access",
+        "shortDescription": "Repository can run commands or read secrets",
         "fullDescription": (
-            "A repository config defines committed lifecycle hooks/apiKeyHelper/headersHelper, "
-            "enables automatic project MCP execution (CVE-2025-59536), grants external directory "
-            "or wildcard URL auto-approval, or permits unsandboxed project file access without "
-            "blocking .env*, ~/.ssh, and ~/.aws."
+            "The settings in the repository run commands, open folders outside the project or "
+            "leave secret files unprotected."
         ),
         "help": (
-            "Remove committed execution hooks and `enableAllProjectMcpServers: true`, revoke "
-            "external directory and wildcard URL auto-approvals, enable OS `sandbox.enabled`, and "
-            "deny access to `.env*`, `~/.ssh/**`, and `~/.aws/**`."
+            "Remove commands from the settings in the repository, and add deny rules for secret "
+            "files."
         ),
         "tags": ("client-permissions", "cve-2025-59536", "repo-hooks", "secrets"),
     },
     "MCP-AGENT-005": {
         "name": "ClientConfigHazardOrPrivilegeAsymmetry",
-        "shortDescription": "Client configuration footgun or cross-client privilege asymmetry",
+        "shortDescription": "Client setting that needs attention",
         "fullDescription": (
-            "A client configuration exhibits known safety footguns (deprecated policies, "
-            "legacy_conflict, silently dropped allowlist entries, misnamed keys, ${file:...} "
-            "interpolation, non-Windows sandbox caveats) or leaves one client permissive while "
-            "another client in the same repository enforces strict controls."
+            "A client setting does not do what it seems to do, or one AI client is much looser "
+            "than the others."
         ),
-        "help": (
-            "Fix client-specific config hazards and harmonize least-privilege `permissions.deny` "
-            "and `sandbox.enabled` across all configured AI clients (run `mcpgov harden`)."
-        ),
+        "help": "Correct the setting. `mcpgov harden` shows the change it would make.",
         "tags": ("client-permissions", "cross-client-asymmetry", "configuration"),
     },
     "MCP-INJ-001": {
         "name": "InstructionOrMetadataInjection",
-        "shortDescription": "Trojan Unicode or prompt/command injection in instructions or tools",
+        "shortDescription": "Hidden or dangerous text in instructions",
         "fullDescription": (
-            "An instruction file (CLAUDE.md, AGENTS.md, SKILL.md, .cursorrules, copilot "
-            "instructions) or MCP tool description contains invisible/BiDi/Tag Unicode "
-            "characters, hidden HTML comment directives, or dangerous execution instructions."
+            "An instruction file or tool description contains hidden characters, hidden comments "
+            "or a dangerous instruction."
         ),
-        "help": (
-            "Remove invisible/BiDi/Tag Unicode characters, hidden HTML prompt overrides, and "
-            "dangerous directives from repository instructions and tool descriptions."
-        ),
+        "help": "Remove the text, and find out who added it.",
         "tags": ("prompt-injection", "trojan-unicode", "supply-chain"),
     },
     "MCP-SCHEMA-001": {
         "name": "DishonestAnnotationOrUnsafeInputSchema",
-        "shortDescription": "Dishonest MCP ToolAnnotations or unconstrained high-risk inputSchema",
+        "shortDescription": "Tool describes itself wrongly or accepts free text",
         "fullDescription": (
-            "An MCP tool advertises readOnlyHint=true or destructiveHint=false despite mutating "
-            "or shell-executing capabilities/names, or exposes unconstrained free-form string "
-            "parameters (command, cmd, shell, sql, query, script, code) or additionalProperties."
+            "A tool says that it is safe but is not, or accepts free text where a command goes."
         ),
-        "help": (
-            "Correct MCP ToolAnnotations to match actual behavior, add `enum`/`pattern` "
-            "constraints and `additionalProperties: false` to inputSchema, and enforce runtime "
-            "validation with `mcpgov wrap --policy mcpgov.yaml`."
-        ),
+        "help": "Correct the hints, and limit the parameters with `enum` or `pattern`.",
         "tags": ("tool-annotations", "input-schema", "prompt-injection"),
+    },
+    "MCP-SKILL-001": {
+        "name": "SkillHeaderOrLinkProblem",
+        "shortDescription": "Skill header is wrong or a link leaves the folder",
+        "fullDescription": (
+            "The header of a skill is missing or wrong, or a symlink points outside the skill "
+            "folder."
+        ),
+        "help": "Correct the header, or put the file inside the skill folder.",
+        "tags": ("agent-skill", "provenance"),
+    },
+    "MCP-SKILL-002": {
+        "name": "SecretInSkill",
+        "shortDescription": "Secret inside a skill",
+        "fullDescription": "A file of the skill contains what looks like a real secret.",
+        "help": "Replace the secret at its provider, and remove it from the skill.",
+        "tags": ("agent-skill", "secrets"),
+    },
+    "MCP-SKILL-003": {
+        "name": "SkillRemoteDownload",
+        "shortDescription": "Skill downloads code or instructions",
+        "fullDescription": (
+            "A skill downloads code or instructions when it runs, so they cannot be reviewed first."
+        ),
+        "help": "Keep the scripts and texts of the skill in the repository.",
+        "tags": ("agent-skill", "supply-chain"),
+    },
+    "MCP-SKILL-004": {
+        "name": "SkillCredentialsOrPersistence",
+        "shortDescription": "Skill exposes credentials or stays on the computer",
+        "fullDescription": (
+            "A skill prints or sends credentials, or installs something that stays on the computer."
+        ),
+        "help": "Remove those orders from the skill.",
+        "tags": ("agent-skill", "persistence"),
+    },
+    "MCP-SKILL-005": {
+        "name": "SkillDangerousCode",
+        "shortDescription": "Skill script runs dangerous code",
+        "fullDescription": (
+            "A script of the skill opens a remote shell, or runs encoded or evaluated text."
+        ),
+        "help": "Remove remote shells, encoded commands and calls that run text as code.",
+        "tags": ("agent-skill", "code-execution"),
     },
 }
 
@@ -482,10 +445,12 @@ def _partial_fingerprints(finding: Finding) -> dict[str, str]:
 
 
 def _oscal_status_from_assessment(status: AssessmentStatus) -> tuple[str, str]:
-    """Map mcpgov AssessmentStatus to OSCAL 1.1.2 (state, reason)."""
-    if status is AssessmentStatus.SATISFIED:
-        return ("satisfied", "pass")
-    if status is AssessmentStatus.NOT_SATISFIED:
+    """Map mcpgov AssessmentStatus to OSCAL 1.1.2 (state, reason).
+
+    OSCAL has no word for "nothing found, nobody assessed it". Only a person can say
+    ``satisfied``, so ``no_findings`` and ``needs_review`` are ``not-satisfied`` / ``other``.
+    """
+    if status is AssessmentStatus.OPEN:
         return ("not-satisfied", "fail")
     if status is AssessmentStatus.NOT_APPLICABLE:
         return ("satisfied", "not-applicable")
@@ -537,6 +502,7 @@ def to_sarif(bundle: AuditBundle) -> dict[str, Any]:
             "defaultConfiguration": {
                 "level": _SEVERITY_TO_SARIF_LEVEL[rep.severity],
             },
+            "helpUri": f"{_RULES_DOC_URI}#{rule_id.lower()}",
             "properties": {
                 "controls": sorted(rule_controls),
                 "precision": "high",
@@ -544,14 +510,9 @@ def to_sarif(bundle: AuditBundle) -> dict[str, Any]:
                 "tags": sorted(rule_tags),
             },
         }
-        if rule_meta:
-            rule_obj["helpUri"] = f"{_TOOL_INFO_URI}#{rule_id.lower()}"
-        help_parts: list[str] = []
-        if rule_meta and rule_meta.get("help"):
-            help_parts.append(str(rule_meta["help"]))
-        for rem in sorted(remediations):
-            if rem not in help_parts:
-                help_parts.append(rem)
+        help_parts = sorted(remediations)
+        if not help_parts and rule_meta:
+            help_parts = [str(rule_meta["help"])]
         if help_parts:
             rule_obj["help"] = {"text": " ".join(help_parts)}
         rules.append(rule_obj)
@@ -1049,297 +1010,165 @@ def to_oscal_component_definition(bundle: AuditBundle) -> dict[str, Any]:
     }
 
 
+_FRAMEWORK_NAMES: dict[Framework, str] = {
+    Framework.EU_AI_ACT: "EU AI Act",
+    Framework.ISO_42001: "ISO/IEC 42001",
+    Framework.NIST_AI_RMF: "NIST AI RMF",
+    Framework.NIST_AI_600_1: "NIST AI 600-1",
+}
+
+
+def _md_table(header: Sequence[str], rows: Iterable[Sequence[str]], if_empty: str) -> list[str]:
+    """Return a Markdown table, or one sentence when there are no rows."""
+    body = ["| " + " | ".join(_escape_md_cell(cell) for cell in row) + " |" for row in rows]
+    if not body:
+        return [if_empty, ""]
+    top = ["| " + " | ".join(header) + " |", "| " + " | ".join("---" for _ in header) + " |"]
+    return [*top, *body, ""]
+
+
 def to_annex_iv_markdown(bundle: AuditBundle) -> str:
-    """Export an AuditBundle to EU AI Act Annex IV technical documentation Markdown."""
-    timestamp = _iso_utc(bundle.generated_at)
-    norm_target = _normalize_uri(bundle.target_path)
+    """Export an AuditBundle as draft input for the EU AI Act Annex IV documentation."""
     artifacts = _sorted_artifacts(bundle)
     servers = _sorted_servers(bundle)
-    flow_edges = _sorted_flow_edges(bundle)
     findings = _sorted_findings(bundle)
     assessments = _sorted_assessments(bundle)
 
-    severity_counts = Counter(f.severity for f in findings)
-    status_counts = Counter(a.status for a in assessments)
+    def names(values: Iterable[str]) -> str:
+        return ", ".join(sorted(values)) or "none"
 
-    lines: list[str] = [
-        "# EU AI Act Annex IV Technical Documentation",
+    def counts(values: Iterable[StrEnum], order: Iterable[StrEnum]) -> str:
+        found = Counter(values)
+        return ", ".join(f"{found[v]} `{v.value}`" for v in order if found[v]) or "none"
+
+    def version(server: McpServerSpec) -> str:
+        if server.pinned:
+            return server.version_ref or "fixed"
+        return f"not fixed ({server.version_ref})" if server.version_ref else "not fixed"
+
+    def endpoint(server: McpServerSpec) -> str:
+        return server.url or " ".join([server.command or "", *server.args]).strip() or "n/a"
+
+    def place(finding: Finding) -> str:
+        path = _normalize_uri(finding.artifact_path)
+        return f"`{path}:{finding.line}`" if finding.line is not None else f"`{path}`"
+
+    severities = (Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW, Severity.INFO)
+    lines = [
+        "# Draft input for EU AI Act Annex IV technical documentation",
         "",
-        "## Document Metadata",
+        (
+            "This draft holds only what mcpgov can read from configuration files and code. "
+            "It covers points 1, 2, 3, 5 and 7 of Annex IV in part, and nothing of points "
+            "4, 6, 8 and 9. It does not say that the system complies."
+        ),
         "",
-        f"- **Target System:** `{norm_target}`",
-        f"- **Generated At (UTC):** `{timestamp}`",
-        f"- **Tool:** `{_TOOL_NAME}` v`{bundle.tool_version}`",
-        f"- **Bundle Schema Version:** `{bundle.schema_version}`",
-        f"- **Artifacts Inspected:** {len(artifacts)}",
-        f"- **MCP Servers Discovered:** {len(servers)}",
-        f"- **Cross-Server Capability Flows:** {len(flow_edges)}",
-        f"- **Static Findings:** {len(findings)}",
-        f"- **Control Assessments:** {len(assessments)}",
+        f"- **Folder:** `{_normalize_uri(bundle.target_path)}`",
+        f"- **Date (UTC):** {_iso_utc(bundle.generated_at)}",
+        f"- **Made with:** {_TOOL_NAME} {bundle.tool_version}",
+        f"- **Files read:** {len(artifacts)}",
+        f"- **MCP servers:** {len(servers)}",
+        f"- **Findings:** {counts((f.severity for f in findings), severities)}",
+        f"- **Controls:** {counts((a.status for a in assessments), AssessmentStatus)}",
+        "",
+        "## 1. General description of the system (Annex IV, point 1)",
+        "",
+        *_md_table(
+            ("Server", "Connection", "Version", "Can do", "Tools found", "Defined in"),
+            (
+                (
+                    server.name,
+                    server.transport.value,
+                    version(server),
+                    names(c.value for c in server.capabilities),
+                    names(server.tools),
+                    f"`{_normalize_uri(server.loc)}`",
+                )
+                for server in servers
+            ),
+            "No MCP servers were discovered.",
+        ),
+        "## 2. Architecture, components and capability flows (Annex IV, point 2)",
+        "",
+        *_md_table(
+            ("Server", "Command or address", "Environment variables", "Hosts"),
+            (
+                (
+                    server.name,
+                    f"`{endpoint(server)}`",
+                    names(server.env_keys),
+                    names(server.egress_hosts),
+                )
+                for server in servers
+            ),
+            "No components were recorded.",
+        ),
+        "What one server can cause through another:",
+        "",
+        *_md_table(
+            ("From", "To", "Risk", "Why"),
+            (
+                (e.src_server, e.dst_server, e.risk_class.value, e.rationale or "—")
+                for e in _sorted_flow_edges(bundle)
+            ),
+            "Nothing was found.",
+        ),
+        "## 3. Files read and their digests (Annex IV, point 1(c))",
+        "",
+        *_md_table(
+            ("File", "Kind", "Bytes", "SHA-256"),
+            (
+                (f"`{_normalize_uri(a.path)}`", a.kind.value, str(a.size_bytes), f"`{a.sha256}`")
+                for a in artifacts
+            ),
+            "No files were read.",
+        ),
+        "## 4. Findings, as input for risk management (Annex IV, point 5)",
+        "",
+        *_md_table(
+            ("Severity", "Finding", "Server", "Where", "Problem"),
+            (
+                (f.severity.value, f.finding_id, f.server_name or "—", place(f), f.description)
+                for f in sorted(findings, key=lambda f: _SEVERITY_RANK[f.severity])
+            ),
+            "No findings.",
+        ),
+        "What to do about each rule:",
+        "",
+        *_md_table(
+            ("Rule", "What to do"),
+            sorted({(f.rule_id, f.remediation) for f in findings if f.remediation}),
+            "Nothing.",
+        ),
+        "## 5. Status of controls (Annex IV, point 7)",
+        "",
+        (
+            "`open` means that at least one finding belongs to the control. `no_findings` and "
+            "`needs_review` do not mean that the control is met. A person must decide."
+        ),
+        "",
+        *_md_table(
+            ("Framework", "Control", "Title", "Status", "Reason"),
+            (
+                (
+                    _FRAMEWORK_NAMES[a.control.framework],
+                    a.control.control_id,
+                    a.control.title,
+                    f"`{a.status.value}`",
+                    a.rationale or "—",
+                )
+                for a in assessments
+            ),
+            "No controls were assessed.",
+        ),
+        "## 6. Human oversight and logs (Annex IV, points 2(e) and 3)",
+        "",
+        "- **Servers with signs of an approval step:** "
+        + names(f"`{s.name}`" for s in servers if Capability.HUMAN_APPROVAL in s.capabilities),
+        "- **Servers with signs of a log:** "
+        + names(f"`{s.name}`" for s in servers if Capability.AUDIT_LOG in s.capabilities),
         "",
     ]
-
-    if bundle.metadata:
-        lines.append("### Bundle Metadata")
-        lines.append("")
-        for key in sorted(bundle.metadata):
-            lines.append(f"- **{key}:** `{bundle.metadata[key]}`")
-        lines.append("")
-
-    # Section 1: General Description (Annex IV, para 1)
-    lines.extend(
-        [
-            "## 1. General Description of the System (Annex IV, Section 1)",
-            "",
-            (
-                "This document provides deterministic, offline static governance evidence "
-                f"for the MCP/agentic system located at `{norm_target}`."
-            ),
-            "",
-        ]
-    )
-
-    if servers:
-        lines.extend(
-            [
-                "| Server | Transport | Pinned | Version Ref | Capabilities | Tools | Location |",
-                "| --- | --- | --- | --- | --- | --- | --- |",
-            ]
-        )
-        for server in servers:
-            caps = ", ".join(sorted(c.value for c in server.capabilities)) or "none"
-            tools = ", ".join(sorted(server.tools)) or "none"
-            ver = server.version_ref or "unpinned"
-            lines.append(
-                "| "
-                + " | ".join(
-                    [
-                        _escape_md_cell(server.name),
-                        _escape_md_cell(server.transport.value),
-                        "yes" if server.pinned else "no",
-                        _escape_md_cell(ver),
-                        _escape_md_cell(caps),
-                        _escape_md_cell(tools),
-                        f"`{_escape_md_cell(_normalize_uri(server.loc))}`",
-                    ]
-                )
-                + " |"
-            )
-        lines.append("")
-    else:
-        lines.extend(["No MCP servers were discovered in the target system.", ""])
-
-    # Section 2: System Architecture, Components & Capability Flows (Annex IV, para 2)
-    lines.extend(
-        [
-            "## 2. Architecture, Components & Capability Flows (Annex IV, Section 2)",
-            "",
-            "### 2.1 Component Exposure & Environment Boundaries",
-            "",
-        ]
-    )
-    if servers:
-        lines.extend(
-            [
-                "| Server | Command / URL | Env Keys | Egress Hosts |",
-                "| --- | --- | --- | --- |",
-            ]
-        )
-        for server in servers:
-            endpoint = server.url or (
-                " ".join([server.command, *server.args]) if server.command else "n/a"
-            )
-            env_keys = ", ".join(sorted(server.env_keys)) or "none"
-            egress = ", ".join(sorted(server.egress_hosts)) or "none"
-            lines.append(
-                "| "
-                + " | ".join(
-                    [
-                        _escape_md_cell(server.name),
-                        f"`{_escape_md_cell(endpoint)}`",
-                        _escape_md_cell(env_keys),
-                        _escape_md_cell(egress),
-                    ]
-                )
-                + " |"
-            )
-        lines.append("")
-    else:
-        lines.extend(["No component boundaries recorded.", ""])
-
-    lines.extend(["### 2.2 Cross-Server Capability Flow Graph", ""])
-    if flow_edges:
-        lines.extend(
-            [
-                "| Source Server | Destination Server | Capabilities | Risk Class | Rationale |",
-                "| --- | --- | --- | --- | --- |",
-            ]
-        )
-        for edge in flow_edges:
-            caps = ", ".join(sorted(c.value for c in edge.capabilities))
-            lines.append(
-                "| "
-                + " | ".join(
-                    [
-                        _escape_md_cell(edge.src_server),
-                        _escape_md_cell(edge.dst_server),
-                        _escape_md_cell(caps),
-                        _escape_md_cell(edge.risk_class.value),
-                        _escape_md_cell(edge.rationale or "—"),
-                    ]
-                )
-                + " |"
-            )
-        lines.append("")
-    else:
-        lines.extend(["No cross-server capability flow edges detected.", ""])
-
-    # Section 3: Evidence & Tamper-Evident Artifact Manifest (Annex IV, para 3)
-    lines.extend(
-        [
-            "## 3. Tamper-Evident Artifact Manifest (Annex IV, Section 3)",
-            "",
-        ]
-    )
-    if artifacts:
-        lines.extend(
-            [
-                "| Path | Kind | Size (bytes) | SHA-256 |",
-                "| --- | --- | ---: | --- |",
-            ]
-        )
-        for artifact in artifacts:
-            lines.append(
-                "| "
-                + " | ".join(
-                    [
-                        f"`{_escape_md_cell(_normalize_uri(artifact.path))}`",
-                        _escape_md_cell(artifact.kind.value),
-                        str(artifact.size_bytes),
-                        f"`{artifact.sha256}`",
-                    ]
-                )
-                + " |"
-            )
-        lines.append("")
-    else:
-        lines.extend(["No artifacts recorded.", ""])
-
-    # Section 4: Risk Management & Static Analysis Findings (Annex IV, para 5)
-    lines.extend(
-        [
-            "## 4. Risk Management & Static Analysis Findings (Annex IV, Section 5)",
-            "",
-            (
-                "**Severity Summary:** "
-                f"critical={severity_counts[Severity.CRITICAL]}, "
-                f"high={severity_counts[Severity.HIGH]}, "
-                f"medium={severity_counts[Severity.MEDIUM]}, "
-                f"low={severity_counts[Severity.LOW]}, "
-                f"info={severity_counts[Severity.INFO]}"
-            ),
-            "",
-        ]
-    )
-    if findings:
-        lines.extend(
-            [
-                (
-                    "| Finding ID | Rule ID | Severity | Location | Server | Controls | "
-                    "Description | Remediation |"
-                ),
-                "| --- | --- | --- | --- | --- | --- | --- | --- |",
-            ]
-        )
-        for finding in findings:
-            loc = _normalize_uri(finding.artifact_path)
-            if finding.line is not None:
-                loc = f"{loc}:{finding.line}"
-            controls = ", ".join(sorted(set(finding.control_ids))) or "—"
-            lines.append(
-                "| "
-                + " | ".join(
-                    [
-                        _escape_md_cell(finding.finding_id),
-                        _escape_md_cell(finding.rule_id),
-                        _escape_md_cell(finding.severity.value),
-                        f"`{_escape_md_cell(loc)}`",
-                        _escape_md_cell(finding.server_name or "—"),
-                        _escape_md_cell(controls),
-                        _escape_md_cell(finding.description),
-                        _escape_md_cell(finding.remediation or "—"),
-                    ]
-                )
-                + " |"
-            )
-        lines.append("")
-    else:
-        lines.extend(["No static analysis findings detected.", ""])
-
-    # Section 5: Regulatory Control Assessments (Annex IV, para 6)
-    lines.extend(
-        [
-            "## 5. Regulatory Control Assessments (Annex IV, Section 6)",
-            "",
-            (
-                "**Assessment Summary:** "
-                f"satisfied={status_counts[AssessmentStatus.SATISFIED]}, "
-                f"not_satisfied={status_counts[AssessmentStatus.NOT_SATISFIED]}, "
-                f"needs_review={status_counts[AssessmentStatus.NEEDS_REVIEW]}, "
-                f"not_applicable={status_counts[AssessmentStatus.NOT_APPLICABLE]}"
-            ),
-            "",
-        ]
-    )
-    if assessments:
-        lines.extend(
-            [
-                "| Framework | Control ID | Title | Obligation | Status | Findings | Rationale |",
-                "| --- | --- | --- | --- | --- | --- | --- |",
-            ]
-        )
-        for assessment in assessments:
-            fids = ", ".join(sorted(set(assessment.finding_ids))) or "—"
-            lines.append(
-                "| "
-                + " | ".join(
-                    [
-                        _escape_md_cell(assessment.control.framework.value),
-                        _escape_md_cell(assessment.control.control_id),
-                        _escape_md_cell(assessment.control.title),
-                        _escape_md_cell(assessment.control.obligation_type.value),
-                        _escape_md_cell(assessment.status.value),
-                        _escape_md_cell(fids),
-                        _escape_md_cell(assessment.rationale or "—"),
-                    ]
-                )
-                + " |"
-            )
-        lines.append("")
-    else:
-        lines.extend(["No regulatory control assessments recorded.", ""])
-
-    # Section 6: Human Oversight, Logging & Post-Market Monitoring (Annex IV, para 4 & 8)
-    human_approval_servers = sorted(
-        s.name for s in servers if Capability.HUMAN_APPROVAL in s.capabilities
-    )
-    audit_log_servers = sorted(s.name for s in servers if Capability.AUDIT_LOG in s.capabilities)
-    lines.extend(
-        [
-            "## 6. Human Oversight & Logging Readiness (Annex IV, Sections 4 & 8)",
-            "",
-            (
-                "- **Servers with Human Approval Controls (`human_approval`):** "
-                + (", ".join(f"`{name}`" for name in human_approval_servers) or "none")
-            ),
-            (
-                "- **Servers with Audit Logging (`audit_log`):** "
-                + (", ".join(f"`{name}`" for name in audit_log_servers) or "none")
-            ),
-            "",
-        ]
-    )
-
     return "\n".join(lines)
 
 

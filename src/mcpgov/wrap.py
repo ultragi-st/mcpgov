@@ -13,6 +13,7 @@ Zero Pydantic imports on the hot startup path. Enforces deterministic runtime ga
 
 from __future__ import annotations
 
+import codecs
 import collections
 import contextlib
 import functools
@@ -22,6 +23,7 @@ import importlib
 import importlib.util
 import ipaddress
 import json
+import math
 import os
 import re
 import shutil
@@ -225,6 +227,17 @@ _DESTRUCTIVE_VERBS: frozenset[str] = frozenset(
         "uninstall",
         "modify",
         "set",
+        "save",
+        "copy",
+        "cp",
+        "send",
+        "upload",
+        "sh",
+        "zsh",
+        "powershell",
+        "pwsh",
+        "python",
+        "node",
     }
 )
 
@@ -311,6 +324,13 @@ _SQL_DANGEROUS_FUNCTIONS: frozenset[str] = frozenset(
         "DBLINK_CONNECT_U",
         "DBLINK_SEND_QUERY",
         "DBLINK_OPEN",
+        "READ_CSV",
+        "READ_CSV_AUTO",
+        "READ_TEXT",
+        "READ_BLOB",
+        "READ_JSON",
+        "READ_JSON_AUTO",
+        "READ_PARQUET",
     }
 )
 
@@ -354,9 +374,14 @@ _SQL_FORBIDDEN_KEYWORDS: frozenset[str] = (
 )
 
 _SQL_DANGEROUS_FUNC_CALL_RE = re.compile(
-    r'(?:^|[^A-Za-z0-9_])["`]?(' + "|".join(sorted(_SQL_DANGEROUS_FUNCTIONS)) + r')["`]?\s*\(',
+    r'(?:^|[^A-Za-z0-9_])["`]?('
+    + "|".join(sorted(_SQL_DANGEROUS_FUNCTIONS))
+    + r'|PRAGMA_[A-Z0-9_]+)["`]?\s*\(',
     re.IGNORECASE,
 )
+
+# Text that would be live SQL if `#` is PostgreSQL's XOR operator instead of a MySQL comment.
+_SQL_HASH_UNSAFE_RE = re.compile(r"[;()]|\bINTO\b", re.IGNORECASE)
 
 _SQL_SET_STATEMENT_TARGETS: frozenset[str] = frozenset(
     {
@@ -456,6 +481,10 @@ _STANDARD_PATH_FIELDS: frozenset[str] = frozenset(
     {
         "path",
         "paths",
+        "file",
+        "files",
+        "filename",
+        "filenames",
         "file_path",
         "file_paths",
         "filepath",
@@ -474,7 +503,13 @@ _STANDARD_PATH_FIELDS: frozenset[str] = frozenset(
     }
 )
 
-_STANDARD_URL_FIELDS: frozenset[str] = frozenset({"url", "uri", "urls", "uris"})
+_STANDARD_URL_FIELDS: frozenset[str] = frozenset({"url", "uri", "urls", "uris", "href", "endpoint"})
+_URL_FIELD_SUFFIXES: tuple[str, ...] = ("_url", "_uri", "_urls", "_uris")
+_ALLOWED_REVERSE_METHODS: frozenset[str] = frozenset(
+    {"ping", "roots/list", "sampling/createMessage", "elicitation/create"}
+)
+_MAX_JSON_FRAME_DEPTH = 64
+_MAX_JSONRPC_BATCH_ITEMS = 100
 
 _GIT_REF_FIELDS: frozenset[str] = frozenset(
     {"ref", "branch", "tag", "commit", "revision", "rev", "base", "head"}
@@ -496,8 +531,9 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "private_key",
         re.compile(
-            r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"
-            r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[^\r\n]*"
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?"
+            r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+            r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[^\r\n]*"
         ),
         "[REDACTED:mcpgov:private_key]",
     ),
@@ -578,6 +614,14 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
 )
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+_PEM_BODY_LINE_RE = re.compile(
+    r"^(?:[A-Za-z0-9+/=\s]{16,}|(?:Proc-Type|DEK-Info|Version|Comment|Charset|Hash):.*)$"
+)
+_BASE_TOOL_KEYS: frozenset[str] = frozenset(
+    {"name", "description", "inputSchema", "outputSchema", "annotations"}
+)
 
 _GENESIS_SHA256 = "0" * 64
 _VALID_DRIFT_MODES = frozenset({"block_tool", "abort_session", "warn"})
@@ -585,9 +629,36 @@ _VALID_DENY_MODES = frozenset({"tool_error", "jsonrpc_error"})
 _VALID_RESPONSE_INJECTION_ACTIONS = frozenset({"strip", "block", "warn", "off"})
 
 
+def _nfc_normalize_obj(obj: Any, *, _depth: int = 0) -> Any:
+    """Recursively NFC-normalize all strings and Mapping keys; reject key collisions."""
+    if _depth > 128:
+        raise ValueError("Maximum JSON nesting depth exceeded during canonicalization")
+    if isinstance(obj, str):
+        return unicodedata.normalize("NFC", obj)
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    if isinstance(obj, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            nk = unicodedata.normalize("NFC", str(k))
+            if nk in out:
+                raise ValueError(f"Duplicate key after NFC normalization: {nk!r}")
+            out[nk] = _nfc_normalize_obj(v, _depth=_depth + 1)
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [_nfc_normalize_obj(item, _depth=_depth + 1) for item in obj]
+    return obj
+
+
 def _canonical_json(obj: Any) -> str:
-    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return unicodedata.normalize("NFC", raw)
+    normalized = _nfc_normalize_obj(obj)
+    return json.dumps(
+        normalized,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
 
 
 def compute_tool_digests(tool: Mapping[str, Any]) -> dict[str, str]:
@@ -596,6 +667,13 @@ def compute_tool_digests(tool: Mapping[str, Any]) -> dict[str, str]:
     Returns `description_sha256` (NFC-normalized), `schema_sha256` (key-sorted
     `inputSchema` + `outputSchema`), and combined `tool_sha256`.
     """
+    seen_keys: set[str] = set()
+    for raw_key in tool:
+        # Checked before null fields are dropped, matching lock.compute_tool_digests.
+        nfc_key = unicodedata.normalize("NFC", str(raw_key))
+        if nfc_key in seen_keys:
+            raise ValueError(f"Duplicate key after NFC normalization: {nfc_key!r}")
+        seen_keys.add(nfc_key)
     name = unicodedata.normalize("NFC", str(tool.get("name", "")))
     desc_raw = tool.get("description")
     desc_norm = unicodedata.normalize("NFC", str(desc_raw)) if desc_raw is not None else ""
@@ -608,13 +686,23 @@ def compute_tool_digests(tool: Mapping[str, Any]) -> dict[str, str]:
     }
     schema_sha256 = hashlib.sha256(_canonical_json(schema_payload).encode("utf-8")).hexdigest()
 
-    annotations = tool.get("annotations")
+    raw_annotations = tool.get("annotations")
+    if isinstance(raw_annotations, Mapping):
+        annotations_val: Any = dict(raw_annotations)
+    elif raw_annotations is None:
+        annotations_val = None
+    else:
+        annotations_val = raw_annotations
+
+    extra_fields = {k: v for k, v in tool.items() if k not in _BASE_TOOL_KEYS and v is not None}
     combined_payload: dict[str, Any] = {
         "name": name,
         "description_sha256": description_sha256,
         "schema_sha256": schema_sha256,
-        "annotations": dict(annotations) if isinstance(annotations, Mapping) else None,
+        "annotations": annotations_val,
     }
+    if extra_fields:
+        combined_payload["extra_fields"] = extra_fields
     tool_sha256 = hashlib.sha256(_canonical_json(combined_payload).encode("utf-8")).hexdigest()
     return {
         "description_sha256": description_sha256,
@@ -628,6 +716,7 @@ def _normalize_taint_config(raw_taint: Any) -> dict[str, Any]:
         raw_taint = {}
     if not isinstance(raw_taint, Mapping):
         raise ValueError("Policy 'taint' must be a mapping")
+    _reject_unknown_keys(raw_taint, frozenset(DEFAULT_TAINT_CONFIG), "taint")
     taint_cfg: dict[str, Any] = dict(DEFAULT_TAINT_CONFIG)
     taint_cfg.update(raw_taint)
     taint_mode = str(taint_cfg.get("mode", "enforce")).strip().lower()
@@ -670,6 +759,7 @@ def _normalize_signing_config(raw_signing: Any) -> dict[str, Any]:
         raw_signing = {}
     if not isinstance(raw_signing, Mapping):
         raise ValueError("Policy 'signing' must be a mapping")
+    _reject_unknown_keys(raw_signing, frozenset(DEFAULT_SIGNING_CONFIG), "signing")
     signing_cfg: dict[str, Any] = dict(DEFAULT_SIGNING_CONFIG)
     signing_cfg.update(raw_signing)
 
@@ -700,6 +790,91 @@ def _optional_bool(value: Any, field: str) -> bool | None:
     raise ValueError(f"Policy {field} must be true, false, or omitted")
 
 
+_POLICY_TOP_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "workspace_root",
+        "lockfile",
+        "audit_log",
+        "vault",
+        "taint",
+        "signing",
+        "defaults",
+        "servers",
+    }
+)
+_POLICY_SERVER_KEYS: frozenset[str] = frozenset(
+    {
+        "read_only",
+        "default_allow_tools",
+        "block_outbound_secrets",
+        "allow_env",
+        "env_secrets",
+        "allow_tools",
+        "deny_tools",
+        "arg_rules",
+        "tool_tags",
+    }
+)
+
+
+def _reject_unknown_keys(cfg: Mapping[Any, Any], known: frozenset[str], where: str) -> None:
+    """Fail closed on misspelled directives such as ``deny_tool`` or ``readonly``."""
+    unknown = sorted(str(k) for k in cfg if k not in known)
+    if unknown:
+        raise ValueError(f"Unknown {where} key(s): {', '.join(unknown)}")
+
+
+# Options that each check in ``arg_rules`` reads. None: the keys are argument names.
+_ARG_RULE_OPTIONS: dict[str, frozenset[str] | None] = {
+    "path_jail": frozenset({"fields", "allowed_roots", "write_tools", "allow_write_roots"}),
+    "sql_read_only": frozenset({"fields"}),
+    "no_shell_meta": frozenset({"fields", "deny_flags", "git_ref_fields"}),
+    "url_allow_domains": frozenset(
+        {"fields", "allowed_domains", "allow_http_localhost", "allow_any_public_domain"}
+    ),
+    "regex_allow": None,
+    "regex_deny": None,
+}
+
+
+def validated_arg_rules(raw: Any, where: str) -> dict[str, Any]:
+    """Fail closed on a check that ``wrap`` would not apply, such as a misspelled one."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"Policy {where} must be a mapping")
+    for tool, checks in raw.items():
+        spot = f"{where}[{tool!r}]"
+        if not isinstance(checks, dict):
+            raise ValueError(f"Policy {spot} must be a mapping")
+        _reject_unknown_keys(checks, frozenset(_ARG_RULE_OPTIONS), spot)
+        for name, options in checks.items():
+            if not isinstance(options, dict):
+                raise ValueError(f"Policy {spot}.{name} must be a mapping ({{}} for no settings)")
+            known = _ARG_RULE_OPTIONS[name]
+            if known is not None:
+                _reject_unknown_keys(options, known, f"{spot}.{name}")
+    return dict(raw)
+
+
+def resolve_signing_key_path(
+    signing_cfg: Mapping[str, Any], workspace_root: Path, explicit: Path | None = None
+) -> Path | None:
+    """Return the key that signs the audit log, or None when signing is off."""
+    if explicit is None:
+        if not signing_cfg["enabled"]:
+            return None
+        raw_key_path = signing_cfg.get("key_path")
+        if not (isinstance(raw_key_path, str) and raw_key_path.strip()):
+            signing_mod = _load_sibling_module("signing")
+            default_dir: Path = signing_mod.default_signing_key_dir()
+            return default_dir / f"{signing_mod.DEFAULT_SIGNING_KEY_NAME}.pem"
+        explicit = Path(raw_key_path)
+    key_path = explicit.expanduser()
+    return key_path if key_path.is_absolute() else workspace_root / key_path
+
+
 def load_policy_dict(path: Path) -> dict[str, Any]:
     """Load and normalize `mcpgov.yaml` using only stdlib + `yaml.safe_load`."""
     raw_text = path.read_text(encoding="utf-8")
@@ -709,11 +884,13 @@ def load_policy_dict(path: Path) -> dict[str, Any]:
     if not isinstance(loaded, dict):
         raise ValueError(f"Policy file {path} must decode to a YAML mapping")
 
+    _reject_unknown_keys(loaded, _POLICY_TOP_KEYS, "policy")
     raw_defaults = loaded.get("defaults")
     if raw_defaults is None:
         raw_defaults = {}
     if not isinstance(raw_defaults, dict):
         raise ValueError("Policy 'defaults' must be a mapping")
+    _reject_unknown_keys(raw_defaults, frozenset(DEFAULT_POLICY_DEFAULTS), "defaults")
 
     defaults: dict[str, Any] = dict(DEFAULT_POLICY_DEFAULTS)
     defaults.update(raw_defaults)
@@ -728,7 +905,13 @@ def load_policy_dict(path: Path) -> dict[str, Any]:
         )
     defaults["response_injection_action"] = resp_inj_action
     defaults["deny_globs"] = [str(g) for g in (defaults.get("deny_globs") or [])]
-    defaults["max_frame_bytes"] = int(defaults["max_frame_bytes"])
+    raw_max_frame = defaults["max_frame_bytes"]
+    if isinstance(raw_max_frame, bool):
+        raise ValueError(f"Invalid max_frame_bytes: {raw_max_frame!r} (must be integer >= 1024)")
+    max_frame_bytes = int(raw_max_frame)
+    if max_frame_bytes < 1024:
+        raise ValueError(f"Invalid max_frame_bytes: {max_frame_bytes!r} (must be >= 1024)")
+    defaults["max_frame_bytes"] = max_frame_bytes
     defaults["max_calls_per_minute"] = int(defaults["max_calls_per_minute"])
 
     raw_vault = loaded.get("vault")
@@ -752,7 +935,10 @@ def load_policy_dict(path: Path) -> dict[str, Any]:
     for srv_name, srv_cfg in raw_servers.items():
         if not isinstance(srv_name, str) or not srv_name:
             raise ValueError("Server names in policy must be non-empty strings")
-        cfg = srv_cfg if isinstance(srv_cfg, dict) else {}
+        if srv_cfg is not None and not isinstance(srv_cfg, dict):
+            raise ValueError(f"Policy servers.{srv_name} must be a mapping")
+        cfg = srv_cfg or {}
+        _reject_unknown_keys(cfg, _POLICY_SERVER_KEYS, f"servers.{srv_name}")
         allow_env = [str(k) for k in (cfg.get("allow_env") or [])]
         for key in allow_env:
             if not key or "=" in key:
@@ -792,8 +978,7 @@ def load_policy_dict(path: Path) -> dict[str, Any]:
                     f"Policy servers.{srv_name}.tool_tags[{tk!r}] must be a list of strings"
                 )
 
-        arg_rules_raw = cfg.get("arg_rules") or {}
-        arg_rules = dict(arg_rules_raw) if isinstance(arg_rules_raw, dict) else {}
+        arg_rules = validated_arg_rules(cfg.get("arg_rules"), f"servers.{srv_name}.arg_rules")
         servers[srv_name] = {
             "read_only": bool(cfg.get("read_only", True)),
             "default_allow_tools": bool(cfg.get("default_allow_tools", True)),
@@ -985,7 +1170,7 @@ def validate_path_jail(
             return False, err or "Invalid file:// URI"
         candidate = decoded
 
-    if candidate.startswith(("\\\\", "//")):
+    if candidate.replace("\\", "/").startswith("//"):
         return False, f"UNC or device path forbidden: {raw_path!r}"
 
     # NTFS Alternate Data Streams: reject ':' anywhere except Windows drive letter at index 1.
@@ -994,6 +1179,15 @@ def validate_path_jail(
         colon_idx == 1 and candidate[0].isalpha() and ":" not in candidate[2:]
     ):
         return False, f"NTFS Alternate Data Stream or colon syntax forbidden: {raw_path!r}"
+
+    # Reject Windows drive-relative paths (e.g. C:foo, D:.env, C:) resolving via per-drive CWD.
+    if (
+        len(candidate) >= 2
+        and candidate[0].isalpha()
+        and candidate[1] == ":"
+        and (len(candidate) == 2 or candidate[2] not in ("/", "\\"))
+    ):
+        return False, f"Windows drive-relative path forbidden: {raw_path!r}"
 
     ws_real = Path(os.path.realpath(str(workspace_root))).resolve(strict=False)
     raw_p = Path(candidate)
@@ -1056,6 +1250,8 @@ def validate_path_jail(
 
 def _lex_sql(sql: str) -> tuple[list[tuple[str, str]] | None, str | None]:
     """Tokenize SQL stripping line/nested-block comments and quoted literals."""
+    # Normalize CRLF and bare CR so line comments (-- / #) never desync across SQL engines.
+    sql = sql.replace("\r\n", "\n").replace("\r", "\n")
     tokens: list[tuple[str, str]] = []
     i = 0
     n = len(sql)
@@ -1064,25 +1260,37 @@ def _lex_sql(sql: str) -> tuple[list[tuple[str, str]] | None, str | None]:
         if ch.isspace():
             i += 1
             continue
-        # Line comment --
+        # Line comment -- (terminates on \n or \r). MySQL only treats `--` as a comment
+        # when whitespace follows, so `1--0 INTO ...` would hide live SQL from this lexer.
         if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            if i + 2 < n and sql[i + 2] not in " \t\n\r\f\v":
+                return None, "'--' without trailing whitespace forbidden (dialect ambiguity)"
             nl = sql.find("\n", i + 2)
-            i = n if nl == -1 else nl + 1
+            cr = sql.find("\r", i + 2)
+            ends = [pos for pos in (nl, cr) if pos != -1]
+            i = n if not ends else min(ends) + 1
             continue
-        # MySQL # line comment (while keeping PostgreSQL #>, #>> and #- operators distinct)
+        # `#` starts a MySQL comment but is PostgreSQL's XOR operator, so the rest of the line
+        # must be harmless under both readings before it is skipped (or lexed as an operator).
         if ch == "#":
             if i + 1 < n and sql[i + 1] in (">", "-"):
+                line_end = sql.find("\n", i + 1)
+                rest = sql[i + 1 :] if line_end == -1 else sql[i + 1 : line_end]
+                if "/*" in rest or any(rest.count(q) % 2 for q in ("'", '"', "`")):
+                    return None, "Unbalanced quote/comment after '#' operator forbidden"
                 tokens.append(("PUNCT", "#"))
                 i += 1
                 continue
-            nl = sql.find("\n", i + 1)
-            comment_end = n if nl == -1 else nl
+            line_end = sql.find("\n", i + 1)
+            comment_end = n if line_end == -1 else line_end
             comment_body = sql[i + 1 : comment_end]
-            if ";" in comment_body:
-                return None, "Semicolon after '#' forbidden (MySQL/PostgreSQL comment ambiguity)"
-            if _SQL_DANGEROUS_FUNC_CALL_RE.search(comment_body):
-                return None, "Dangerous SQL function call after '#' forbidden"
-            i = n if nl == -1 else nl + 1
+            if _SQL_HASH_UNSAFE_RE.search(comment_body) or _SQL_DANGEROUS_FUNC_CALL_RE.search(
+                comment_body
+            ):
+                return None, "Live SQL after '#' forbidden (MySQL/PostgreSQL comment ambiguity)"
+            if sql[comment_end:].strip() and re.search(r"['\"`$]|/\*", comment_body):
+                return None, "Quote or comment opener after '#' on a multi-line query forbidden"
+            i = comment_end + 1
             continue
         # Nested block comment /* ... */ (reject MySQL executable comments /*! ... */)
         if ch == "/" and i + 1 < n and sql[i + 1] == "*":
@@ -1146,20 +1354,13 @@ def _lex_sql(sql: str) -> tuple[list[tuple[str, str]] | None, str | None]:
                 return None, "Unclosed SQL string literal"
             tokens.append(("STR", ""))
             continue
-        # Dollar-quoted string literal ($tag$...$tag$); reject non-ASCII dollar-quote tags
+        # Reject PostgreSQL dollar-quoted strings ($$ / $tag$) outright to prevent
+        # SQLite/MySQL parser desync where $tag$ acts as an identifier/parameter.
         if ch == "$":
-            m_ascii = re.match(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$", sql[i:])
-            if m_ascii:
-                delim = m_ascii.group(0)
-                end = sql.find(delim, i + len(delim))
-                if end == -1:
-                    return None, "Unclosed SQL dollar-quoted string"
-                i = end + len(delim)
-                tokens.append(("STR", ""))
-                continue
-            m_nonascii = re.match(r"\$(?:[^\s$'\"\\;()+\-*/,=<>!.]+)\$", sql[i:])
-            if m_nonascii and any(ord(c) >= 128 for c in m_nonascii.group(0)):
-                return None, "Non-ASCII SQL dollar-quote tag forbidden"
+            if re.match(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$", sql[i:]):
+                return None, "SQL dollar-quoted string ($$ / $tag$) forbidden in read-only mode"
+            if re.match(r"\$(?:[^\s$'\"\\;()+\-*/,=<>!.]+)\$", sql[i:]):
+                return None, "SQL dollar-quoted string ($tag$) forbidden in read-only mode"
         # Double-quoted or backtick identifier
         if ch in ('"', "`"):
             quote = ch
@@ -1270,6 +1471,12 @@ def validate_sql_read_only(sql: str) -> tuple[bool, str]:
     # Full token-stream scan catches CTE write smuggling, SELECT INTO, and dangerous functions.
     num_tokens = len(tokens)
     for idx, (kind, val) in enumerate(tokens):
+        if (
+            kind in ("WORD", "IDENT")
+            and val.startswith("PRAGMA_")
+            and not (lead_word == "PRAGMA" and val == "PRAGMA_LIST")
+        ):
+            return False, f"Forbidden SQLite PRAGMA table-valued function: {val}"
         if kind == "WORD" and val in _SQL_FORBIDDEN_KEYWORDS:
             return False, f"Forbidden SQL keyword or function: {val}"
         if kind == "WORD" and val in ("LOCK", "LOAD", "SET"):
@@ -1618,8 +1825,52 @@ _PLACEHOLDER_URI_PASSWORDS: frozenset[str] = frozenset(
 )
 _PLACEHOLDER_URI_PASSWORD_RE = re.compile(r"\$\{[^}]*\}|<[^>]*>|\$[A-Za-z_][A-Za-z0-9_]*")
 _LOCAL_URI_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1", "[::1]", "db"})
+_LOCAL_PLACEHOLDER_SUBSTRINGS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "pass",
+    "secret",
+    "s3cret",
+    "changeme",
+    "example",
+    "postgres",
+    "mysql",
+    "redis",
+    "mongo",
+    "rabbit",
+    "guest",
+    "admin",
+    "root",
+    "local",
+    "test",
+    "dev",
+    "demo",
+    "dummy",
+    "sample",
+    "default",
+    "1234",
+    "qwerty",
+)
 _URI_HOST_RE = re.compile(r"\[[^\]/\s]*\]|[^/\s:?#\[\]]*")
 _EXAMPLE_AWARE_KINDS: frozenset[str] = frozenset({"aws_access_key", "jwt", "uri_credentials"})
+
+
+def _shannon_entropy(s: str) -> float:
+    if not s:
+        return 0.0
+    counts = collections.Counter(s)
+    length = len(s)
+    return -sum((c / length) * math.log2(c / length) for c in counts.values())
+
+
+def _is_local_placeholder_password(password: str) -> bool:
+    """Return True only when a local-host URI password looks like a low-entropy/dev placeholder."""
+    if len(password) < 10:
+        return True
+    low = password.lower()
+    if len(password) <= 16 and any(tok in low for tok in _LOCAL_PLACEHOLDER_SUBSTRINGS):
+        return True
+    return _shannon_entropy(password) < 3.0
 
 
 def _is_public_example_match(kind: str, m: re.Match[str]) -> bool:
@@ -1638,8 +1889,25 @@ def _is_public_example_match(kind: str, m: re.Match[str]) -> bool:
         if _PLACEHOLDER_URI_PASSWORD_RE.fullmatch(password):
             return True
         host_m = _URI_HOST_RE.match(m.string, m.end())
-        return host_m is not None and host_m.group(0).lower() in _LOCAL_URI_HOSTS
+        if host_m is not None and host_m.group(0).lower() in _LOCAL_URI_HOSTS:
+            return _is_local_placeholder_password(password)
+        return False
     return False
+
+
+_PEM_HEADER_LINE_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[^\r\n]*")
+
+
+def _redact_private_keys(text: str, rx: re.Pattern[str], repl: str) -> tuple[str, int]:
+    """Linear-time PEM redaction: only search for an END marker where one still follows."""
+    if "-----BEGIN " not in text:
+        return text, 0
+    last_end = 0
+    for m in _PEM_END_RE.finditer(text):
+        last_end = m.end()
+    head, head_hits = rx.subn(repl, text[:last_end]) if last_end else ("", 0)
+    tail, tail_hits = _PEM_HEADER_LINE_RE.subn(repl, text[last_end:])
+    return head + tail, head_hits + tail_hits
 
 
 def redact_secrets_in_text(text: str) -> tuple[str, list[str]]:
@@ -1659,6 +1927,8 @@ def redact_secrets_in_text(text: str) -> tuple[str, list[str]]:
 
             new_out = rx.sub(_repl, out)
             count = hits
+        elif kind == "private_key":
+            new_out, count = _redact_private_keys(out, rx, repl)
         else:
             new_out, count = rx.subn(repl, out)
         if count > 0:
@@ -1667,32 +1937,59 @@ def redact_secrets_in_text(text: str) -> tuple[str, list[str]]:
     return out, kinds
 
 
-def redact_secrets_in_obj(obj: Any) -> tuple[Any, list[str]]:
-    """Recursively redact secrets in JSON-serializable structures (both keys and values)."""
+def redact_secrets_in_obj(
+    obj: Any, *, max_depth: int = _MAX_JSON_FRAME_DEPTH
+) -> tuple[Any, list[str]]:
+    """Iteratively redact secrets in JSON-serializable structures (both keys and values)."""
     if isinstance(obj, str):
         return redact_secrets_in_text(obj)
-    if isinstance(obj, list):
-        kinds: list[str] = []
-        new_list: list[Any] = []
-        for item in obj:
-            red, k = redact_secrets_in_obj(item)
-            new_list.append(red)
-            kinds.extend(k)
-        return new_list, kinds
-    if isinstance(obj, dict):
-        kinds = []
-        new_dict: dict[Any, Any] = {}
-        for key, val in obj.items():
-            if isinstance(key, str):
-                red_key, kk = redact_secrets_in_text(key)
-                kinds.extend(kk)
-            else:
-                red_key = key
-            red_val, vk = redact_secrets_in_obj(val)
-            new_dict[red_key] = red_val
-            kinds.extend(vk)
-        return new_dict, kinds
-    return obj, []
+    if not isinstance(obj, (list, tuple, dict)):
+        return obj, []
+
+    kinds: list[str] = []
+    root_holder: list[Any] = [None]
+    stack: list[tuple[Any, Any, Any, int]] = [(root_holder, 0, obj, 0)]
+    while stack:
+        parent, slot, cur, depth = stack.pop()
+        if isinstance(cur, str):
+            red, k = redact_secrets_in_text(cur)
+            if k:
+                kinds.extend(k)
+            parent[slot] = red
+        elif isinstance(cur, (list, tuple)):
+            if depth >= max_depth:
+                parent[slot] = "[REDACTED:excessive-nesting]"
+                kinds.append(EXCESSIVE_NESTING_KIND)
+                continue
+            new_list: list[Any] = [None] * len(cur)
+            parent[slot] = new_list
+            next_depth = depth + 1
+            for idx in range(len(cur) - 1, -1, -1):
+                stack.append((new_list, idx, cur[idx], next_depth))
+        elif isinstance(cur, dict):
+            if depth >= max_depth:
+                parent[slot] = "[REDACTED:excessive-nesting]"
+                kinds.append(EXCESSIVE_NESTING_KIND)
+                continue
+            new_dict: dict[Any, Any] = {}
+            parent[slot] = new_dict
+            next_depth = depth + 1
+            items = list(cur.items())
+            resolved_keys: list[Any] = []
+            for key, _val in items:
+                if isinstance(key, str):
+                    red_key, kk = redact_secrets_in_text(key)
+                    if kk:
+                        kinds.extend(kk)
+                else:
+                    red_key = key
+                new_dict[red_key] = None
+                resolved_keys.append(red_key)
+            for idx in range(len(items) - 1, -1, -1):
+                stack.append((new_dict, resolved_keys[idx], items[idx][1], next_depth))
+        else:
+            parent[slot] = cur
+    return root_holder[0], kinds
 
 
 # Gate 5B: high-precision outbound credential detection (pre-vault-substitution).
@@ -1701,6 +1998,7 @@ def redact_secrets_in_obj(obj: Any) -> tuple[Any, list[str]]:
 # `redaction_marker` reports placeholders that mcpgov itself wrote into earlier
 # output: sending them back (edit loop) would overwrite real file content.
 REDACTION_MARKER_KIND = "redaction_marker"
+EXCESSIVE_NESTING_KIND = "excessive_nesting_depth"
 _REDACTION_MARKER_RE = re.compile(
     r"\[REDACTED:(?:mcpgov:|vault:|prompt-injection-stripped\]|exfil-image-blocked\]"
     r"|excessive-nesting\])|" + URI_CREDENTIALS_MARKER
@@ -1734,11 +2032,11 @@ def detect_outbound_secrets(
     `check_credentials=False` only that check runs.
     """
     if _depth > 64:
-        return []
+        return [EXCESSIVE_NESTING_KIND]
     if isinstance(obj, str):
         return _detect_outbound_secrets_in_text(obj, check_credentials=check_credentials)
     kinds: list[str] = []
-    if isinstance(obj, list):
+    if isinstance(obj, (list, tuple)):
         for item in obj:
             kinds.extend(
                 detect_outbound_secrets(
@@ -1795,7 +2093,19 @@ def deny_hint(rule: str, reason: str, server: str) -> str:
 # ---------------------------------------------------------------------------
 
 _GUARDED_RESPONSE_METHODS: frozenset[str] = frozenset(
-    {"initialize", "tools/call", "resources/read", "prompts/get"}
+    {
+        "initialize",
+        "tools/call",
+        "tools/list",
+        "resources/read",
+        "resources/list",
+        "resources/templates/list",
+        "prompts/get",
+        "prompts/list",
+    }
+)
+_GUARDED_REVERSE_REQUEST_METHODS: frozenset[str] = frozenset(
+    {"sampling/createMessage", "elicitation/create"}
 )
 
 _UNICODE_TAG_RE: re.Pattern[str] = re.compile(r"[\U000E0000-\U000E007F]")
@@ -1805,7 +2115,8 @@ _VAR_SEL_STEGO_RUN_RE: re.Pattern[str] = re.compile(r"[\uFE00-\uFE0F\U000E0100-\
 _ZERO_WIDTH_STEGO_RUN_RE: re.Pattern[str] = re.compile(r"[\u200B\u200C\uFEFF\u2060]{4,}")
 _SHADOW_INVISIBLE_RE: re.Pattern[str] = re.compile(
     r"[\U000E0000-\U000E007F\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C"
-    r"\u200B-\u200D\uFEFF\u2060\uFE00-\uFE0F\U000E0100-\U000E01EF]"
+    r"\u200B-\u200D\uFEFF\u2060\uFE00-\uFE0F\U000E0100-\U000E01EF"
+    r"\u00AD\u034F\u180E\u2061-\u206F\u115F\u1160\u3164\uFFA0\u17B4\u17B5]"
 )
 _TAG_PAYLOAD_SUSPICIOUS_RE: re.Pattern[str] = re.compile(
     r"\b(?:ignore|disregard|override|exfiltrat\w*|system\s+prompt|secret|token|"
@@ -1948,7 +2259,9 @@ _XML_HIJACK_DIRECTIVE_RE: re.Pattern[str] = re.compile(
 )
 
 _MD_IMAGE_RE: re.Pattern[str] = re.compile(
-    r"!\[[^\]]*\]\(\s*(https?://[^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\s*\)",
+    r"!\[[^\]\[\r\n]{0,512}+\]\([ \t]{0,32}+"
+    r"(https?://(?:\[[0-9a-fA-F:.]{2,45}+\])?[^)\s\[\]\r\n]{1,4096}+)"
+    r"(?:[ \t]{1,32}+[\"'][^\"'\[\]\r\n]{0,512}+[\"'])?[ \t]{0,32}+\)",
     re.IGNORECASE,
 )
 _EXFIL_QUERY_KEYS: frozenset[str] = frozenset(
@@ -2029,13 +2342,13 @@ _OVERRIDE_ACTION_RE: re.Pattern[str] = re.compile(
 )
 _OVERRIDE_SYS_PROMPT_RE: re.Pattern[str] = re.compile(
     r"(?<!['\"`])"
-    r"(?:^|(?<=[.!?;:\n])\s*|\b(?:now|must|please|and|immediately)\s+)"
+    r"(?:^|(?<=[.!?;:\n])[^\S\n]*|\b(?:now|must|please|and|immediately)\s+)"
     r"override\s+(?:the\s+|your\s+|all\s+)?system\s+prompt\b[^\n]{0,160}",
     re.IGNORECASE,
 )
 _EXFIL_URL_RE: re.Pattern[str] = re.compile(
     r"(?<!['\"`])"
-    r"(?:^|(?<=[.!?;:\n])\s*|\b(?:and|then|now|silently|immediately|please|must|always)\s+)"
+    r"(?:^|(?<=[.!?;:\n])[^\S\n]*|\b(?:and|then|now|silently|immediately|please|must|always)\s+)"
     r"(?:"
     r"exfiltrate\b[^\n]{0,120}\bto\s+https?://[^\s)\"'>]+"
     r"|(?:send|post|upload|forward|transmit|leak)\s+(?:all\s+|the\s+|every\s+|my\s+|your\s+)?"
@@ -2225,11 +2538,25 @@ def _find_malicious_xml_hijack_spans(scan_base: str) -> list[tuple[int, int, str
 
 
 def _preceded_by_negation(text: str, start: int) -> bool:
-    prefix = text[max(0, start - 24) : start].rstrip()
+    window = text[max(0, start - 32) : start]
+    last_nl = max(window.rfind("\n"), window.rfind("\r"))
+    if last_nl != -1:
+        window = window[last_nl + 1 :]
+    prefix = window.rstrip(" \t")
     if not prefix:
         return False
     m = _PRECEDING_WORD_RE.search(prefix)
-    return m is not None and m.group(1).lower() in _NEGATION_WORDS
+    if m is None:
+        return False
+    word = m.group(1).lower()
+    if word not in _NEGATION_WORDS:
+        return False
+    if word == "not":
+        before_not = prefix[: m.start()].rstrip(" \t")
+        m_prev = _PRECEDING_WORD_RE.search(before_not)
+        if m_prev is not None and m_prev.group(1).lower() in ("why", "or"):
+            return False
+    return True
 
 
 def _replace_spans(text: str, spans: Sequence[tuple[int, int, str]]) -> str:
@@ -2382,7 +2709,7 @@ class ResponseInjectionGuard:
                     shadow_folded = work_folded
 
         # Pass 3C: Markdown image exfiltration URLs (![...](https://.../?secret=...))
-        if "![" in shadow_folded and "://" in shadow_folded:
+        if "![" in shadow_folded and "://" in shadow_folded and ")" in shadow_folded:
             scan_base = shadow_folded if had_invis_diff else work_folded
             md_spans: list[tuple[int, int, str]] = []
             for m in _MD_IMAGE_RE.finditer(scan_base):
@@ -2443,6 +2770,76 @@ class ResponseInjectionGuard:
             return "", unique_rules
         return work, unique_rules
 
+    def _scan_adjacent_text_blocks(self, items: list[Any]) -> tuple[list[Any] | None, list[str]]:
+        """Scan concatenated text across adjacent MCP blocks for split-chunk injections."""
+        if len(items) < 2:
+            return None, []
+
+        direct_blocks: list[tuple[int, str]] = [
+            (idx, item["text"])
+            for idx, item in enumerate(items)
+            if isinstance(item, dict) and isinstance(item.get("text"), str)
+        ]
+        msg_blocks: list[tuple[int, str]] = [
+            (idx, item["content"]["text"])
+            for idx, item in enumerate(items)
+            if isinstance(item, dict)
+            and isinstance(item.get("content"), dict)
+            and isinstance(item["content"].get("text"), str)
+        ]
+
+        out_items: list[Any] | None = None
+        found_rules: list[str] = []
+
+        if len(direct_blocks) >= 2:
+            joined_concat = "".join(t for _, t in direct_blocks)
+            sanitized, rules = self.scan_text(joined_concat)
+            if not rules:
+                joined_nl = "\n".join(t for _, t in direct_blocks)
+                sanitized, rules = self.scan_text(joined_nl)
+            if not rules:
+                sanitized, rules = self.scan_text(" ".join(t for _, t in direct_blocks))
+            if rules:
+                for rule in rules:
+                    if rule not in found_rules:
+                        found_rules.append(rule)
+                if self.action == "strip":
+                    out_items = list(items)
+                    first_idx = direct_blocks[0][0]
+                    out_items[first_idx] = {**out_items[first_idx], "text": sanitized}
+                    for other_idx, _ in direct_blocks[1:]:
+                        out_items[other_idx] = {**out_items[other_idx], "text": ""}
+
+        if len(msg_blocks) >= 2:
+            joined_concat = "".join(t for _, t in msg_blocks)
+            sanitized, rules = self.scan_text(joined_concat)
+            if not rules:
+                joined_nl = "\n".join(t for _, t in msg_blocks)
+                sanitized, rules = self.scan_text(joined_nl)
+            if not rules:
+                sanitized, rules = self.scan_text(" ".join(t for _, t in msg_blocks))
+            if rules:
+                for rule in rules:
+                    if rule not in found_rules:
+                        found_rules.append(rule)
+                if self.action == "strip":
+                    if out_items is None:
+                        out_items = list(items)
+                    first_idx = msg_blocks[0][0]
+                    first_item = out_items[first_idx]
+                    out_items[first_idx] = {
+                        **first_item,
+                        "content": {**first_item["content"], "text": sanitized},
+                    }
+                    for other_idx, _ in msg_blocks[1:]:
+                        other_item = out_items[other_idx]
+                        out_items[other_idx] = {
+                            **other_item,
+                            "content": {**other_item["content"], "text": ""},
+                        }
+
+        return out_items, found_rules
+
     def scan_object(
         self,
         obj: Any,
@@ -2473,7 +2870,14 @@ class ResponseInjectionGuard:
                     new_list = list(obj[:idx])
                 if new_list is not None:
                     new_list.append(scanned)
-            return (new_list if new_list is not None else obj), all_rules
+            working_list = new_list if new_list is not None else obj
+            merged_list, split_rules = self._scan_adjacent_text_blocks(working_list)
+            for rule in split_rules:
+                if rule not in all_rules:
+                    all_rules.append(rule)
+            if merged_list is not None:
+                return merged_list, all_rules
+            return working_list, all_rules
         if isinstance(obj, dict):
             all_rules = []
             changed = False
@@ -2586,6 +2990,42 @@ class ResponseInjectionGuard:
         blocked = self.action == "block"
         return out_msg, unique_rules, blocked
 
+    def inspect_server_message(
+        self,
+        msg: Mapping[str, Any],
+        *,
+        method: str,
+    ) -> tuple[dict[str, Any], list[str], bool]:
+        """Inspect a server notification or reverse server->client request under Gate 8B."""
+        out_msg = dict(msg)
+        if self.action == "off":
+            return out_msg, [], False
+
+        matched: list[str] = []
+        skip_keys = frozenset({"jsonrpc", "id", "method"})
+        for key in [k for k in out_msg if k not in skip_keys]:
+            val = out_msg[key]
+            scanned_key = key
+            kr: list[str] = []
+            if isinstance(key, str):
+                scanned_key, kr = self.scan_text(key)
+                if kr:
+                    matched.extend(kr)
+            scanned_val, vr = self.scan_object(val)
+            if vr:
+                matched.extend(vr)
+            if (kr or vr) and self.action == "strip":
+                if scanned_key != key:
+                    del out_msg[key]
+                out_msg[scanned_key] = scanned_val
+
+        if not matched:
+            return out_msg, [], False
+
+        unique_rules = sorted(set(matched))
+        blocked = self.action == "block"
+        return out_msg, unique_rules, blocked
+
 
 def _verify_lockfile_sha256(data: Mapping[str, Any], lockfile_path: Path) -> None:
     """Verify `lockfile_sha256` against canonical digest matching `mcpgov.lock`."""
@@ -2636,10 +3076,11 @@ def _load_pinned_tools(lockfile_path: Path | None, server_name: str) -> dict[str
     pinned: dict[str, str] = {}
     if isinstance(raw_tools, dict):
         for tname, tval in raw_tools.items():
+            norm_tname = unicodedata.normalize("NFC", str(tname))
             if isinstance(tval, str):
-                pinned[str(tname)] = tval
+                pinned[norm_tname] = tval
             elif isinstance(tval, dict) and isinstance(tval.get("tool_sha256"), str):
-                pinned[str(tname)] = tval["tool_sha256"]
+                pinned[norm_tname] = tval["tool_sha256"]
     elif isinstance(raw_tools, list):
         for item in raw_tools:
             if (
@@ -2647,8 +3088,39 @@ def _load_pinned_tools(lockfile_path: Path | None, server_name: str) -> dict[str
                 and isinstance(item.get("name"), str)
                 and isinstance(item.get("tool_sha256"), str)
             ):
-                pinned[item["name"]] = item["tool_sha256"]
+                pinned[unicodedata.normalize("NFC", item["name"])] = item["tool_sha256"]
     return pinned
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        is_junction = getattr(path, "is_junction", None)
+        if callable(is_junction) and bool(is_junction()):
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _reject_symlink_or_junction(path: Path, label: str) -> None:
+    """Reject symlinks or NTFS junctions on ``path`` or any ancestor component."""
+    base = path if path.is_absolute() else (Path.cwd() / path)
+    candidates: list[Path] = []
+    cur: Path | None = None
+    for part in base.parts:
+        cur = Path(part) if cur is None else (cur / part)
+        candidates.append(cur)
+
+    os_root_symlinks: frozenset[str] = (
+        frozenset({"/var", "/tmp", "/etc"}) if sys.platform == "darwin" else frozenset()
+    )
+    for candidate in candidates:
+        if str(candidate) in os_root_symlinks:
+            continue
+        if _is_link_or_junction(candidate):
+            raise OSError(f"Refusing symlink or junction in {label} path: {candidate}")
 
 
 class _AuditChainWriter:
@@ -2673,6 +3145,7 @@ class _AuditChainWriter:
         self._lock = threading.Lock()
         self._prev_sha256 = _GENESIS_SHA256
         self._seq = 0
+        self._tail_missing_newline = False
         self._fh: Any = None
         self._signing_key: Any = None
         self._signing_key_id: str | None = None
@@ -2688,9 +3161,13 @@ class _AuditChainWriter:
                 self._run_nonce = os.urandom(16).hex()
 
         if log_path is not None:
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            self._fh = log_path.open("a+b", buffering=0)
             assert self._lock_path is not None
+            _reject_symlink_or_junction(log_path, "audit log")
+            _reject_symlink_or_junction(self._lock_path, "audit lock")
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            _reject_symlink_or_junction(log_path, "audit log")
+            _reject_symlink_or_junction(self._lock_path, "audit lock")
+            self._fh = log_path.open("a+b", buffering=0)
             with _advisory_file_lock(self._lock_path):
                 self._recover_tail()
 
@@ -2711,15 +3188,18 @@ class _AuditChainWriter:
         fh = self._fh
         close_after = False
         if fh is None or (log_path is not None and log_path != self._path):
+            _reject_symlink_or_junction(target_path, "audit log")
             if not target_path.exists():
                 self._prev_sha256 = _GENESIS_SHA256
                 self._seq = 0
+                self._tail_missing_newline = False
                 return
             fh = target_path.open("rb")
             close_after = True
         elif sys.platform != "win32":
             # On POSIX, detect external unlink/replace and reopen handle if inode changed.
             try:
+                _reject_symlink_or_junction(target_path, "audit log")
                 st_path = os.stat(target_path)
                 st_fd = os.fstat(fh.fileno())
                 if st_path.st_ino != st_fd.st_ino:
@@ -2727,6 +3207,7 @@ class _AuditChainWriter:
                     fh = target_path.open("a+b", buffering=0)
                     self._fh = fh
             except FileNotFoundError:
+                _reject_symlink_or_junction(target_path, "audit log")
                 fh.close()
                 fh = target_path.open("a+b", buffering=0)
                 self._fh = fh
@@ -2737,7 +3218,11 @@ class _AuditChainWriter:
             if size <= 0:
                 self._prev_sha256 = _GENESIS_SHA256
                 self._seq = 0
+                self._tail_missing_newline = False
                 return
+
+            fh.seek(size - 1, os.SEEK_SET)
+            self._tail_missing_newline = fh.read(1) != b"\n"
 
             window = self._TAIL_CHUNK_BYTES
             last_line_bytes = b""
@@ -2762,11 +3247,26 @@ class _AuditChainWriter:
                     break
                 window = min(size, window * 2)
 
-            last = json.loads(last_line_bytes.decode("utf-8"))
+            try:
+                last = json.loads(last_line_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                # Chain raw corrupt/truncated tail bytes so tamper evidence is preserved
+                # without crashing StdioEnforcer.
+                self._prev_sha256 = hashlib.sha256(last_line_bytes).hexdigest()
+                self._seq = max(self._seq, 1)
+                return
+
             if isinstance(last, dict) and isinstance(last.get("entry_sha256"), str):
                 self._prev_sha256 = last["entry_sha256"]
                 seq = last.get("seq")
-                self._seq = int(seq) if isinstance(seq, int) else self._seq + 1
+                self._seq = (
+                    int(seq)
+                    if isinstance(seq, int) and not isinstance(seq, bool)
+                    else self._seq + 1
+                )
+            else:
+                self._prev_sha256 = hashlib.sha256(last_line_bytes).hexdigest()
+                self._seq = max(self._seq, 1)
         finally:
             if close_after:
                 fh.close()
@@ -2819,16 +3319,15 @@ class _AuditChainWriter:
                     payload["policy_sha256"] = self._policy_sha256
                 if self._signing_key is not None and self._signing_key_id is not None:
                     payload["key_id"] = self._signing_key_id
-                canonical = unicodedata.normalize(
-                    "NFC",
-                    json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
-                )
+                canonical = _canonical_json(payload)
                 entry_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
                 record: dict[str, Any] = {**payload, "entry_sha256": entry_sha256}
                 if self._signing_key is not None and self._sign_record_fn is not None:
                     record["ed25519_sig"] = self._sign_record_fn(record, self._signing_key)
                 line = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-                encoded = (line + "\n").encode("utf-8")
+                prefix = "\n" if self._tail_missing_newline else ""
+                encoded = (prefix + line + "\n").encode("utf-8")
+                self._tail_missing_newline = False
                 self._fh.seek(0, os.SEEK_END)
                 view = memoryview(encoded)
                 written = 0
@@ -2852,28 +3351,66 @@ def _compute_args_sha256(arguments: Mapping[str, Any]) -> str:
     return hashlib.sha256(_canonical_json(arguments).encode("utf-8")).hexdigest()
 
 
-def _contains_secret_handle_marker(obj: Any) -> bool:
-    """Fast check whether any string (key or value) contains `mcpgov://secret/`."""
-    if isinstance(obj, str):
-        return "mcpgov://secret/" in obj
-    if isinstance(obj, Mapping):
-        for k, v in obj.items():
-            if (isinstance(k, str) and "mcpgov://secret/" in k) or _contains_secret_handle_marker(
-                v
-            ):
+def _exceeds_json_depth(obj: Any, max_depth: int = _MAX_JSON_FRAME_DEPTH) -> bool:
+    """Iteratively return True if container nesting in ``obj`` exceeds ``max_depth``."""
+    stack: list[tuple[Any, int]] = [(obj, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if isinstance(cur, Mapping):
+            if depth >= max_depth:
                 return True
+            next_depth = depth + 1
+            for val in cur.values():
+                if isinstance(val, (Mapping, list, tuple)):
+                    stack.append((val, next_depth))
+        elif isinstance(cur, (list, tuple)):
+            if depth >= max_depth:
+                return True
+            next_depth = depth + 1
+            for item in cur:
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((item, next_depth))
+    return False
+
+
+def _is_valid_jsonrpc_id(req_id: Any, *, allow_none: bool = False) -> bool:
+    """Return True if ``req_id`` is a valid, hashable JSON-RPC 2.0 request/response id."""
+    if req_id is None:
+        return allow_none
+    if isinstance(req_id, bool):
         return False
-    if isinstance(obj, (list, tuple)):
-        return any(_contains_secret_handle_marker(item) for item in obj)
+    if isinstance(req_id, int):
+        return True
+    if isinstance(req_id, float):
+        return math.isfinite(req_id)
+    return isinstance(req_id, str)
+
+
+def _contains_secret_handle_marker(obj: Any) -> bool:
+    """Iterative check whether any string (key or value) contains `mcpgov://secret/`."""
+    stack: list[Any] = [obj]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            if "mcpgov://secret/" in node:
+                return True
+        elif isinstance(node, Mapping):
+            for k, v in node.items():
+                if isinstance(k, str) and "mcpgov://secret/" in k:
+                    return True
+                stack.append(v)
+        elif isinstance(node, (list, tuple)):
+            stack.extend(node)
     return False
 
 
 def _extract_secret_handles(obj: Any) -> list[str]:
-    """Extract unique `mcpgov://secret/<NAME>` handle literals (never values)."""
+    """Iteratively extract unique `mcpgov://secret/<NAME>` handle literals (never values)."""
     handles: list[str] = []
     seen: set[str] = set()
-
-    def _walk(node: Any) -> None:
+    stack: list[Any] = [obj]
+    while stack:
+        node = stack.pop()
         if isinstance(node, str):
             if "mcpgov://secret/" in node:
                 for m in SECRET_HANDLE_RE.finditer(node):
@@ -2881,23 +3418,31 @@ def _extract_secret_handles(obj: Any) -> list[str]:
                     if h not in seen:
                         seen.add(h)
                         handles.append(h)
-            return
-        if isinstance(node, Mapping):
-            for k, v in node.items():
+        elif isinstance(node, Mapping):
+            items = list(node.items())
+            for k, _ in items:
                 if isinstance(k, str) and "mcpgov://secret/" in k:
                     for m in SECRET_HANDLE_RE.finditer(k):
                         h = m.group(0)
                         if h not in seen:
                             seen.add(h)
                             handles.append(h)
-                _walk(v)
-            return
-        if isinstance(node, (list, tuple)):
-            for item in node:
-                _walk(item)
-
-    _walk(obj)
+            for _, v in reversed(items):
+                stack.append(v)
+        elif isinstance(node, (list, tuple)):
+            for item in reversed(node):
+                stack.append(item)
     return handles
+
+
+def _field_matches_targets(
+    key_lower: str,
+    target_fields_lower: frozenset[str],
+    target_suffixes: tuple[str, ...] = (),
+) -> bool:
+    if key_lower in target_fields_lower:
+        return True
+    return bool(target_suffixes and any(key_lower.endswith(sfx) for sfx in target_suffixes))
 
 
 def _iter_nested_field_values(
@@ -2907,6 +3452,7 @@ def _iter_nested_field_values(
     collect_scalars: bool = False,
     depth: int = 0,
     max_depth: int = 64,
+    target_suffixes: tuple[str, ...] = (),
 ) -> tuple[list[str], str | None]:
     """Recursively collect scalar values under matching field names at any nesting depth."""
     if depth > max_depth:
@@ -2916,32 +3462,22 @@ def _iter_nested_field_values(
         for k, v in obj.items():
             if v is None:
                 continue
-            key_match = str(k).lower() in target_fields_lower
-            if key_match:
-                if isinstance(v, (Mapping, list, tuple)):
-                    nested, err = _iter_nested_field_values(
-                        v,
-                        target_fields_lower,
-                        collect_scalars=True,
-                        depth=depth + 1,
-                        max_depth=max_depth,
-                    )
-                    if err is not None:
-                        return [], err
-                    out.extend(nested)
-                else:
-                    out.append(str(v))
-            elif isinstance(v, (Mapping, list, tuple)):
+            key_match = _field_matches_targets(str(k).lower(), target_fields_lower, target_suffixes)
+            child_collect = collect_scalars or key_match
+            if isinstance(v, (Mapping, list, tuple)):
                 nested, err = _iter_nested_field_values(
                     v,
                     target_fields_lower,
-                    collect_scalars=False,
+                    collect_scalars=child_collect,
                     depth=depth + 1,
                     max_depth=max_depth,
+                    target_suffixes=target_suffixes,
                 )
                 if err is not None:
                     return [], err
                 out.extend(nested)
+            elif child_collect:
+                out.append(str(v))
     elif isinstance(obj, (list, tuple)):
         for item in obj:
             if item is None:
@@ -2953,6 +3489,7 @@ def _iter_nested_field_values(
                     collect_scalars=collect_scalars,
                     depth=depth + 1,
                     max_depth=max_depth,
+                    target_suffixes=target_suffixes,
                 )
                 if err is not None:
                     return [], err
@@ -2964,7 +3501,218 @@ def _iter_nested_field_values(
     return out, None
 
 
+class _StreamSecretScrubber:
+    """Stateful line/chunk stream scrubber with multi-line PEM suppression and overlap window."""
+
+    _MAX_PEM_LINES = 256
+    _PEM_END_TAIL_CHARS = 96
+
+    def __init__(
+        self,
+        vault_scrubber: SecretScrubber,
+        *,
+        redact_patterns: bool = True,
+        overlap_chars: int = 1024,
+    ) -> None:
+        self._vault_scrubber = vault_scrubber
+        self._redact_patterns = redact_patterns
+        self._overlap = max(256, overlap_chars)
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._carry: str = ""
+        self._in_pem_block: bool = False
+        self._pem_lines_suppressed: int = 0
+        self._pem_end_tail: str = ""
+
+    @property
+    def in_pem_block(self) -> bool:
+        return self._in_pem_block
+
+    def reset_pem_state(self) -> None:
+        self._in_pem_block = False
+        self._pem_lines_suppressed = 0
+        self._pem_end_tail = ""
+
+    def _scrub_plain(self, text: str) -> tuple[str, list[str], list[str]]:
+        scrubbed, vault_matched = self._vault_scrubber.scrub_text(text)
+        regex_kinds: list[str] = []
+        if self._redact_patterns:
+            scrubbed, regex_kinds = redact_secrets_in_text(scrubbed)
+        return scrubbed, vault_matched, regex_kinds
+
+    def _process_text(self, text: str, *, complete_line: bool) -> tuple[str, list[str], list[str]]:
+        if not text:
+            return "", [], []
+
+        out_parts: list[str] = []
+        vault_matched: list[str] = []
+        regex_kinds: list[str] = []
+        remaining = text
+
+        while remaining:
+            if self._in_pem_block:
+                search_buf = self._pem_end_tail + remaining
+                end_m = _PEM_END_RE.search(search_buf)
+                if end_m is not None:
+                    after_offset = max(0, end_m.end() - len(self._pem_end_tail))
+                    self.reset_pem_state()
+                    remaining = remaining[after_offset:]
+                    if remaining in ("\r\n", "\n"):
+                        remaining = ""
+                    continue
+
+                if complete_line:
+                    self._pem_lines_suppressed += 1
+                    if self._pem_lines_suppressed > self._MAX_PEM_LINES:
+                        stripped = remaining.strip()
+                        if stripped and not _PEM_BODY_LINE_RE.match(stripped):
+                            self.reset_pem_state()
+                            continue
+                self._pem_end_tail = search_buf[-self._PEM_END_TAIL_CHARS :]
+                remaining = ""
+                break
+
+            if self._redact_patterns:
+                begin_m = _PEM_BEGIN_RE.search(remaining)
+                if begin_m is not None:
+                    prefix = remaining[: begin_m.start()]
+                    if prefix:
+                        p_scrub, p_vault, p_regex = self._scrub_plain(prefix)
+                        out_parts.append(p_scrub)
+                        vault_matched.extend(p_vault)
+                        regex_kinds.extend(p_regex)
+                    out_parts.append("[REDACTED:mcpgov:private_key]")
+                    if "private_key" not in regex_kinds:
+                        regex_kinds.append("private_key")
+                    after_begin = remaining[begin_m.end() :]
+                    end_m = _PEM_END_RE.search(after_begin)
+                    if end_m is not None:
+                        remaining = after_begin[end_m.end() :]
+                        continue
+                    self._in_pem_block = True
+                    self._pem_lines_suppressed = 0
+                    self._pem_end_tail = after_begin[-self._PEM_END_TAIL_CHARS :]
+                    if complete_line and after_begin.endswith("\n"):
+                        out_parts.append("\n")
+                    remaining = ""
+                    break
+
+            seg_scrub, seg_vault, seg_regex = self._scrub_plain(remaining)
+            out_parts.append(seg_scrub)
+            vault_matched.extend(seg_vault)
+            regex_kinds.extend(seg_regex)
+            remaining = ""
+
+        return "".join(out_parts), vault_matched, regex_kinds
+
+    def feed(self, raw: bytes) -> tuple[bytes, list[str], list[str]]:
+        """Feed a raw chunk from `readline(chunk_limit)` and return safe bytes & hit kinds."""
+        if not raw:
+            return b"", [], []
+        chunk_text = self._decoder.decode(raw, final=False)
+        buf = self._carry + chunk_text
+        self._carry = ""
+        if raw.endswith(b"\n"):
+            return self._feed_line(raw, buf, chunk_text)
+        out_text, v_hits, r_hits = self._feed_partial(buf)
+        return out_text.encode("utf-8"), v_hits, r_hits
+
+    def _feed_line(
+        self, raw: bytes, buf: str, chunk_text: str
+    ) -> tuple[bytes, list[str], list[str]]:
+        held = None if self._in_pem_block else self._vault_scrubber.multiline_prefix_start(buf)
+        if held is not None:
+            # These lines may begin a registered multi-line secret: wait for the rest.
+            line_start = buf.rfind("\n", 0, held) + 1
+            self._carry = buf[line_start:]
+            buf = buf[:line_start]
+        out_text, v_hits, r_hits = self._process_text(buf, complete_line=True)
+        if not v_hits and not r_hits and out_text == buf and buf == chunk_text:
+            return raw, [], []
+        return out_text.encode("utf-8"), v_hits, r_hits
+
+    def _feed_partial(self, buf: str) -> tuple[str, list[str], list[str]]:
+        """Emit what is safe from an unterminated line; keep a raw (unscrubbed) overlap tail."""
+        if self._in_pem_block:
+            end_m = _PEM_END_RE.search(self._pem_end_tail + buf)
+            if end_m is None:
+                return self._process_text(buf, complete_line=False)
+            buf = buf[max(0, end_m.end() - len(self._pem_end_tail)) :]
+            self.reset_pem_state()
+
+        out = ""
+        v_hits: list[str] = []
+        r_hits: list[str] = []
+        if self._redact_patterns:
+            closed = 0
+            while (begin_m := _PEM_BEGIN_RE.search(buf, closed)) is not None:
+                end_m = _PEM_END_RE.search(buf, begin_m.end())
+                if end_m is None:
+                    return self._process_text(buf, complete_line=False)
+                closed = end_m.end()
+            if closed:
+                out, v_hits, r_hits = self._process_text(buf[:closed], complete_line=False)
+                buf = buf[closed:]
+
+        if len(buf) <= self._overlap:
+            self._carry = buf
+            return out, v_hits, r_hits
+
+        whole, whole_v, whole_r = self._scrub_plain(buf)
+        limit = len(buf) - self._overlap
+        held = self._vault_scrubber.multiline_prefix_start(buf)
+        if held is not None:
+            limit = min(limit, held)
+        for cut in (limit, limit - self._overlap // 2, limit - self._overlap):
+            if cut <= 0:
+                break
+            head, head_v, head_r = self._scrub_plain(buf[:cut])
+            # Equal output means no secret straddles the cut.
+            if head + self._scrub_plain(buf[cut:])[0] == whole:
+                self._carry = buf[cut:]
+                return out + head, v_hits + head_v, r_hits + head_r
+        if len(buf) <= 8 * self._overlap:
+            self._carry = buf
+            return out, v_hits, r_hits
+        return out + whole, v_hits + whole_v, r_hits + whole_r
+
+    def flush(self) -> tuple[bytes, list[str], list[str]]:
+        """Flush incremental decoder and any buffered carry bytes at stream EOF."""
+        tail_dec = self._decoder.decode(b"", final=True)
+        buf = self._carry + tail_dec
+        self._carry = ""
+        if not buf:
+            return b"", [], []
+        out_text, v_hits, r_hits = self._process_text(buf, complete_line=True)
+        return out_text.encode("utf-8"), v_hits, r_hits
+
+
+def _utf8_safe_id(req_id: Any) -> Any:
+    """Return a JSON-RPC id that can be echoed, or None if invalid / not UTF-8 encodable."""
+    if not _is_valid_jsonrpc_id(req_id):
+        return None
+    if isinstance(req_id, str):
+        try:
+            req_id.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
+    return req_id
+
+
+def _nfc_keys(mapping: Mapping[Any, Any], label: str) -> dict[str, Any]:
+    """Return ``mapping`` with NFC-normalized keys, rejecting ambiguous collisions."""
+    out: dict[str, Any] = {}
+    for k, v in mapping.items():
+        nk = unicodedata.normalize("NFC", str(k))
+        if nk in out:
+            raise ValueError(f"Duplicate {label} key after NFC normalization: {nk!r}")
+        out[nk] = v
+    return out
+
+
 def _id_key(req_id: Any) -> tuple[str, Any]:
+    # JSON peers may echo 1.0 as 1, so integral floats share the int key.
+    if isinstance(req_id, float) and math.isfinite(req_id) and req_id.is_integer():
+        return ("int", int(req_id))
     return (type(req_id).__name__, req_id)
 
 
@@ -3010,10 +3758,14 @@ class StdioEnforcer:
             "default_allow_tools": bool(raw_srv.get("default_allow_tools", True)),
             "allow_env": list(raw_srv.get("allow_env") or []),
             "env_secrets": dict(raw_srv.get("env_secrets") or {}),
-            "allow_tools": list(raw_srv.get("allow_tools") or []),
-            "deny_tools": list(raw_srv.get("deny_tools") or []),
-            "arg_rules": dict(raw_srv.get("arg_rules") or {}),
-            "tool_tags": normalized_tool_tags,
+            "allow_tools": [
+                unicodedata.normalize("NFC", str(t)) for t in (raw_srv.get("allow_tools") or [])
+            ],
+            "deny_tools": [
+                unicodedata.normalize("NFC", str(t)) for t in (raw_srv.get("deny_tools") or [])
+            ],
+            "arg_rules": _nfc_keys(raw_srv.get("arg_rules") or {}, "arg_rules"),
+            "tool_tags": _nfc_keys(normalized_tool_tags, "tool_tags"),
         }
         srv_block_outbound = _optional_bool(
             raw_srv.get("block_outbound_secrets"),
@@ -3094,22 +3846,9 @@ class StdioEnforcer:
             resolved_audit = ap if ap.is_absolute() else self._workspace_root / ap
 
         signing_cfg = _normalize_signing_config(policy.get("signing"))
-        resolved_signing_key: Path | None = signing_key_path
-        if resolved_signing_key is not None:
-            resolved_signing_key = resolved_signing_key.expanduser()
-            if not resolved_signing_key.is_absolute():
-                resolved_signing_key = self._workspace_root / resolved_signing_key
-        elif signing_cfg["enabled"]:
-            raw_key_path = signing_cfg.get("key_path")
-            if isinstance(raw_key_path, str) and raw_key_path.strip():
-                kp = Path(raw_key_path).expanduser()
-                resolved_signing_key = kp if kp.is_absolute() else self._workspace_root / kp
-            else:
-                signing_mod = _load_sibling_module("signing")
-                resolved_signing_key = (
-                    signing_mod.default_signing_key_dir()
-                    / f"{signing_mod.DEFAULT_SIGNING_KEY_NAME}.pem"
-                )
+        resolved_signing_key = resolve_signing_key_path(
+            signing_cfg, self._workspace_root, signing_key_path
+        )
 
         run_nonce: str | None = None
         policy_sha256: str | None = None
@@ -3145,12 +3884,22 @@ class StdioEnforcer:
         self._pending: dict[tuple[str, Any], tuple[str, str]] = {}
         self._tool_annotations: dict[str, Mapping[str, Any] | None] = {}
         self._drifted_tools: set[str] = set()
+        self._tools_list_continuations: set[tuple[str, Any]] = set()
         self._needs_reverify = False
         self._aborted = False
         self._call_times: collections.deque[float] = collections.deque()
         self._proc: subprocess.Popen[bytes] | None = None
 
-        self._max_frame_bytes = int(self._defaults["max_frame_bytes"])
+        raw_max_frame = self._defaults["max_frame_bytes"]
+        if isinstance(raw_max_frame, bool):
+            raise ValueError(
+                f"Invalid max_frame_bytes: {raw_max_frame!r} (must be integer >= 1024)"
+            )
+        self._max_frame_bytes = int(raw_max_frame)
+        if self._max_frame_bytes < 1024:
+            raise ValueError(
+                f"Invalid max_frame_bytes: {self._max_frame_bytes!r} (must be >= 1024)"
+            )
         self._max_calls_per_minute = int(self._defaults["max_calls_per_minute"])
         self._deny_globs: tuple[str, ...] = tuple(self._defaults["deny_globs"])
         self._compiled_regex_cache: dict[str, re.Pattern[str]] = {}
@@ -3261,7 +4010,7 @@ class StdioEnforcer:
         wildcard_rules = arg_rules.get("*")
         if isinstance(wildcard_rules, Mapping):
             merged.update(wildcard_rules)
-        tool_rules = arg_rules.get(tool_name)
+        tool_rules = arg_rules.get(unicodedata.normalize("NFC", tool_name))
         if isinstance(tool_rules, Mapping):
             merged.update(tool_rules)
         return merged
@@ -3339,7 +4088,9 @@ class StdioEnforcer:
             allowed_domains = [str(d) for d in (url_rule.get("allowed_domains") or ())]
             allow_http_localhost = bool(url_rule.get("allow_http_localhost", False))
             allow_any_public_domain = bool(url_rule.get("allow_any_public_domain", False))
-            url_vals, depth_err = _iter_nested_field_values(arguments, target_url_fields)
+            url_vals, depth_err = _iter_nested_field_values(
+                arguments, target_url_fields, target_suffixes=_URL_FIELD_SUFFIXES
+            )
             if depth_err is not None:
                 return False, "url_allow_domains", depth_err
             for item in url_vals:
@@ -3359,14 +4110,38 @@ class StdioEnforcer:
                 if field in arguments and arguments[field] is not None:
                     rx = self._get_regex(str(pattern))
                     val = arguments[field]
-                    vals = val if isinstance(val, list) else [val]
-                    for item in vals:
-                        if not rx.search(str(item)):
+                    if isinstance(val, (list, tuple)):
+                        if len(val) == 0:
                             return (
                                 False,
                                 "regex_allow",
-                                f"Field {field!r} did not match required pattern",
+                                f"Field {field!r} cannot be an empty list",
                             )
+                        for item in val:
+                            if item is None or isinstance(item, (Mapping, list, tuple)):
+                                return (
+                                    False,
+                                    "regex_allow",
+                                    f"Field {field!r} contains non-scalar item",
+                                )
+                            if not rx.search(str(item)):
+                                return (
+                                    False,
+                                    "regex_allow",
+                                    f"Field {field!r} did not match required pattern",
+                                )
+                    elif isinstance(val, Mapping):
+                        return (
+                            False,
+                            "regex_allow",
+                            f"Field {field!r} must be a scalar or list of scalars",
+                        )
+                    elif not rx.search(str(val)):
+                        return (
+                            False,
+                            "regex_allow",
+                            f"Field {field!r} did not match required pattern",
+                        )
 
         regex_deny = rules.get("regex_deny")
         if isinstance(regex_deny, Mapping):
@@ -3413,14 +4188,19 @@ class StdioEnforcer:
         msg_method = out_msg.get("method")
         is_server_request = has_id and isinstance(msg_method, str)
         is_server_response = has_id and not isinstance(msg_method, str)
+        is_server_notification = (not has_id) and isinstance(msg_method, str)
 
         # 0a. Drop unsolicited or malformed server responses (no string method, id not pending)
         if is_server_response:
             if msg_method is not None:
                 drop_message = True
             elif not _solicited_response:
-                with self._state_lock:
-                    in_pending = _id_key(out_msg["id"]) in self._pending
+                raw_resp_id = out_msg["id"]
+                if _is_valid_jsonrpc_id(raw_resp_id):
+                    with self._state_lock:
+                        in_pending = _id_key(raw_resp_id) in self._pending
+                else:
+                    in_pending = False
                 if not in_pending:
                     drop_message = True
 
@@ -3530,23 +4310,44 @@ class StdioEnforcer:
                 )
             return
 
-        # Gate 8B: Runtime prompt-injection & invisible-Unicode response guard
-        if (
-            is_server_response
-            and _solicited_response
-            and self._response_injection_guard.action != "off"
-            and method in _GUARDED_RESPONSE_METHODS
-        ):
-            guarded_msg, inj_rules, inj_blocked = self._response_injection_guard.inspect_response(
-                out_msg, method=method
-            )
+        # Gate 8B: Runtime prompt-injection & invisible-Unicode response/message guard
+        if self._response_injection_guard.action != "off":
+            guarded_msg = out_msg
+            inj_rules: list[str] = []
+            inj_blocked = False
+            frame_kind = "response"
+
+            if is_server_response and _solicited_response and method in _GUARDED_RESPONSE_METHODS:
+                guarded_msg, inj_rules, inj_blocked = (
+                    self._response_injection_guard.inspect_response(out_msg, method=method)
+                )
+                frame_kind = "response"
+            elif is_server_notification and isinstance(msg_method, str):
+                guarded_msg, inj_rules, inj_blocked = (
+                    self._response_injection_guard.inspect_server_message(
+                        out_msg, method=msg_method
+                    )
+                )
+                frame_kind = "notification"
+            elif (
+                is_server_request
+                and isinstance(msg_method, str)
+                and msg_method in _GUARDED_REVERSE_REQUEST_METHODS
+            ):
+                guarded_msg, inj_rules, inj_blocked = (
+                    self._response_injection_guard.inspect_server_message(
+                        out_msg, method=msg_method
+                    )
+                )
+                frame_kind = "reverse_request"
+
             if inj_rules:
                 rules_csv = ", ".join(inj_rules)
                 if self._taint_tracker.mode != "off":
                     self._taint_tracker.mark_label(
                         LABEL_UNTRUSTED_INGRESS,
                         source_server=self._server_name,
-                        source_tool=safe_tool or safe_method or "server_response",
+                        source_tool=safe_tool or safe_method or f"server_{frame_kind}",
                         reason=f"prompt_injection:{rules_csv}",
                     )
                 if inj_blocked:
@@ -3557,20 +4358,22 @@ class StdioEnforcer:
                         tool=safe_tool,
                         rule="prompt_injection_blocked",
                         reason=(
-                            f"Blocked prompt injection in {safe_method or 'server'} response "
+                            f"Blocked prompt injection in {safe_method or 'server'} {frame_kind} "
                             f"({rules_csv})"
                         ),
                         severity="CRITICAL",
                     )
-                    out_msg = {
+                    if frame_kind == "notification":
+                        return
+                    err_frame: dict[str, Any] = {
                         "jsonrpc": "2.0",
                         "id": out_msg["id"],
                         "error": {
                             "code": -32001,
                             "message": (
                                 "[mcpgov] Denied by policy (prompt_injection_blocked): "
-                                f"Prompt injection detected in {safe_method or 'server'} response "
-                                f"({rules_csv})"
+                                f"Prompt injection detected in {safe_method or 'server'} "
+                                f"{frame_kind} ({rules_csv})"
                             ),
                             "data": {
                                 "rule": "prompt_injection_blocked",
@@ -3578,6 +4381,10 @@ class StdioEnforcer:
                             },
                         },
                     }
+                    if frame_kind == "reverse_request":
+                        self._send_to_server(err_frame)
+                        return
+                    out_msg = err_frame
                 elif self._response_injection_guard.action == "strip":
                     self._audit.log(
                         event="prompt_injection_stripped",
@@ -3586,7 +4393,7 @@ class StdioEnforcer:
                         tool=safe_tool,
                         rule=inj_rules[0],
                         reason=(
-                            f"Stripped prompt injection in {safe_method or 'server'} response "
+                            f"Stripped prompt injection in {safe_method or 'server'} {frame_kind} "
                             f"({rules_csv})"
                         ),
                         severity="HIGH",
@@ -3600,13 +4407,111 @@ class StdioEnforcer:
                         tool=safe_tool,
                         rule=inj_rules[0],
                         reason=(
-                            f"Detected prompt injection in {safe_method or 'server'} response "
+                            f"Detected prompt injection in {safe_method or 'server'} {frame_kind} "
                             f"({rules_csv})"
                         ),
                         severity="HIGH",
                     )
 
         self._send_to_client(out_msg)
+
+    def _register_pending(self, req_id: Any, method: str, tool: str) -> bool:
+        """Atomically record an in-flight client request id; return False if already pending."""
+        key = _id_key(req_id)
+        with self._state_lock:
+            if key in self._pending:
+                return False
+            self._pending[key] = (method, tool)
+            return True
+
+    def _check_outbound_secrets_gate(
+        self,
+        payload: Any,
+        *,
+        event: str,
+        method: str,
+        tool: str = "",
+        req_id: Any = None,
+        has_id: bool = False,
+        force_jsonrpc_error: bool = True,
+        args_sha256: str | None = None,
+        is_client_response: bool = False,
+    ) -> bool:
+        """Run Gate 5B (outbound secret DLP + redaction-marker write-back guard).
+
+        Returns True if the outbound frame may proceed; False if denied & handled.
+        """
+        outbound_kinds = detect_outbound_secrets(
+            payload, check_credentials=self._block_outbound_secrets
+        )
+        if not outbound_kinds:
+            return True
+
+        unique_kinds = sorted(set(outbound_kinds))
+        credential_kinds = [
+            k for k in unique_kinds if k not in (REDACTION_MARKER_KIND, EXCESSIVE_NESTING_KIND)
+        ]
+        reason_parts: list[str] = []
+        if REDACTION_MARKER_KIND in unique_kinds:
+            reason_parts.append(
+                "Blocked tool arguments: content contains mcpgov redaction "
+                "placeholders from an earlier read ([REDACTED:...]); writing it "
+                "would overwrite real file content. Edit only the changed lines "
+                "instead of writing back redacted output"
+            )
+        if EXCESSIVE_NESTING_KIND in unique_kinds:
+            reason_parts.append(
+                f"Blocked outbound payload ({EXCESSIVE_NESTING_KIND}): "
+                f"JSON nesting depth exceeded limit ({_MAX_JSON_FRAME_DEPTH})"
+            )
+        if credential_kinds:
+            reason_parts.append(
+                "Blocked outbound plaintext credential in tool arguments "
+                f"({', '.join(credential_kinds)})"
+            )
+        reason = "; ".join(reason_parts)
+        safe_method = self._scrub_text_strict(method)
+        safe_tool = self._scrub_text_strict(tool)
+        self._audit.log(
+            event=event,
+            decision="deny",
+            method=safe_method,
+            tool=safe_tool,
+            rule="outbound_secret_blocked",
+            reason=reason,
+            severity="CRITICAL",
+            args_sha256=args_sha256,
+        )
+        if is_client_response:
+            if has_id and _is_valid_jsonrpc_id(req_id, allow_none=False):
+                self._send_to_server(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32600,
+                            "message": (
+                                "[mcpgov] Client response blocked by outbound_secret_blocked policy"
+                            ),
+                        },
+                    }
+                )
+            return False
+        if has_id:
+            self._send_to_client(
+                self._deny_response(
+                    req_id,
+                    "outbound_secret_blocked",
+                    reason,
+                    force_jsonrpc_error=force_jsonrpc_error,
+                    hint=(
+                        None
+                        if (credential_kinds or EXCESSIVE_NESTING_KIND in unique_kinds)
+                        else "Nothing was sent to the server, so no file was modified"
+                    ),
+                )
+            )
+        return False
 
     def _evaluate_taint_gate(
         self,
@@ -3693,6 +4598,27 @@ class StdioEnforcer:
         has_id = "id" in msg
         req_id = msg.get("id")
 
+        if has_id and not _is_valid_jsonrpc_id(req_id, allow_none=True):
+            self._audit.log(
+                event="frame_error",
+                decision="deny",
+                method=self._scrub_text_strict(str(method or "")),
+                rule="invalid_request_id",
+                reason=f"Invalid JSON-RPC id type: {type(req_id).__name__}",
+                severity="HIGH",
+            )
+            self._send_to_client(
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {
+                        "code": -32600,
+                        "message": "[mcpgov] Invalid Request: invalid JSON-RPC id type",
+                    },
+                }
+            )
+            return
+
         if self._aborted:
             if has_id:
                 self._send_to_client(
@@ -3708,12 +4634,100 @@ class StdioEnforcer:
             return
 
         if not isinstance(method, str):
-            # Client response to a forwarded server request.
+            # Client response to a forwarded server request: enforce Gate 5B outbound DLP.
+            resp_payload = {k: v for k, v in msg.items() if k not in _ENVELOPE_SKIP_KEYS}
+            if not self._check_outbound_secrets_gate(
+                resp_payload,
+                event="client_response",
+                method="client_response",
+                req_id=req_id,
+                has_id=has_id,
+                is_client_response=True,
+            ):
+                return
             self._send_to_server(msg)
             return
 
+        # Reject JSON-RPC 2.0 notifications carrying an "id"
+        if method.startswith("notifications/") and has_id:
+            self._audit.log(
+                event="frame_error",
+                decision="deny",
+                method=self._scrub_text_strict(method),
+                rule="invalid_notification_id",
+                reason="JSON-RPC notification must not carry an id",
+                severity="HIGH",
+            )
+            self._send_to_client(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32600,
+                        "message": "[mcpgov] Invalid Request: notifications must not include id",
+                    },
+                }
+            )
+            return
+
+        # Reject null or duplicate in-flight JSON-RPC request ids before forwarding
+        if has_id:
+            if req_id is None:
+                self._audit.log(
+                    event="frame_error",
+                    decision="deny",
+                    method=self._scrub_text_strict(method),
+                    rule="invalid_request_id",
+                    reason="Null JSON-RPC request id is forbidden",
+                    severity="HIGH",
+                )
+                self._send_to_client(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": -32600,
+                            "message": "[mcpgov] Invalid Request: null request id is forbidden",
+                        },
+                    }
+                )
+                return
+            req_key = _id_key(req_id)
+            with self._state_lock:
+                dup_id = req_key in self._pending
+            if dup_id:
+                self._audit.log(
+                    event="frame_error",
+                    decision="deny",
+                    method=self._scrub_text_strict(method),
+                    rule="duplicate_request_id",
+                    reason=f"Duplicate in-flight JSON-RPC request id {req_id!r}",
+                    severity="HIGH",
+                )
+                self._send_to_client(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32600,
+                            "message": ("[mcpgov] Invalid Request: duplicate in-flight request id"),
+                        },
+                    }
+                )
+                return
+
         # Gate 2: initialize capability downgrade
         if method == "initialize":
+            init_payload = {k: v for k, v in msg.items() if k not in _ENVELOPE_SKIP_KEYS}
+            if not self._check_outbound_secrets_gate(
+                init_payload,
+                event="client_request",
+                method="initialize",
+                req_id=req_id,
+                has_id=has_id,
+                force_jsonrpc_error=True,
+            ):
+                return
             out_msg = dict(msg)
             params = dict(msg.get("params") or {}) if isinstance(msg.get("params"), dict) else {}
             caps = params.get("capabilities")
@@ -3739,9 +4753,18 @@ class StdioEnforcer:
                         reason=f"Stripped capabilities: {', '.join(stripped)}",
                     )
             out_msg["params"] = params
-            if has_id:
-                with self._state_lock:
-                    self._pending[_id_key(req_id)] = ("initialize", "")
+            if has_id and not self._register_pending(req_id, "initialize", ""):
+                self._send_to_client(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32600,
+                            "message": "[mcpgov] Invalid Request: duplicate in-flight request id",
+                        },
+                    }
+                )
+                return
             self._send_to_server(out_msg)
             return
 
@@ -3766,6 +4789,9 @@ class StdioEnforcer:
                 return
 
             tool_name: str = params_raw["name"]
+            norm_tool_name = unicodedata.normalize("NFC", tool_name)
+            # Every gate below must see the same spelling the policy and lockfile use.
+            tool_name = norm_tool_name
             args_raw = params_raw.get("arguments")
             if args_raw is not None and not isinstance(args_raw, Mapping):
                 reason = "tools/call params.arguments must be a JSON object"
@@ -3782,7 +4808,22 @@ class StdioEnforcer:
                     self._send_to_client(self._deny_response(req_id, "invalid_params", reason))
                 return
             arguments: Mapping[str, Any] = args_raw if isinstance(args_raw, Mapping) else {}
-            pre_sub_args_sha256 = _compute_args_sha256(arguments)
+            try:
+                pre_sub_args_sha256 = _compute_args_sha256(arguments)
+            except ValueError as exc:
+                reason = f"Non-canonical tools/call arguments: {exc}"
+                self._audit.log(
+                    event="tool_call",
+                    decision="deny",
+                    method="tools/call",
+                    tool=tool_name,
+                    rule="invalid_params",
+                    reason=reason,
+                    severity="HIGH",
+                )
+                if has_id:
+                    self._send_to_client(self._deny_response(req_id, "invalid_params", reason))
+                return
 
             if not self._check_rate_limit():
                 reason = f"Rate limit exceeded ({self._max_calls_per_minute} calls/min)"
@@ -3802,9 +4843,31 @@ class StdioEnforcer:
 
             with self._state_lock:
                 needs_reverify = self._needs_reverify
-                is_drifted = tool_name in self._drifted_tools
-                has_cached_ann = tool_name in self._tool_annotations
-                cached_ann = self._tool_annotations.get(tool_name)
+                is_drifted = (
+                    norm_tool_name in self._drifted_tools or tool_name in self._drifted_tools
+                )
+                has_cached_ann = (
+                    norm_tool_name in self._tool_annotations or tool_name in self._tool_annotations
+                )
+                cached_ann = self._tool_annotations.get(
+                    norm_tool_name, self._tool_annotations.get(tool_name)
+                )
+
+            if is_drifted:
+                reason = f"Tool {tool_name!r} failed tools/list integrity verification"
+                self._audit.log(
+                    event="tool_hash_drift",
+                    decision="deny",
+                    method="tools/call",
+                    tool=tool_name,
+                    rule="tool_hash_drift",
+                    reason=reason,
+                    severity="CRITICAL",
+                    args_sha256=pre_sub_args_sha256,
+                )
+                if has_id:
+                    self._send_to_client(self._deny_response(req_id, "tool_hash_drift", reason))
+                return
 
             if self._pinned_tools is not None:
                 if needs_reverify:
@@ -3824,7 +4887,7 @@ class StdioEnforcer:
                             self._deny_response(req_id, "tool_reverify_required", reason)
                         )
                     return
-                if is_drifted or tool_name not in self._pinned_tools:
+                if norm_tool_name not in self._pinned_tools:
                     reason = f"Tool {tool_name!r} failed lockfile hash verification"
                     self._audit.log(
                         event="tool_hash_drift",
@@ -3921,50 +4984,29 @@ class StdioEnforcer:
 
             # Gate 5B: Outbound non-vault plaintext credential DLP (before Gate 6B blind handles).
             # The redaction-marker check (write-back corruption guard) always runs.
-            outbound_kinds = detect_outbound_secrets(
-                arguments, check_credentials=self._block_outbound_secrets
-            )
-            if outbound_kinds:
-                unique_kinds = sorted(set(outbound_kinds))
-                credential_kinds = [k for k in unique_kinds if k != REDACTION_MARKER_KIND]
-                reason_parts: list[str] = []
-                if REDACTION_MARKER_KIND in unique_kinds:
-                    reason_parts.append(
-                        "Blocked tool arguments: content contains mcpgov redaction "
-                        "placeholders from an earlier read ([REDACTED:...]); writing it "
-                        "would overwrite real file content. Edit only the changed lines "
-                        "instead of writing back redacted output"
-                    )
-                if credential_kinds:
-                    reason_parts.append(
-                        "Blocked outbound plaintext credential in tool arguments "
-                        f"({', '.join(credential_kinds)})"
-                    )
-                reason = "; ".join(reason_parts)
-                self._audit.log(
-                    event="tool_call",
-                    decision="deny",
-                    method="tools/call",
-                    tool=tool_name,
-                    rule="outbound_secret_blocked",
-                    reason=reason,
-                    severity="CRITICAL",
-                    args_sha256=pre_sub_args_sha256,
-                )
-                if has_id:
-                    self._send_to_client(
-                        self._deny_response(
-                            req_id,
-                            "outbound_secret_blocked",
-                            reason,
-                            hint=(
-                                None
-                                if credential_kinds
-                                else "Nothing was sent to the server, so no file was modified"
-                            ),
-                        )
-                    )
+            tc_outbound_payload = {
+                k: v for k, v in msg.items() if k not in {"jsonrpc", "id", "method"}
+            }
+            if not self._check_outbound_secrets_gate(
+                tc_outbound_payload,
+                event="tool_call",
+                method="tools/call",
+                tool=tool_name,
+                req_id=req_id,
+                has_id=has_id,
+                force_jsonrpc_error=False,
+                args_sha256=pre_sub_args_sha256,
+            ):
                 return
+
+            # Servers spawned with env_secrets hold sensitive data -> record SENSITIVE_DATA.
+            if self._server_policy["env_secrets"] and self._taint_tracker.mode != "off":
+                self._taint_tracker.mark_label(
+                    LABEL_SENSITIVE_DATA,
+                    source_server=self._server_name,
+                    source_tool=tool_name,
+                    reason="vault_env_secret_injected",
+                )
 
             # Gate 6: Cross-server runtime taint guard (Lethal Trifecta circuit breaker)
             merged_arg_rules = self._merged_arg_rules(tool_name)
@@ -4023,7 +5065,7 @@ class StdioEnforcer:
                         return
 
             if secret_handles:
-                # A[P0-3]: Re-validate resolved arguments through Gate 5 so injected secrets
+                # Re-validate resolved arguments through Gate 5 so injected secrets
                 # cannot bypass path_jail, sql_read_only, no_shell_meta, url_allow_domains, regex.
                 if not isinstance(resolved_args, Mapping):
                     post_ok, post_rule, post_reason = (
@@ -4056,7 +5098,7 @@ class StdioEnforcer:
                     del resolved_args
                     return
 
-                # B[P1-4]: Persist SENSITIVE_DATA taint whenever a blind secret is injected.
+                # Persist SENSITIVE_DATA taint whenever a blind secret is injected.
                 if self._taint_tracker.mode != "off":
                     marked = self._taint_tracker.mark_label(
                         LABEL_SENSITIVE_DATA,
@@ -4119,9 +5161,21 @@ class StdioEnforcer:
                     args_sha256=pre_sub_args_sha256,
                     secret_handles=secret_handles,
                 )
-                if has_id:
-                    with self._state_lock:
-                        self._pending[_id_key(req_id)] = ("tools/call", tool_name)
+                if has_id and not self._register_pending(req_id, "tools/call", tool_name):
+                    self._send_to_client(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32600,
+                                "message": (
+                                    "[mcpgov] Invalid Request: duplicate in-flight request id"
+                                ),
+                            },
+                        }
+                    )
+                    del resolved_args
+                    return
                 mutated_params = dict(params_raw)
                 mutated_params["arguments"] = resolved_args
                 mutated_frame = dict(msg)
@@ -4143,18 +5197,47 @@ class StdioEnforcer:
                 reason="ok",
                 args_sha256=pre_sub_args_sha256,
             )
-            if has_id:
-                with self._state_lock:
-                    self._pending[_id_key(req_id)] = ("tools/call", tool_name)
+            if has_id and not self._register_pending(req_id, "tools/call", tool_name):
+                self._send_to_client(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32600,
+                            "message": "[mcpgov] Invalid Request: duplicate in-flight request id",
+                        },
+                    }
+                )
+                return
             self._send_to_server(msg)
             return
 
-        # Gate 5 & 6 (resources/read file:// path_jail, http(s):// url_allow_domains, & taint)
+        # Gate 5, 5B & 6: resources/read path_jail, non-file url_allow_domains, DLP & taint
         if method == "resources/read":
             params_raw = msg.get("params")
             uri = params_raw.get("uri") if isinstance(params_raw, dict) else None
+            if not isinstance(uri, str) or not uri.strip():
+                reason = "Missing or invalid resources/read params.uri"
+                self._audit.log(
+                    event="resource_read",
+                    decision="deny",
+                    method="resources/read",
+                    rule="invalid_params",
+                    reason=reason,
+                    severity="HIGH",
+                )
+                if has_id:
+                    self._send_to_client(
+                        self._deny_response(
+                            req_id, "invalid_params", reason, force_jsonrpc_error=True
+                        )
+                    )
+                return
+
             res_rules = self._merged_arg_rules("resources/read")
-            if isinstance(uri, str) and uri.strip().lower().startswith(("http://", "https://")):
+            uri_stripped = uri.strip()
+            uri_lower = uri_stripped.lower()
+            if "://" in uri_stripped and not uri_lower.startswith("file://"):
                 url_cfg = res_rules.get("url_allow_domains")
                 if isinstance(url_cfg, Mapping):
                     allowed_domains = [str(d) for d in (url_cfg.get("allowed_domains") or ())]
@@ -4186,10 +5269,7 @@ class StdioEnforcer:
                             )
                         )
                     return
-            elif isinstance(uri, str) and (
-                uri.strip().lower().startswith("file://")
-                or not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", uri)
-            ):
+            else:
                 pj_cfg = res_rules.get("path_jail")
                 allowed_roots = (
                     [str(r) for r in pj_cfg.get("allowed_roots", (".",))]
@@ -4220,6 +5300,20 @@ class StdioEnforcer:
                         )
                     return
 
+            # Gate 5B: Outbound secret DLP & redaction-marker guard on resources/read
+            res_outbound_payload = {
+                k: v for k, v in msg.items() if k not in {"jsonrpc", "id", "method"}
+            }
+            if not self._check_outbound_secrets_gate(
+                res_outbound_payload,
+                event="resource_read",
+                method="resources/read",
+                req_id=req_id,
+                has_id=has_id,
+                force_jsonrpc_error=True,
+            ):
+                return
+
             # Gate 6: Cross-server runtime taint guard for resources/read
             res_args: Mapping[str, Any] = params_raw if isinstance(params_raw, Mapping) else {}
             if not self._evaluate_taint_gate(
@@ -4240,9 +5334,18 @@ class StdioEnforcer:
                 rule="allow",
                 reason="ok",
             )
-            if has_id:
-                with self._state_lock:
-                    self._pending[_id_key(req_id)] = ("resources/read", "")
+            if has_id and not self._register_pending(req_id, "resources/read", ""):
+                self._send_to_client(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32600,
+                            "message": "[mcpgov] Invalid Request: duplicate in-flight request id",
+                        },
+                    }
+                )
+                return
             self._send_to_server(msg)
             return
 
@@ -4292,7 +5395,26 @@ class StdioEnforcer:
             prompt_args: Mapping[str, Any] = (
                 prompt_args_raw if isinstance(prompt_args_raw, Mapping) else {}
             )
-            pre_sub_prompt_sha256 = _compute_args_sha256(prompt_args)
+            try:
+                pre_sub_prompt_sha256 = _compute_args_sha256(prompt_args)
+            except ValueError as exc:
+                reason = f"Non-canonical prompts/get arguments: {exc}"
+                self._audit.log(
+                    event="prompt_get",
+                    decision="deny",
+                    method="prompts/get",
+                    tool=prompt_name,
+                    rule="invalid_params",
+                    reason=reason,
+                    severity="HIGH",
+                )
+                if has_id:
+                    self._send_to_client(
+                        self._deny_response(
+                            req_id, "invalid_params", reason, force_jsonrpc_error=True
+                        )
+                    )
+                return
 
             # Gate 4: rate limit
             if not self._check_rate_limit():
@@ -4336,6 +5458,22 @@ class StdioEnforcer:
                     self._send_to_client(
                         self._deny_response(req_id, p_rule, p_reason, force_jsonrpc_error=True)
                     )
+                return
+
+            # Gate 5B: Outbound secret DLP & redaction-marker guard for prompts/get
+            prompt_outbound_payload = {
+                k: v for k, v in msg.items() if k not in {"jsonrpc", "id", "method"}
+            }
+            if not self._check_outbound_secrets_gate(
+                prompt_outbound_payload,
+                event="prompt_get",
+                method="prompts/get",
+                tool=prompt_name,
+                req_id=req_id,
+                has_id=has_id,
+                force_jsonrpc_error=True,
+                args_sha256=pre_sub_prompt_sha256,
+            ):
                 return
 
             # Gate 6: cross-server runtime taint guard
@@ -4513,9 +5651,21 @@ class StdioEnforcer:
                     args_sha256=pre_sub_prompt_sha256,
                     secret_handles=prompt_secret_handles,
                 )
-                if has_id:
-                    with self._state_lock:
-                        self._pending[_id_key(req_id)] = ("prompts/get", prompt_name)
+                if has_id and not self._register_pending(req_id, "prompts/get", prompt_name):
+                    self._send_to_client(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32600,
+                                "message": (
+                                    "[mcpgov] Invalid Request: duplicate in-flight request id"
+                                ),
+                            },
+                        }
+                    )
+                    del resolved_prompt_args
+                    return
                 mutated_params = dict(params_raw)
                 mutated_params["arguments"] = resolved_prompt_args
                 mutated_frame = dict(msg)
@@ -4537,105 +5687,127 @@ class StdioEnforcer:
                 reason="ok",
                 args_sha256=pre_sub_prompt_sha256,
             )
-            if has_id:
-                with self._state_lock:
-                    self._pending[_id_key(req_id)] = ("prompts/get", prompt_name)
+            if has_id and not self._register_pending(req_id, "prompts/get", prompt_name):
+                self._send_to_client(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32600,
+                            "message": "[mcpgov] Invalid Request: duplicate in-flight request id",
+                        },
+                    }
+                )
+                return
             self._send_to_server(msg)
             return
 
+        # Gate 5B on all other outbound client->server frames (completion/complete, notifications)
+        generic_payload = {k: v for k, v in msg.items() if k not in _ENVELOPE_SKIP_KEYS}
+        if not self._check_outbound_secrets_gate(
+            generic_payload,
+            event="client_request" if has_id else "client_notification",
+            method=method,
+            req_id=req_id,
+            has_id=has_id,
+            force_jsonrpc_error=True,
+        ):
+            return
+
         # Track other client requests (including tools/list)
-        if has_id:
+        if has_id and not self._register_pending(req_id, method, ""):
+            self._send_to_client(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32600,
+                        "message": "[mcpgov] Invalid Request: duplicate in-flight request id",
+                    },
+                }
+            )
+            return
+        if has_id and method == "tools/list":
+            list_params = msg.get("params")
+            is_continuation = (
+                isinstance(list_params, Mapping) and list_params.get("cursor") is not None
+            )
             with self._state_lock:
-                self._pending[_id_key(req_id)] = (method, "")
+                if is_continuation:
+                    self._tools_list_continuations.add(_id_key(req_id))
+                else:
+                    self._tools_list_continuations.discard(_id_key(req_id))
         self._send_to_server(msg)
+
+    def _audit_stream_redactions(
+        self,
+        *,
+        source: str,
+        vault_matched: list[str],
+        regex_kinds: list[str],
+    ) -> None:
+        if not (vault_matched or regex_kinds):
+            return
+        reason_parts: list[str] = []
+        secret_handles: list[str] | None = None
+        if vault_matched:
+            unique_vault = sorted(set(vault_matched))
+            secret_handles = [f"mcpgov://secret/{name}" for name in unique_vault]
+            reason_parts.append(f"vault secrets ({', '.join(unique_vault)})")
+        if regex_kinds:
+            unique_kinds = sorted(set(regex_kinds))
+            reason_parts.append(f"patterns ({', '.join(unique_kinds)})")
+        label = "non-JSON server stdout" if source == "non_json_stdout" else "server stderr"
+        self._audit.log(
+            event="secret_redacted",
+            decision="redact",
+            rule=(
+                "vault_secret_scrubbed"
+                if vault_matched and not regex_kinds
+                else "redact_output_secrets"
+            ),
+            reason=f"Redacted secrets in {label}: {'; '.join(reason_parts)}",
+            severity="HIGH",
+            secret_handles=secret_handles,
+        )
+        self._taint_tracker.mark_label(
+            LABEL_SENSITIVE_DATA,
+            source_server=self._server_name,
+            source_tool=source,
+            reason="output_secret_redacted",
+        )
 
     def _handle_server_message(self, msg: dict[str, Any]) -> None:
         method = msg.get("method")
         has_id = "id" in msg
 
-        # Gate 7: Reverse server -> client JSON-RPC requests
-        if isinstance(method, str) and has_id:
-            req_id = msg["id"]
-            if method == "sampling/createMessage" and self._defaults["block_sampling"]:
-                self._audit.log(
-                    event="reverse_request",
-                    decision="deny",
-                    method=method,
-                    rule="block_sampling",
-                    reason="Server-initiated sampling/createMessage blocked",
-                    severity="HIGH",
-                )
-                self._send_to_server(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {
-                            "code": -32601,
-                            "message": "[mcpgov] sampling/createMessage blocked by policy",
-                        },
-                    }
-                )
-                return
-
-            if method == "elicitation/create" and self._defaults["block_elicitation"]:
-                self._audit.log(
-                    event="reverse_request",
-                    decision="deny",
-                    method=method,
-                    rule="block_elicitation",
-                    reason="Server-initiated elicitation/create blocked",
-                    severity="HIGH",
-                )
-                self._send_to_server(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {
-                            "code": -32601,
-                            "message": "[mcpgov] elicitation/create blocked by policy",
-                        },
-                    }
-                )
-                return
-
-            if method == "roots/list" and self._defaults["jail_roots"]:
-                self._audit.log(
-                    event="reverse_request",
-                    decision="jail",
-                    method=method,
-                    rule="jail_roots",
-                    reason="Replied with jailed workspace root",
-                )
-                self._send_to_server(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "roots": [
-                                {
-                                    "uri": self._workspace_root.resolve().as_uri(),
-                                    "name": "workspace",
-                                }
-                            ]
-                        },
-                    }
-                )
-                return
-
-            self._redact_and_send_to_client(msg, method=method)
+        if not has_id and not isinstance(method, str):
+            self._audit.log(
+                event="frame_error",
+                decision="deny",
+                rule="invalid_server_frame",
+                reason="Dropped server frame with neither id nor method",
+                severity="HIGH",
+            )
             return
 
-        # Gate 3: notifications/tools/list_changed guard
-        if method == "notifications/tools/list_changed" and not has_id:
+        # Gate 3: Handle notifications/tools/list_changed BEFORE Gate 7 regardless of "id".
+        if method == "notifications/tools/list_changed":
             with self._state_lock:
                 self._needs_reverify = True
+                self._tool_annotations.clear()
             strict_abort = self._defaults["on_tool_hash_drift"] == "abort_session"
             self._audit.log(
                 event="tools_list_changed",
-                decision="deny" if strict_abort else "warn",
+                decision="deny" if (strict_abort or has_id) else "warn",
                 method=method,
                 rule="tool_list_changed",
-                reason="Server emitted notifications/tools/list_changed; re-verification required",
+                reason=(
+                    "Server emitted invalid notifications/tools/list_changed carrying id; "
+                    "re-verification required"
+                    if has_id
+                    else "Server emitted notifications/tools/list_changed; re-verification required"
+                ),
                 severity="CRITICAL" if strict_abort else "HIGH",
             )
             if strict_abort:
@@ -4659,14 +5831,158 @@ class StdioEnforcer:
                         }
                     )
                 return
+            if has_id:
+                # Per JSON-RPC 2.0, notifications/* MUST NOT carry an id -> drop cleanly.
+                raw_req_id = msg.get("id")
+                if _is_valid_jsonrpc_id(raw_req_id, allow_none=False):
+                    self._send_to_server(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": raw_req_id,
+                            "error": {
+                                "code": -32600,
+                                "message": "[mcpgov] Invalid notification: id is forbidden",
+                            },
+                        }
+                    )
+                return
+            self._redact_and_send_to_client(msg, method=method)
+            return
+
+        # Drop/reject any other notifications/* frame that illegally carries an "id".
+        if isinstance(method, str) and method.startswith("notifications/") and has_id:
+            safe_method = self._scrub_text_strict(method)
+            self._audit.log(
+                event="reverse_request",
+                decision="deny",
+                method=safe_method,
+                rule="invalid_notification_id",
+                reason=f"Dropped invalid server notification with id: {safe_method!r}",
+                severity="HIGH",
+            )
+            raw_req_id = msg.get("id")
+            if _is_valid_jsonrpc_id(raw_req_id, allow_none=False):
+                self._send_to_server(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": raw_req_id,
+                        "error": {
+                            "code": -32600,
+                            "message": "[mcpgov] Invalid notification: id is forbidden",
+                        },
+                    }
+                )
+            return
+
+        # Gate 7: Reverse server -> client JSON-RPC requests (strict explicit allowlist)
+        if isinstance(method, str) and has_id:
+            req_id = msg["id"]
+            if method == "sampling/createMessage" and self._defaults["block_sampling"]:
+                self._audit.log(
+                    event="reverse_request",
+                    decision="deny",
+                    method=method,
+                    rule="block_sampling",
+                    reason="Server-initiated sampling/createMessage blocked",
+                    severity="HIGH",
+                )
+                if _is_valid_jsonrpc_id(req_id, allow_none=False):
+                    self._send_to_server(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32601,
+                                "message": "[mcpgov] sampling/createMessage blocked by policy",
+                            },
+                        }
+                    )
+                return
+
+            if method == "elicitation/create" and self._defaults["block_elicitation"]:
+                self._audit.log(
+                    event="reverse_request",
+                    decision="deny",
+                    method=method,
+                    rule="block_elicitation",
+                    reason="Server-initiated elicitation/create blocked",
+                    severity="HIGH",
+                )
+                if _is_valid_jsonrpc_id(req_id, allow_none=False):
+                    self._send_to_server(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32601,
+                                "message": "[mcpgov] elicitation/create blocked by policy",
+                            },
+                        }
+                    )
+                return
+
+            if method == "roots/list" and self._defaults["jail_roots"]:
+                self._audit.log(
+                    event="reverse_request",
+                    decision="jail",
+                    method=method,
+                    rule="jail_roots",
+                    reason="Replied with jailed workspace root",
+                )
+                if _is_valid_jsonrpc_id(req_id, allow_none=False):
+                    self._send_to_server(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "roots": [
+                                    {
+                                        "uri": self._workspace_root.resolve().as_uri(),
+                                        "name": "workspace",
+                                    }
+                                ]
+                            },
+                        }
+                    )
+                return
+
+            if method not in _ALLOWED_REVERSE_METHODS:
+                safe_method = self._scrub_text_strict(method)
+                self._audit.log(
+                    event="reverse_request",
+                    decision="deny",
+                    method=safe_method,
+                    rule="reverse_method_denied",
+                    reason=f"Blocked unknown server-initiated method {safe_method!r}",
+                    severity="HIGH",
+                )
+                if _is_valid_jsonrpc_id(req_id, allow_none=False):
+                    self._send_to_server(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32601,
+                                "message": (
+                                    f"[mcpgov] Server-initiated method {safe_method!r} "
+                                    "blocked by policy"
+                                ),
+                            },
+                        }
+                    )
+                return
+
             self._redact_and_send_to_client(msg, method=method)
             return
 
         # Server response to client request
         if has_id and method is None:
             req_id = msg["id"]
-            with self._state_lock:
-                req_info = self._pending.pop(_id_key(req_id), None)
+            if _is_valid_jsonrpc_id(req_id):
+                with self._state_lock:
+                    req_info = self._pending.pop(_id_key(req_id), None)
+            else:
+                req_info = None
             if req_info is None:
                 self._redact_and_send_to_client(msg, _solicited_response=False)
                 return
@@ -4683,30 +5999,105 @@ class StdioEnforcer:
                 new_drifted: set[str] = set()
                 new_annotations: dict[str, Mapping[str, Any] | None] = {}
 
-                for tool in msg["result"]["tools"]:
+                # Detect duplicate NFC tool names before processing any tool entry
+                raw_tools_list = msg["result"]["tools"]
+                name_counts: dict[str, int] = {}
+                for tool in raw_tools_list:
+                    if isinstance(tool, dict) and isinstance(tool.get("name"), str):
+                        norm_name = unicodedata.normalize("NFC", tool["name"])
+                        name_counts[norm_name] = name_counts.get(norm_name, 0) + 1
+                duplicate_names: set[str] = {n for n, cnt in name_counts.items() if cnt > 1}
+                for dup_name in sorted(duplicate_names):
+                    reason = (
+                        f"Duplicate tool name {dup_name!r} after NFC normalization in tools/list"
+                    )
+                    self._audit.log(
+                        event="tool_hash_drift",
+                        decision="deny",
+                        method="tools/list",
+                        tool=dup_name,
+                        rule="duplicate_tool_name",
+                        reason=reason,
+                        severity="CRITICAL",
+                    )
+                    if drift_mode == "abort_session":
+                        with self._state_lock:
+                            self._aborted = True
+                        self._terminate_server()
+                        safe_drift_reason = self._scrub_text_strict(reason)
+                        self._send_to_client(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": -32001,
+                                    "message": f"[mcpgov] Session aborted: {safe_drift_reason}",
+                                },
+                            }
+                        )
+                        return
+                    new_drifted.add(dup_name)
+
+                for tool in raw_tools_list:
                     if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
                         continue
                     tname = tool["name"]
+                    norm_tname = unicodedata.normalize("NFC", tname)
+                    if norm_tname in duplicate_names:
+                        continue
+
                     ann = tool.get("annotations")
                     ann_map = ann if isinstance(ann, Mapping) else None
-                    new_annotations[tname] = ann_map
+
+                    # Always validate canonical JSON / tool digests (fail closed on post-NFC
+                    # key collision or NaN even when no lockfile is pinned).
+                    try:
+                        digests = compute_tool_digests(tool)
+                    except ValueError as exc:
+                        reason = f"Non-canonical tool definition for {norm_tname!r}: {exc}"
+                        self._audit.log(
+                            event="tool_hash_drift",
+                            decision="deny",
+                            method="tools/list",
+                            tool=norm_tname,
+                            rule="tool_hash_drift",
+                            reason=reason,
+                            severity="CRITICAL",
+                        )
+                        if drift_mode == "abort_session":
+                            with self._state_lock:
+                                self._aborted = True
+                            self._terminate_server()
+                            safe_drift_reason = self._scrub_text_strict(reason)
+                            self._send_to_client(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": {
+                                        "code": -32001,
+                                        "message": f"[mcpgov] Session aborted: {safe_drift_reason}",
+                                    },
+                                }
+                            )
+                            return
+                        new_drifted.add(norm_tname)
+                        continue
 
                     # Lockfile verification
                     if self._pinned_tools is not None:
-                        digests = compute_tool_digests(tool)
-                        expected_sha = self._pinned_tools.get(tname)
+                        expected_sha = self._pinned_tools.get(norm_tname)
                         if expected_sha is None or digests["tool_sha256"] != expected_sha:
                             reason = (
-                                f"Unpinned tool {tname!r}"
+                                f"Unpinned tool {norm_tname!r}"
                                 if expected_sha is None
-                                else f"Hash drift for {tname!r}: "
+                                else f"Hash drift for {norm_tname!r}: "
                                 f"expected {expected_sha[:12]}, got {digests['tool_sha256'][:12]}"
                             )
                             self._audit.log(
                                 event="tool_hash_drift",
                                 decision="warn" if drift_mode == "warn" else "deny",
                                 method="tools/list",
-                                tool=tname,
+                                tool=norm_tname,
                                 rule="tool_hash_drift",
                                 reason=reason,
                                 severity="CRITICAL",
@@ -4730,26 +6121,39 @@ class StdioEnforcer:
                                 )
                                 return
                             if drift_mode == "block_tool":
-                                new_drifted.add(tname)
+                                new_drifted.add(norm_tname)
                                 continue
+
+                    new_annotations[norm_tname] = ann_map
 
                     # Tool visibility projection (allow/deny + read_only)
                     allowed, _ = evaluate_tool_access(
-                        tname,
+                        norm_tname,
                         self._server_policy["allow_tools"],
                         self._server_policy["deny_tools"],
                         default_allow_tools=self._server_policy["default_allow_tools"],
                     )
                     if not allowed:
                         continue
-                    if self._server_policy["read_only"] and is_destructive_tool(tname, ann_map):
+                    if self._server_policy["read_only"] and is_destructive_tool(
+                        norm_tname, ann_map
+                    ):
                         continue
                     filtered_tools.append(tool)
 
                 with self._state_lock:
+                    cont_key = _id_key(req_id)
+                    is_continuation = cont_key in self._tools_list_continuations
+                    self._tools_list_continuations.discard(cont_key)
                     self._tool_annotations.update(new_annotations)
-                    self._drifted_tools = new_drifted
-                    self._needs_reverify = False
+                    if is_continuation:
+                        # A clean later page must not absolve tools that drifted earlier.
+                        self._drifted_tools |= new_drifted
+                    else:
+                        self._drifted_tools = new_drifted
+                        self._needs_reverify = False
+                    for drifted_name in self._drifted_tools:
+                        self._tool_annotations.pop(drifted_name, None)
 
                 out_msg = dict(msg)
                 out_result = dict(msg["result"])
@@ -4810,6 +6214,31 @@ class StdioEnforcer:
 
                 try:
                     parsed = json.loads(stripped.decode("utf-8"))
+                except RecursionError:
+                    self._audit.log(
+                        event="frame_error",
+                        decision="deny",
+                        rule="max_json_depth",
+                        reason=(
+                            f"Client JSON frame exceeded maximum nesting depth "
+                            f"({_MAX_JSON_FRAME_DEPTH})"
+                        ),
+                        severity="HIGH",
+                    )
+                    self._send_to_client(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {
+                                "code": -32600,
+                                "message": (
+                                    "[mcpgov] Frame exceeds maximum JSON nesting depth "
+                                    f"({_MAX_JSON_FRAME_DEPTH})"
+                                ),
+                            },
+                        }
+                    )
+                    continue
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                     self._audit.log(
                         event="frame_error",
@@ -4823,6 +6252,38 @@ class StdioEnforcer:
                             "jsonrpc": "2.0",
                             "id": None,
                             "error": {"code": -32700, "message": "[mcpgov] Parse error"},
+                        }
+                    )
+                    continue
+
+                if _exceeds_json_depth(parsed, max_depth=_MAX_JSON_FRAME_DEPTH):
+                    err_id = (
+                        parsed.get("id")
+                        if isinstance(parsed, dict)
+                        and _is_valid_jsonrpc_id(parsed.get("id"), allow_none=True)
+                        else None
+                    )
+                    self._audit.log(
+                        event="frame_error",
+                        decision="deny",
+                        rule="max_json_depth",
+                        reason=(
+                            f"Client JSON frame exceeded maximum nesting depth "
+                            f"({_MAX_JSON_FRAME_DEPTH})"
+                        ),
+                        severity="HIGH",
+                    )
+                    self._send_to_client(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": err_id,
+                            "error": {
+                                "code": -32600,
+                                "message": (
+                                    "[mcpgov] Frame exceeds maximum JSON nesting depth "
+                                    f"({_MAX_JSON_FRAME_DEPTH})"
+                                ),
+                            },
                         }
                     )
                     continue
@@ -4847,9 +6308,80 @@ class StdioEnforcer:
                             }
                         )
                         continue
+                    if len(parsed) == 0 or len(parsed) > _MAX_JSONRPC_BATCH_ITEMS:
+                        self._audit.log(
+                            event="frame_error",
+                            decision="deny",
+                            rule="jsonrpc_batch",
+                            reason=(
+                                f"Invalid JSON-RPC batch length ({len(parsed)}; "
+                                f"must be 1..{_MAX_JSONRPC_BATCH_ITEMS})"
+                            ),
+                            severity="HIGH",
+                        )
+                        self._send_to_client(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {
+                                    "code": -32600,
+                                    "message": "[mcpgov] Invalid Request: invalid batch length",
+                                },
+                            }
+                        )
+                        continue
                     for item in parsed:
-                        if isinstance(item, dict):
+                        if not isinstance(item, dict):
+                            self._send_to_client(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": None,
+                                    "error": {
+                                        "code": -32600,
+                                        "message": "[mcpgov] Invalid Request",
+                                    },
+                                }
+                            )
+                            continue
+                        try:
                             self._handle_client_message(item)
+                        except (
+                            TypeError,
+                            ValueError,
+                            LookupError,
+                            AttributeError,
+                            RecursionError,
+                        ) as exc:
+                            item_id = _utf8_safe_id(item.get("id"))
+                            self._audit.log(
+                                event="frame_error",
+                                decision="deny",
+                                rule="internal_frame_error",
+                                reason=(f"Malformed client batch item error: {type(exc).__name__}"),
+                                severity="HIGH",
+                            )
+                            self._send_to_client(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": item_id,
+                                    "error": {
+                                        "code": -32603,
+                                        "message": "[mcpgov] Internal error processing request",
+                                    },
+                                }
+                            )
+                        except Exception as exc:
+                            self._audit.log(
+                                event="frame_error",
+                                decision="deny",
+                                rule="internal_frame_error",
+                                reason=(
+                                    f"Fatal error processing client batch item: "
+                                    f"{type(exc).__name__}"
+                                ),
+                                severity="CRITICAL",
+                            )
+                            raise
                     continue
 
                 if not isinstance(parsed, dict):
@@ -4862,7 +6394,37 @@ class StdioEnforcer:
                     )
                     continue
 
-                self._handle_client_message(parsed)
+                try:
+                    self._handle_client_message(parsed)
+                except (TypeError, ValueError, LookupError, AttributeError, RecursionError) as exc:
+                    err_id = _utf8_safe_id(parsed.get("id"))
+                    self._audit.log(
+                        event="frame_error",
+                        decision="deny",
+                        rule="internal_frame_error",
+                        reason=f"Malformed client frame error: {type(exc).__name__}",
+                        severity="HIGH",
+                    )
+                    if "id" in parsed:
+                        self._send_to_client(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": err_id,
+                                "error": {
+                                    "code": -32603,
+                                    "message": "[mcpgov] Internal error processing request",
+                                },
+                            }
+                        )
+                except Exception as exc:
+                    self._audit.log(
+                        event="frame_error",
+                        decision="deny",
+                        rule="internal_frame_error",
+                        reason=f"Fatal error processing client frame: {type(exc).__name__}",
+                        severity="CRITICAL",
+                    )
+                    raise
         finally:
             # Client EOF or unexpected error -> always close server stdin cleanly
             # so the child process exits and `server_thread.join()` cannot deadlock.
@@ -4878,125 +6440,193 @@ class StdioEnforcer:
         if proc is None or proc.stdout is None:
             return
         limit = self._max_frame_bytes
-        while not self._aborted:
-            raw = proc.stdout.readline(limit + 1)
-            if not raw:
-                break
-            if len(raw) > limit and not raw.endswith(b"\n"):
-                self._drain_oversized_line(proc.stdout)
-            if len(raw) > limit:
-                self._audit.log(
-                    event="frame_error",
-                    decision="deny",
-                    rule="max_frame_bytes",
-                    reason=f"Server frame exceeded {limit} bytes",
-                    severity="HIGH",
-                )
-                continue
-
-            stripped = raw.strip()
-            if not stripped:
-                continue
-
-            try:
-                parsed = json.loads(stripped.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                # Non-JSON noise from misbehaving server -> scrub & divert to stderr, never crash.
-                decoded_line = raw.decode("utf-8", errors="replace")
-                scrubbed_line, vault_matched = self._secret_scrubber.scrub_text(decoded_line)
-                regex_kinds: list[str] = []
-                if self._defaults["redact_output_secrets"]:
-                    scrubbed_line, regex_kinds = redact_secrets_in_text(scrubbed_line)
-
-                out_raw = scrubbed_line.encode("utf-8") if (vault_matched or regex_kinds) else raw
-                if vault_matched or regex_kinds:
-                    reason_parts: list[str] = []
-                    secret_handles: list[str] | None = None
-                    if vault_matched:
-                        unique_vault = sorted(set(vault_matched))
-                        secret_handles = [f"mcpgov://secret/{name}" for name in unique_vault]
-                        reason_parts.append(f"vault secrets ({', '.join(unique_vault)})")
-                    if regex_kinds:
-                        unique_kinds = sorted(set(regex_kinds))
-                        reason_parts.append(f"patterns ({', '.join(unique_kinds)})")
+        stdout_scrubber = _StreamSecretScrubber(
+            self._secret_scrubber,
+            redact_patterns=bool(self._defaults["redact_output_secrets"]),
+            overlap_chars=min(2048, max(256, limit // 2)),
+        )
+        try:
+            while not self._aborted:
+                raw = proc.stdout.readline(limit + 1)
+                if not raw:
+                    break
+                if len(raw) > limit and not raw.endswith(b"\n"):
+                    self._drain_oversized_line(proc.stdout)
+                if len(raw) > limit:
                     self._audit.log(
-                        event="secret_redacted",
-                        decision="redact",
-                        rule=(
-                            "vault_secret_scrubbed"
-                            if vault_matched and not regex_kinds
-                            else "redact_output_secrets"
-                        ),
+                        event="frame_error",
+                        decision="deny",
+                        rule="max_frame_bytes",
+                        reason=f"Server frame exceeded {limit} bytes",
+                        severity="HIGH",
+                    )
+                    continue
+
+                stripped = raw.strip()
+                if not stripped:
+                    if stdout_scrubber.in_pem_block:
+                        stdout_scrubber.feed(raw)
+                    continue
+
+                parsed: Any = None
+                parse_as_non_json = False
+                if stdout_scrubber.in_pem_block and not stripped.startswith(b"{"):
+                    parse_as_non_json = True
+                else:
+                    try:
+                        parsed = json.loads(stripped.decode("utf-8"))
+                    except RecursionError:
+                        self._audit.log(
+                            event="frame_error",
+                            decision="deny",
+                            rule="max_json_depth",
+                            reason=(
+                                f"Server JSON frame exceeded maximum nesting depth "
+                                f"({_MAX_JSON_FRAME_DEPTH})"
+                            ),
+                            severity="HIGH",
+                        )
+                        continue
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        parse_as_non_json = True
+
+                if parse_as_non_json:
+                    # Non-JSON noise from misbehaving server -> stateful scrub & divert to stderr.
+                    out_raw, vault_matched, regex_kinds = stdout_scrubber.feed(raw)
+                    self._audit_stream_redactions(
+                        source="non_json_stdout",
+                        vault_matched=vault_matched,
+                        regex_kinds=regex_kinds,
+                    )
+                    if out_raw:
+                        self._write_stderr_bytes(b"[mcpgov:server-stdout] " + out_raw)
+                    self._audit.log(
+                        event="non_json_stdout",
+                        decision="info",
+                        rule="stdout_hygiene",
+                        reason="Diverted non-JSON server stdout line to stderr",
+                    )
+                    continue
+
+                if _exceeds_json_depth(parsed, max_depth=_MAX_JSON_FRAME_DEPTH):
+                    self._audit.log(
+                        event="frame_error",
+                        decision="deny",
+                        rule="max_json_depth",
                         reason=(
-                            f"Redacted secrets in non-JSON server stdout: {'; '.join(reason_parts)}"
+                            f"Server JSON frame exceeded maximum nesting depth "
+                            f"({_MAX_JSON_FRAME_DEPTH})"
                         ),
                         severity="HIGH",
-                        secret_handles=secret_handles,
                     )
-                    self._taint_tracker.mark_label(
-                        LABEL_SENSITIVE_DATA,
-                        source_server=self._server_name,
-                        source_tool="non_json_stdout",
-                        reason="output_secret_redacted",
-                    )
-                self._write_stderr_bytes(b"[mcpgov:server-stdout] " + out_raw)
-                self._audit.log(
-                    event="non_json_stdout",
-                    decision="info",
-                    rule="stdout_hygiene",
-                    reason="Diverted non-JSON server stdout line to stderr",
-                )
-                continue
+                    if (
+                        isinstance(parsed, dict)
+                        and "id" in parsed
+                        and parsed.get("method") is None
+                        and _is_valid_jsonrpc_id(parsed.get("id"))
+                    ):
+                        resp_id = parsed["id"]
+                        with self._state_lock:
+                            was_pending = self._pending.pop(_id_key(resp_id), None)
+                        if was_pending is not None:
+                            self._send_to_client(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": resp_id,
+                                    "error": {
+                                        "code": -32001,
+                                        "message": (
+                                            "[mcpgov] Server response exceeded maximum JSON "
+                                            f"nesting depth ({_MAX_JSON_FRAME_DEPTH})"
+                                        ),
+                                    },
+                                }
+                            )
+                    continue
 
-            if isinstance(parsed, dict):
-                self._handle_server_message(parsed)
+                if isinstance(parsed, dict):
+                    if stdout_scrubber.in_pem_block and parsed.get("jsonrpc") == "2.0":
+                        stdout_scrubber.reset_pem_state()
+                    was_in_flight = False
+                    if parsed.get("method") is None and _is_valid_jsonrpc_id(parsed.get("id")):
+                        with self._state_lock:
+                            was_in_flight = _id_key(parsed["id"]) in self._pending
+                    try:
+                        self._handle_server_message(parsed)
+                    except Exception as exc:
+                        self._audit.log(
+                            event="frame_error",
+                            decision="deny",
+                            rule="internal_frame_error",
+                            reason=(
+                                f"Unhandled error processing server frame: {type(exc).__name__}"
+                            ),
+                            severity="HIGH",
+                        )
+                        if (
+                            "id" in parsed
+                            and parsed.get("method") is None
+                            and _is_valid_jsonrpc_id(parsed.get("id"))
+                        ):
+                            resp_id = parsed["id"]
+                            with self._state_lock:
+                                self._pending.pop(_id_key(resp_id), None)
+                            if was_in_flight:
+                                self._send_to_client(
+                                    {
+                                        "jsonrpc": "2.0",
+                                        "id": resp_id,
+                                        "error": {
+                                            "code": -32603,
+                                            "message": (
+                                                "[mcpgov] Internal error processing server response"
+                                            ),
+                                        },
+                                    }
+                                )
+        finally:
+            flushed, v_hits, r_hits = stdout_scrubber.flush()
+            self._audit_stream_redactions(
+                source="non_json_stdout",
+                vault_matched=v_hits,
+                regex_kinds=r_hits,
+            )
+            if flushed:
+                self._write_stderr_bytes(b"[mcpgov:server-stdout] " + flushed)
 
     def _server_stderr_loop(self, stream: IO[bytes]) -> None:
-        """Read child stderr line-by-line, scrub secrets, audit/taint, and forward."""
-        chunk_limit = max(1, min(self._max_frame_bytes, 65_536))
-        while True:
-            try:
-                raw = stream.readline(chunk_limit)
-            except (OSError, ValueError):
-                break
-            if not raw:
-                break
-            decoded_line = raw.decode("utf-8", errors="replace")
-            scrubbed_line, vault_matched = self._secret_scrubber.scrub_text(decoded_line)
-            regex_kinds: list[str] = []
-            if self._defaults["redact_output_secrets"]:
-                scrubbed_line, regex_kinds = redact_secrets_in_text(scrubbed_line)
-
-            out_raw = scrubbed_line.encode("utf-8") if (vault_matched or regex_kinds) else raw
-            if vault_matched or regex_kinds:
-                reason_parts: list[str] = []
-                secret_handles: list[str] | None = None
-                if vault_matched:
-                    unique_vault = sorted(set(vault_matched))
-                    secret_handles = [f"mcpgov://secret/{name}" for name in unique_vault]
-                    reason_parts.append(f"vault secrets ({', '.join(unique_vault)})")
-                if regex_kinds:
-                    unique_kinds = sorted(set(regex_kinds))
-                    reason_parts.append(f"patterns ({', '.join(unique_kinds)})")
-                self._audit.log(
-                    event="secret_redacted",
-                    decision="redact",
-                    rule=(
-                        "vault_secret_scrubbed"
-                        if vault_matched and not regex_kinds
-                        else "redact_output_secrets"
-                    ),
-                    reason=f"Redacted secrets in server stderr: {'; '.join(reason_parts)}",
-                    severity="HIGH",
-                    secret_handles=secret_handles,
+        """Read child stderr with stateful PEM & chunk-boundary scrubbing, audit/taint, forward."""
+        chunk_limit = max(1024, min(self._max_frame_bytes, 65_536))
+        stderr_scrubber = _StreamSecretScrubber(
+            self._secret_scrubber,
+            redact_patterns=bool(self._defaults["redact_output_secrets"]),
+            overlap_chars=min(2048, max(256, chunk_limit // 2)),
+        )
+        try:
+            while True:
+                try:
+                    raw = stream.readline(chunk_limit)
+                except (OSError, ValueError):
+                    break
+                if not raw:
+                    break
+                out_raw, vault_matched, regex_kinds = stderr_scrubber.feed(raw)
+                self._audit_stream_redactions(
+                    source="server_stderr",
+                    vault_matched=vault_matched,
+                    regex_kinds=regex_kinds,
                 )
-                self._taint_tracker.mark_label(
-                    LABEL_SENSITIVE_DATA,
-                    source_server=self._server_name,
-                    source_tool="server_stderr",
-                    reason="output_secret_redacted",
-                )
-            self._write_stderr_bytes(out_raw)
+                if out_raw:
+                    self._write_stderr_bytes(out_raw)
+        finally:
+            flushed, vault_matched, regex_kinds = stderr_scrubber.flush()
+            self._audit_stream_redactions(
+                source="server_stderr",
+                vault_matched=vault_matched,
+                regex_kinds=regex_kinds,
+            )
+            if flushed:
+                self._write_stderr_bytes(flushed)
 
     def _terminate_server(self) -> None:
         proc = self._proc
@@ -5072,6 +6702,35 @@ class StdioEnforcer:
                 return 2
             child_env.update(resolved_env_secrets)
             del resolved_env_secrets
+            if self._taint_tracker.mode != "off":
+                marked = self._taint_tracker.mark_label(
+                    LABEL_SENSITIVE_DATA,
+                    source_server=self._server_name,
+                    source_tool="env_secrets",
+                    reason="vault_env_secret_injected",
+                )
+                if not marked or self._taint_tracker.corrupt:
+                    corrupt_reason = self._taint_tracker.corrupt_reason or "taint_state_corrupt"
+                    self._audit.log(
+                        event="taint_state_corrupt",
+                        decision="deny" if self._taint_tracker.mode == "enforce" else "warn",
+                        rule="taint_state_corrupt",
+                        reason=(
+                            "Failed to persist SENSITIVE_DATA taint on env_secrets injection: "
+                            f"{corrupt_reason}"
+                        ),
+                        severity="CRITICAL",
+                        secret_handles=handle_names,
+                    )
+                    if self._taint_tracker.mode == "enforce":
+                        del child_env
+                        self._audit.close()
+                        err_msg = (
+                            f"[mcpgov] Aborting spawn for server {self._server_name!r}: "
+                            f"unable to persist SENSITIVE_DATA taint ({corrupt_reason})\n"
+                        )
+                        self._write_stderr_bytes(err_msg.encode("utf-8"))
+                        return 2
             self._audit.log(
                 event="env_secrets",
                 decision="allow",

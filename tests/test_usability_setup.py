@@ -1,4 +1,4 @@
-"""Regression tests for setup/doctor usability fixes (README flow must yield working servers)."""
+"""Usability tests for setup and doctor: the README flow must yield working servers."""
 
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ def _mcp_servers(ws: Path) -> dict[str, Any]:
     return servers
 
 
-# --- P0-5: servers must start even when `mcpgov` is not on PATH -------------------------
+# --- servers must start even when `mcpgov` is not on PATH -------------------------------
 
 
 def test_python_dash_m_mcpgov_version() -> None:
@@ -167,7 +167,7 @@ def test_mcpgov_launcher_preserves_posix_venv_symlink(
     assert launcher[0] != str(base_py.resolve())
 
 
-# --- P0-6 / P0-4: posture defaults and guidance -------------------------------------------
+# --- posture defaults and guidance ------------------------------------------------------
 
 
 def test_init_policy_path_jailed_fs_servers_allow_writes(tmp_path: Path) -> None:
@@ -275,7 +275,7 @@ def test_server_policy_accepts_per_server_block_outbound_secrets() -> None:
     assert cfg.servers["fs"].block_outbound_secrets is True
 
 
-# --- P1-3: committed .env templates stay editable -----------------------------------------
+# --- committed .env templates stay editable ---------------------------------------------
 
 
 def test_client_deny_rules_allow_dotenv_templates(tmp_path: Path) -> None:
@@ -296,7 +296,7 @@ def test_client_deny_rules_allow_dotenv_templates(tmp_path: Path) -> None:
     assert edits["**/.env.local"] is False and "**/.env.*" not in edits
 
 
-# --- P1-4 / P1-5 / P2-1: doctor credits installed controls and does not loop --------------
+# --- doctor credits installed controls and does not loop --------------------------------
 
 
 def test_doctor_score_improves_after_setup_without_setup_loop(
@@ -364,7 +364,7 @@ def test_wrapped_server_with_invalid_policy_earns_no_credit(
     assert ast002 and ast002[0].severity is Severity.HIGH
 
 
-# --- P2-2: MCP-SC-002 names the dependency lockfile it expects ----------------------------
+# --- MCP-SC-002 names the dependency lockfile it expects --------------------------------
 
 
 def test_sc002_names_expected_dependency_lockfiles(tmp_path: Path) -> None:

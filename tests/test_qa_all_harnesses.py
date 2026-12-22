@@ -1,4 +1,4 @@
-"""Complete full-lifecycle live QA suite for mcpgov v0.5.0 across all 8 popular harnesses.
+"""End-to-end lifecycle tests for mcpgov across the 8 supported AI coding clients.
 
 Covers:
 1. Parametrized 9-scenario (8 harnesses + JSONC variant) full 6-stage lifecycle:
@@ -8,10 +8,10 @@ Covers:
    (legit work PASSES, real attacks BLOCKED/STRIPPED, audit hash chain verified) ->
    setup --yes idempotency (0 created/updated) -> doctor after (score strictly improved,
    wrapped == total stdio, no repeated `mcpgov setup` recommendation).
-2. External global config QA (`--extra-mcp-config`) for Antigravity and OpenClaw outside
+2. External global configs (`--extra-mcp-config`) for Antigravity and OpenClaw outside
    the workspace, live-spawned from an unrelated working directory, plus fail-closed
    symlink/junction rejection.
-3. Combined security feature E2E QA: Ed25519 keys + blind-secret vault (`env-key`,
+3. Combined security features end to end: Ed25519 keys + blind-secret vault (`env-key`,
    `--stdin`, handle injection, multi-encoding scrub, opaque deny) + cross-server taint
    breaker + signed audit verification and stripped-signature failure.
 """
@@ -410,8 +410,8 @@ def _write_file(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8", newline="\n")
 
 
-def _write_qa_servers(base: Path) -> tuple[Path, Path]:
-    """Write two pure-stdlib QA servers: a filesystem-named server and a SQL-named server."""
+def _write_test_servers(base: Path) -> tuple[Path, Path]:
+    """Write two pure-stdlib test servers: a filesystem-named server and a SQL-named server."""
     fs_srv = base / "qa_filesystem_server.py"
     sql_srv = base / "qa_sql_server.py"
     _write_file(fs_srv, _QA_MCP_SERVER_SRC)
@@ -427,7 +427,7 @@ def _create_base_workspace(tmp_path: Path) -> tuple[Path, Path, Path]:
     _write_file(ws / "src" / "app.py", "def hello() -> str:\n    return 'qa-ok'\n")
     _write_file(ws / ".env.example", "API_BASE_URL=https://api.example.com\nPORT=8080\n")
     _write_file(ws / "docs" / "README.md", "# QA Project\n")
-    fs_srv, sql_srv = _write_qa_servers(tmp_path / "servers")
+    fs_srv, sql_srv = _write_test_servers(tmp_path / "servers")
     return ws, fs_srv, sql_srv
 
 
@@ -923,12 +923,12 @@ def _assert_zero_other_harness_pollution(ws: Path, active_client: str) -> None:
 
 
 @pytest.mark.parametrize("scenario", _SCENARIOS, ids=[s.scenario_id for s in _SCENARIOS])
-def test_all_harnesses_full_lifecycle_live_qa(
+def test_all_harnesses_full_lifecycle(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     scenario: _HarnessScenario,
 ) -> None:
-    """6-stage live QA across all 8 harnesses + JSONC variant."""
+    """6-stage lifecycle across all 8 harnesses + JSONC variant."""
     # Always route wrapped launchers through the current test Python's `-m mcpgov` so tests
     # never invoke an unrelated global binary on a developer's PATH.
     monkeypatch.setattr("mcpgov.policy.mcpgov_on_user_path", lambda: False)
@@ -976,7 +976,7 @@ def test_all_harnesses_full_lifecycle_live_qa(
     scenario.assert_hardened(ws)
 
     # ------------------------------------------------------------------
-    # Stage 4: LIVE SPAWN QA directly from this harness's rewritten native config
+    # Stage 4: live spawn directly from this harness's rewritten native config
     # ------------------------------------------------------------------
     dev_argv, sql_argv = scenario.extract_server_argvs(ws)
     assert "wrap" in dev_argv and "--server" in dev_argv and "dev" in dev_argv
@@ -989,7 +989,7 @@ def test_all_harnesses_full_lifecycle_live_qa(
             {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": f"qa-{scenario.scenario_id}", "version": "0.5.0"},
+                "clientInfo": {"name": f"qa-{scenario.scenario_id}", "version": "0.6.0"},
             },
         )
         assert "result" in init_resp
@@ -1071,7 +1071,7 @@ def test_all_harnesses_full_lifecycle_live_qa(
             {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": f"qa-sql-{scenario.scenario_id}", "version": "0.5.0"},
+                "clientInfo": {"name": f"qa-sql-{scenario.scenario_id}", "version": "0.6.0"},
             },
         )
         assert "result" in init_sql
@@ -1212,7 +1212,7 @@ def test_external_global_configs_antigravity_openclaw_live_spawn_and_symlink_fai
                 {
                     "protocolVersion": "2025-06-18",
                     "capabilities": {},
-                    "clientInfo": {"name": f"ext-{label}", "version": "0.5.0"},
+                    "clientInfo": {"name": f"ext-{label}", "version": "0.6.0"},
                 },
             )
             assert "result" in init_r
@@ -1298,7 +1298,7 @@ def test_full_security_e2e_vault_ed25519_and_cross_server_taint(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Combined E2E QA: keys init + vault env-key + wrap --signing-key + taint + verify."""
+    """End to end: keys init + vault env-key + wrap --signing-key + taint + verify."""
     ws = tmp_path / "secure_ws"
     ws.mkdir()
     _write_file(ws / "src" / "app.py", "SECRET_CONFIG = 'internal-customer-records'\n")
@@ -1551,14 +1551,14 @@ def test_full_security_e2e_vault_ed25519_and_cross_server_taint(
 
 
 # ===========================================================================
-# v0.5 Red-Team Regression Tests (Lane B: P0-1, P0-2, P1-1, P1-3, P1-5, P2-1, P2-2)
+# Spoofed wrappers, decoy policies, OpenClaw layouts, probing, and argv edge cases
 # ===========================================================================
 
 
-def test_p0_1_strict_wrap_detection_rejects_spoofed_wrappers(
+def test_strict_wrap_detection_rejects_spoofed_wrappers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P0-1: Spoofed wrappers like `evil_mcpgov -m mcpgov wrap` are rejected and wrapped."""
+    """Spoofed wrappers like `evil_mcpgov -m mcpgov wrap` are rejected and wrapped."""
     monkeypatch.setattr("mcpgov.policy.mcpgov_on_user_path", lambda: True)
 
     # Unit matrix on strict parser
@@ -1718,8 +1718,8 @@ def _seed_grade_a_base(ws: Path, srv_entry: dict[str, Any]) -> None:
     write_lockfile(build_lockfile(ingest.servers, ingest.client_profiles), ws / "mcpgov.lock.json")
 
 
-def test_p0_2_doctor_rejects_nonexistent_and_decoy_permissive_policies(tmp_path: Path) -> None:
-    """P0-2: `--policy nonexistent.yaml` and decoy permissive policy cannot achieve Grade A."""
+def test_doctor_rejects_nonexistent_and_decoy_permissive_policies(tmp_path: Path) -> None:
+    """`--policy nonexistent.yaml` and decoy permissive policy cannot achieve Grade A."""
     # 1. `--policy nonexistent.yaml` while a decoy strict `mcpgov.yaml` sits at workspace root
     ws_missing = tmp_path / "missing_policy_ws"
     _seed_grade_a_base(
@@ -1824,8 +1824,8 @@ def test_p0_2_doctor_rejects_nonexistent_and_decoy_permissive_policies(tmp_path:
     assert {"MCPGOV-WRAP-MISSING", "MCPGOV-POLICY-INVALID"}.issubset(escape_rules)
 
 
-def test_p1_1_openclaw_zod_safe_complete_hardening(tmp_path: Path) -> None:
-    """P1-1: OpenClaw hardens approval/mcp.approval/trust across all server maps with 0 new keys."""
+def test_openclaw_zod_safe_complete_hardening(tmp_path: Path) -> None:
+    """OpenClaw hardens approval/mcp.approval/trust across all server maps with 0 new keys."""
     ws = tmp_path / "oc_ws"
     ws.mkdir()
     orig = {
@@ -1900,10 +1900,10 @@ def test_p1_1_openclaw_zod_safe_complete_hardening(tmp_path: Path) -> None:
     assert min_parsed["mcp"]["servers"]["s"]["trust"] is False
 
 
-def test_p1_3_openclaw_server_named_url_and_command_wrapped(
+def test_openclaw_server_named_url_and_command_wrapped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P1-3: OpenClaw servers named `url` or `command` inside `mcp.servers` wrap cleanly."""
+    """OpenClaw servers named `url` or `command` inside `mcp.servers` wrap cleanly."""
     monkeypatch.setattr("mcpgov.policy.mcpgov_on_user_path", lambda: False)
     ws, fs_srv, sql_srv = _create_base_workspace(tmp_path)
     _write_file(
@@ -1941,10 +1941,10 @@ def test_p1_3_openclaw_server_named_url_and_command_wrapped(
     assert doc.wrapped_servers == 2
 
 
-def test_p1_5_setup_probe_pre_wrap_write_tools_and_extra_mcp_config_lockfile(
+def test_setup_probe_pre_wrap_write_tools_and_extra_mcp_config_lockfile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P1-5: `setup --probe` pins pre-wrap write tools (0 drift) and includes extra MCP configs."""
+    """`setup --probe` pins pre-wrap write tools (0 drift) and includes extra MCP configs."""
     monkeypatch.setattr("mcpgov.policy.mcpgov_on_user_path", lambda: False)
     ws, fs_srv, sql_srv = _create_base_workspace(tmp_path)
     api_srv = tmp_path / "servers" / "qa_api_server.py"
@@ -2021,10 +2021,10 @@ def test_p1_5_setup_probe_pre_wrap_write_tools_and_extra_mcp_config_lockfile(
         assert "tool_hash_drift" not in audit_text
 
 
-def test_p2_1_leading_dash_server_name_argv_parses_cleanly(
+def test_leading_dash_server_name_argv_parses_cleanly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P2-1: Leading-`-` server names emit `--server=-name` and parse cleanly via `build_parser`."""
+    """Leading-`-` server names emit `--server=-name` and parse cleanly via `build_parser`."""
     monkeypatch.setattr("mcpgov.policy.mcpgov_on_user_path", lambda: True)
     ws, fs_srv, _ = _create_base_workspace(tmp_path)
     _write_file(
@@ -2072,10 +2072,10 @@ def test_p2_1_leading_dash_server_name_argv_parses_cleanly(
     assert run_doctor(ws).wrapped_servers == 2
 
 
-def test_p2_2_cursor_gemini_shell_allowlist_scrub_and_opencode_jsonc_noop_comments(
+def test_cursor_gemini_shell_allowlist_scrub_and_opencode_jsonc_noop_comments(
     tmp_path: Path,
 ) -> None:
-    """P2-2: Scrub Cursor/Gemini blanket shell allows and keep opencode.jsonc comments on no-op."""
+    """Scrub Cursor/Gemini blanket shell allows and keep opencode.jsonc comments on no-op."""
     # 1. Cursor terminalAllowlist scrubbing
     ws_cur = tmp_path / "cursor_ws"
     ws_cur.mkdir()

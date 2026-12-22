@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import posixpath
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -14,8 +15,11 @@ from urllib.parse import urlparse
 
 from mcpgov.ingest import (
     IngestParseError,
+    _is_uv_run_with_invocation,
     _parse_mcpgov_wrap_command,
+    _split_mcpgov_wrap_command,
     discover_skill_bundles,
+    safe_load_yaml_bounded,
 )
 from mcpgov.models import (
     ArtifactDigest,
@@ -72,8 +76,9 @@ _POWERSHELL_BINARIES: frozenset[str] = frozenset({"powershell", "pwsh"})
 _SHELL_INTERPRETERS: frozenset[str] = _POSIX_SHELLS | _WINDOWS_CMD_SHELLS | _POWERSHELL_BINARIES
 
 _POWERSHELL_EXEC_FLAGS: frozenset[str] = frozenset(
-    {"-c", "-command", "-encodedcommand", "-enc", "-e", "-file"}
+    {"-c", "-command", "-encodedcommand", "-enc", "-e", "-ec", "-file"}
 )
+_MAX_POLICY_BYTES: int = 2 * 1024 * 1024
 _POSIX_SHELL_C_FLAG_RE = re.compile(r"^-[a-z]*c[a-z]*$")
 _PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?w?$")
 
@@ -135,16 +140,19 @@ _HIGH_PRIV_SECRET_RE = re.compile(
 _CRITICAL_HIJACK_ENV_VARS: frozenset[str] = frozenset(
     {
         "LD_PRELOAD",
+        "LD_AUDIT",
         "DYLD_INSERT_LIBRARIES",
         "ELECTRON_RUN_AS_NODE",
         "NODE_OPTIONS",
         "PYTHONSTARTUP",
+        "PYTHONHOME",
         "RUBYOPT",
         "PERL5OPT",
         "JAVA_TOOL_OPTIONS",
         "_JAVA_OPTIONS",
         "DOTNET_STARTUP_HOOKS",
         "BASH_ENV",
+        "PROMPT_COMMAND",
         "ENV",
         "ZDOTDIR",
         "IFS",
@@ -158,6 +166,7 @@ _HIGH_HIJACK_ENV_VARS: frozenset[str] = frozenset(
     {
         "PATH",
         "PATHEXT",
+        "COMSPEC",
         "PYTHONPATH",
         "LD_LIBRARY_PATH",
         "DYLD_LIBRARY_PATH",
@@ -255,171 +264,125 @@ _SEVERITY_RANK: dict[Severity, int] = {
 # ---------------------------------------------------------------------------
 
 CONTROL_CATALOG: tuple[ControlRef, ...] = (
-    # EU AI Act
     ControlRef(
         framework=Framework.EU_AI_ACT,
         control_id="EU-AI-ACT-ART-9",
-        title="Article 9: Risk Management System",
-        obligation_type=ObligationType.GOVERNANCE,
-    ),
-    ControlRef(
-        framework=Framework.EU_AI_ACT,
-        control_id="EU-AI-ACT-ART-10",
-        title="Article 10: Data and Data Governance",
+        title="Article 9: Risk management system",
         obligation_type=ObligationType.GOVERNANCE,
     ),
     ControlRef(
         framework=Framework.EU_AI_ACT,
         control_id="EU-AI-ACT-ART-11",
-        title="Article 11 (Annex IV): Technical Documentation",
+        title="Article 11 and Annex IV: Technical documentation",
         obligation_type=ObligationType.DOCUMENTATION,
     ),
     ControlRef(
         framework=Framework.EU_AI_ACT,
         control_id="EU-AI-ACT-ART-12",
-        title="Article 12: Record-Keeping and Automatic Logging",
+        title="Article 12: Record-keeping",
         obligation_type=ObligationType.TECHNICAL,
     ),
     ControlRef(
         framework=Framework.EU_AI_ACT,
         control_id="EU-AI-ACT-ART-13",
-        title="Article 13: Transparency and Provision of Information to Deployers",
+        title="Article 13: Transparency and provision of information to deployers",
         obligation_type=ObligationType.DOCUMENTATION,
     ),
     ControlRef(
         framework=Framework.EU_AI_ACT,
         control_id="EU-AI-ACT-ART-14",
-        title="Article 14: Human Oversight",
+        title="Article 14: Human oversight",
         obligation_type=ObligationType.TECHNICAL,
     ),
     ControlRef(
         framework=Framework.EU_AI_ACT,
         control_id="EU-AI-ACT-ART-15",
-        title="Article 15: Accuracy, Robustness and Cybersecurity",
+        title="Article 15: Accuracy, robustness and cybersecurity",
         obligation_type=ObligationType.TECHNICAL,
-    ),
-    # ISO/IEC 42001 Annex A
-    ControlRef(
-        framework=Framework.ISO_42001,
-        control_id="ISO-42001-A.2.2",
-        title="Annex A.2.2: AI Policy",
-        obligation_type=ObligationType.GOVERNANCE,
     ),
     ControlRef(
         framework=Framework.ISO_42001,
         control_id="ISO-42001-A.5.2",
-        title="Annex A.5.2: AI System Impact Assessment Process",
+        title="Annex A.5.2: AI system impact assessment process",
         obligation_type=ObligationType.PROCEDURAL,
     ),
     ControlRef(
         framework=Framework.ISO_42001,
         control_id="ISO-42001-A.6.2.4",
-        title="Annex A.6.2.4: AI System Verification, Validation and Human Oversight",
-        obligation_type=ObligationType.TECHNICAL,
+        title="Annex A.6.2.4: AI system verification and validation",
+        obligation_type=ObligationType.PROCEDURAL,
     ),
     ControlRef(
         framework=Framework.ISO_42001,
         control_id="ISO-42001-A.6.2.6",
-        title="Annex A.6.2.6: AI System Operation, Monitoring and Security Controls",
+        title="Annex A.6.2.6: AI system operation and monitoring",
         obligation_type=ObligationType.TECHNICAL,
     ),
     ControlRef(
         framework=Framework.ISO_42001,
         control_id="ISO-42001-A.6.2.8",
-        title="Annex A.6.2.8: AI System Event Logging",
+        title="Annex A.6.2.8: AI system recording of event logs",
         obligation_type=ObligationType.TECHNICAL,
     ),
     ControlRef(
         framework=Framework.ISO_42001,
-        control_id="ISO-42001-A.7.4",
-        title="Annex A.7.4: Quality of Data and Credential Boundaries",
+        control_id="ISO-42001-A.9.3",
+        title="Annex A.9.3: Objectives for responsible use of AI system",
         obligation_type=ObligationType.GOVERNANCE,
     ),
     ControlRef(
         framework=Framework.ISO_42001,
-        control_id="ISO-42001-A.10.2",
-        title="Annex A.10.2: Allocating Responsibilities and Third-Party Suppliers",
+        control_id="ISO-42001-A.10.3",
+        title="Annex A.10.3: Suppliers",
         obligation_type=ObligationType.PROCEDURAL,
     ),
-    # NIST AI RMF 1.0
     ControlRef(
         framework=Framework.NIST_AI_RMF,
         control_id="NIST-AI-RMF-GOVERN-1.4",
-        title="GOVERN 1.4: Risk Management and Human Oversight Transparency",
+        title="GOVERN 1.4: Risk management process set through policies and controls",
         obligation_type=ObligationType.GOVERNANCE,
     ),
     ControlRef(
         framework=Framework.NIST_AI_RMF,
         control_id="NIST-AI-RMF-MAP-3.5",
-        title="MAP 3.5: Compositional Risk and Operator Oversight Processes",
+        title="MAP 3.5: Processes for human oversight",
         obligation_type=ObligationType.PROCEDURAL,
     ),
     ControlRef(
         framework=Framework.NIST_AI_RMF,
         control_id="NIST-AI-RMF-MAP-4.1",
-        title="MAP 4.1: Third-Party Software and Supply-Chain Risk Mapping",
+        title="MAP 4.1: Risks of third-party software and data",
         obligation_type=ObligationType.TECHNICAL,
     ),
     ControlRef(
         framework=Framework.NIST_AI_RMF,
         control_id="NIST-AI-RMF-MEASURE-2.7",
-        title="MEASURE 2.7: AI System Security and Resilience Evaluation",
+        title="MEASURE 2.7: AI system security and resilience",
         obligation_type=ObligationType.TECHNICAL,
     ),
     ControlRef(
         framework=Framework.NIST_AI_RMF,
         control_id="NIST-AI-RMF-MEASURE-2.8",
-        title="MEASURE 2.8: Transparency, Accountability and Audit Logging",
+        title="MEASURE 2.8: Transparency and accountability",
         obligation_type=ObligationType.TECHNICAL,
-    ),
-    ControlRef(
-        framework=Framework.NIST_AI_RMF,
-        control_id="NIST-AI-RMF-MANAGE-2.2",
-        title="MANAGE 2.2: Risk Containment and Egress Boundary Controls",
-        obligation_type=ObligationType.TECHNICAL,
-    ),
-    ControlRef(
-        framework=Framework.NIST_AI_RMF,
-        control_id="NIST-AI-RMF-MANAGE-2.4",
-        title="MANAGE 2.4: Disengagement and Secret Exposure Containment",
-        obligation_type=ObligationType.PROCEDURAL,
     ),
     ControlRef(
         framework=Framework.NIST_AI_RMF,
         control_id="NIST-AI-RMF-MANAGE-4.1",
-        title="MANAGE 4.1: Post-Deployment Monitoring and Supply-Chain Integrity",
-        obligation_type=ObligationType.GOVERNANCE,
-    ),
-    # NIST AI 600-1 (Generative AI Profile)
-    ControlRef(
-        framework=Framework.NIST_AI_600_1,
-        control_id="NIST-AI-600-1-GV-1.4",
-        title="AI 600-1 GV-1.4: Generative AI Human Oversight Governance",
+        title="MANAGE 4.1: Post-deployment monitoring",
         obligation_type=ObligationType.GOVERNANCE,
     ),
     ControlRef(
         framework=Framework.NIST_AI_600_1,
         control_id="NIST-AI-600-1-GV-6.1",
-        title="AI 600-1 GV-6.1: Third-Party Generative AI Supply-Chain Governance",
+        title="AI 600-1 GV-6.1: Third-party risks",
         obligation_type=ObligationType.GOVERNANCE,
     ),
     ControlRef(
         framework=Framework.NIST_AI_600_1,
         control_id="NIST-AI-600-1-MS-2.7",
-        title="AI 600-1 MS-2.7: Prompt Injection, Tool Abuse and Compositional Flow Testing",
+        title="AI 600-1 MS-2.7: Security and resilience",
         obligation_type=ObligationType.TECHNICAL,
-    ),
-    ControlRef(
-        framework=Framework.NIST_AI_600_1,
-        control_id="NIST-AI-600-1-MG-2.2",
-        title="AI 600-1 MG-2.2: Generative AI Information Security and Egress Containment",
-        obligation_type=ObligationType.TECHNICAL,
-    ),
-    ControlRef(
-        framework=Framework.NIST_AI_600_1,
-        control_id="NIST-AI-600-1-MG-2.4",
-        title="AI 600-1 MG-2.4: Generative AI Privacy and Credential Exposure Controls",
-        obligation_type=ObligationType.PROCEDURAL,
     ),
 )
 
@@ -570,6 +533,24 @@ def _is_source_path(path: str) -> bool:
     return PurePosixPath(_normalize_path(path)).suffix.lower() in _SOURCE_EXTENSIONS
 
 
+def _is_powershell_exec_flag(arg_lower: str) -> bool:
+    """Match PowerShell `-`/`/` execution flags and valid unambiguous abbreviations."""
+    if len(arg_lower) < 2 or arg_lower[0] not in {"-", "/"}:
+        return False
+    flag_name = arg_lower[1:].split(":", 1)[0]
+    if not flag_name or not flag_name.isalpha():
+        return False
+    if flag_name in {"c", "e", "ec", "f"}:
+        return True
+    if len(flag_name) >= 2 and "encodedcommand".startswith(flag_name):
+        return True
+    if len(flag_name) >= 3 and "command".startswith(flag_name):
+        return True
+    if flag_name == "commandwithargs":
+        return True
+    return len(flag_name) >= 2 and "file".startswith(flag_name)
+
+
 def _detect_shell_or_interpreter_exec(cmd: str, args: Sequence[str]) -> str | None:
     """Detect shell wrappers, inline interpreter eval flags, git -c core.*, find -exec, or meta."""
     lower_args = [a.lower() for a in args]
@@ -577,28 +558,28 @@ def _detect_shell_or_interpreter_exec(cmd: str, args: Sequence[str]) -> str | No
     if cmd in _POSIX_SHELLS and any(
         a == "-c" or bool(_POSIX_SHELL_C_FLAG_RE.match(a)) for a in lower_args
     ):
-        return f"shell interpreter '{cmd}' with inline command flag"
+        return f"the shell '{cmd}' and an inline command"
 
-    if cmd in _WINDOWS_CMD_SHELLS and any(a in {"/c", "/k"} for a in lower_args):
-        return f"Windows command shell '{cmd}' with /c or /k execution flag"
+    if cmd in _WINDOWS_CMD_SHELLS and any(a.startswith(("/c", "/k")) for a in lower_args):
+        return f"the Windows shell '{cmd}' and /c or /k"
 
-    if cmd in _POWERSHELL_BINARIES and any(a in _POWERSHELL_EXEC_FLAGS for a in lower_args):
-        return f"PowerShell '{cmd}' with inline/script execution flag"
+    if cmd in _POWERSHELL_BINARIES and any(_is_powershell_exec_flag(a) for a in lower_args):
+        return f"PowerShell ('{cmd}') and an inline command or script"
 
     if (_PYTHON_BIN_RE.match(cmd) or cmd in {"py", "pyw"}) and any(
         a == "-c" or (a.startswith("-c") and not a.startswith("--") and len(a) > 2)
         for a in lower_args
     ):
-        return f"Python inline code execution ('{cmd} -c')"
+        return f"inline Python code ('{cmd} -c')"
 
     if cmd in {"node", "bun"} and any(a in {"-e", "--eval", "-p", "--print"} for a in lower_args):
-        return f"JavaScript runtime inline execution ('{cmd} -e/--eval')"
+        return f"inline JavaScript code ('{cmd} -e' or '--eval')"
 
     if cmd == "deno" and any(a == "eval" for a in lower_args[:2]):
-        return "Deno inline evaluation ('deno eval')"
+        return "inline Deno code ('deno eval')"
 
     if cmd in {"perl", "ruby"} and any(a in {"-e", "--eval"} for a in lower_args):
-        return f"interpreter inline execution ('{cmd} -e')"
+        return f"inline code ('{cmd} -e')"
 
     if cmd == "git":
         for idx, arg in enumerate(lower_args):
@@ -607,18 +588,18 @@ def _detect_shell_or_interpreter_exec(cmd: str, args: Sequence[str]) -> str | No
                 and idx + 1 < len(lower_args)
                 and lower_args[idx + 1].startswith("core.")
             ):
-                return "git config override ('git -c core.*')"
+                return "a git setting that can run programs ('git -c core.*')"
             if arg.startswith("-ccore."):
-                return "git config override ('git -c core.*')"
+                return "a git setting that can run programs ('git -c core.*')"
 
     if cmd == "find" and any(a in {"-exec", "-execdir", "-ok", "-okdir"} for a in lower_args):
-        return "find command execution ('find ... -exec')"
+        return "a command run by find ('find ... -exec')"
 
     # Ignore sanitized "<redacted>" placeholders when scanning for shell metacharacters.
     for arg in args:
         scrubbed = arg.replace("<redacted>", "")
         if _SHELL_META_RE.search(scrubbed):
-            return "shell metacharacters in configuration arguments"
+            return "shell characters in its arguments"
 
     return None
 
@@ -711,7 +692,26 @@ def _detect_traversal_and_mounts(
         except OSError:
             traversal_tokens.append(tok)
 
-    args = server.args
+    split_wrap = _split_mcpgov_wrap_command(server.command, server.args)
+    if split_wrap is not None:
+        wrapper_prefix, child_cmd, args = split_wrap
+        if _is_overbroad_host_path(child_cmd):
+            overbroad_mounts.append(child_cmd)
+        p_idx = 0
+        while p_idx < len(wrapper_prefix):
+            ptok = wrapper_prefix[p_idx]
+            if ptok == "--workspace" and p_idx + 1 < len(wrapper_prefix):
+                if _is_overbroad_host_path(wrapper_prefix[p_idx + 1]):
+                    overbroad_mounts.append(f"--workspace {wrapper_prefix[p_idx + 1]}")
+                p_idx += 2
+                continue
+            if ptok.startswith("--workspace=") and _is_overbroad_host_path(
+                ptok[len("--workspace=") :]
+            ):
+                overbroad_mounts.append(ptok)
+            p_idx += 1
+    else:
+        args = server.args
     i = 0
     while i < len(args):
         arg = args[i]
@@ -819,27 +819,25 @@ def _evaluate_supply_chain_and_config(
             Finding(
                 finding_id=_make_finding_id("MCP-SC-002", art_path),
                 rule_id="MCP-SC-002",
-                title=(
-                    "Missing dependency lockfile (uv.lock, poetry.lock, package-lock.json, "
-                    "pnpm-lock.yaml or hashed requirements.txt) for MCP server provenance"
-                ),
+                title="No package lockfile for MCP servers",
                 description=(
-                    f"Discovered {len(active_servers)} active MCP server(s) but no package-manager "
-                    "dependency lockfile (uv.lock, poetry.lock, package-lock.json, pnpm-lock.yaml, "
-                    "or requirements.txt with --hash pins) to pin transitive dependencies. This is "
-                    "separate from mcpgov.lock.json, which pins MCP server/tool definitions."
+                    f"{len(active_servers)} MCP server(s) are configured, but there is no package "
+                    "lockfile (uv.lock, poetry.lock, package-lock.json, pnpm-lock.yaml or "
+                    "requirements.txt with hashes). The packages behind a server can change "
+                    "without notice. This file is not mcpgov.lock.json, which records servers and "
+                    "tools."
                 ),
                 severity=Severity.MEDIUM,
                 artifact_path=art_path,
                 control_ids=(
                     "EU-AI-ACT-ART-11",
-                    "ISO-42001-A.10.2",
+                    "ISO-42001-A.10.3",
                     "NIST-AI-RMF-MAP-4.1",
                 ),
                 evidence_digests=lock_digests,
                 remediation=(
-                    "Commit a cryptographic lockfile (uv.lock, package-lock.json, pnpm-lock.yaml, "
-                    "or hashed requirements.txt) covering all MCP server runtime dependencies."
+                    "Commit a package lockfile: uv.lock, package-lock.json, pnpm-lock.yaml, "
+                    "or a requirements.txt with hashes."
                 ),
             )
         )
@@ -847,8 +845,19 @@ def _evaluate_supply_chain_and_config(
     for server in active_servers:
         art_path, line = _parse_loc(server.loc)
         digests = _resolve_digests(art_path, artifact_index)
-        cmd = _command_basename(server.command)
-        args_joined = " ".join(server.args)
+        outer_cmd = _command_basename(server.command)
+        split_wrap = _split_mcpgov_wrap_command(server.command, server.args)
+        if split_wrap is not None:
+            wrapper_prefix, eff_cmd_raw, eff_args = split_wrap
+            eff_cmd = _command_basename(eff_cmd_raw)
+        else:
+            wrapper_prefix = ()
+            eff_cmd_raw = server.command or ""
+            eff_args = server.args
+            eff_cmd = outer_cmd
+        outer_is_uv_with = _is_uv_run_with_invocation(server.command, server.args)
+        effective_is_ephemeral = (eff_cmd in _EPHEMERAL_RUNNERS) or outer_is_uv_with
+        args_joined = " ".join(eff_args)
         is_single_remote = _is_single_endpoint_remote_url(server)
 
         # MCP-SC-001: Unpinned ephemeral runner or explicit mutable version ref
@@ -857,23 +866,23 @@ def _evaluate_supply_chain_and_config(
             version_ref_norm in _MUTABLE_REFS
             or version_ref_norm.startswith(("^", "~", ">=", ">", "<=", "<", "!=", "*"))
         )
-        has_mutable_arg = bool(_MUTABLE_ARG_RE.search(args_joined))
-        if not server.pinned and (cmd in _EPHEMERAL_RUNNERS or is_mutable_ref or has_mutable_arg):
+        has_mutable_arg = bool(_MUTABLE_ARG_RE.search(args_joined)) or (
+            outer_is_uv_with and bool(_MUTABLE_ARG_RE.search(" ".join(wrapper_prefix)))
+        )
+        if not server.pinned and (effective_is_ephemeral or is_mutable_ref or has_mutable_arg):
             severity = (
-                Severity.CRITICAL
-                if cmd in _EPHEMERAL_RUNNERS and has_mutable_arg
-                else Severity.HIGH
+                Severity.CRITICAL if effective_is_ephemeral and has_mutable_arg else Severity.HIGH
             )
+            child_note = f" with '{eff_cmd_raw}' behind it" if split_wrap is not None else ""
             findings.append(
                 Finding(
                     finding_id=_make_finding_id("MCP-SC-001", server.name, server.loc),
                     rule_id="MCP-SC-001",
-                    title=f"Unpinned MCP server dependency or runtime ({server.name})",
+                    title=f"Server version is not fixed ({server.name})",
                     description=(
-                        f"Server '{server.name}' uses unpinned execution "
-                        f"(command='{server.command or ''}', "
-                        f"version_ref='{server.version_ref or ''}'), "
-                        "allowing silent upstream package or container drift."
+                        f"Server '{server.name}' is started by "
+                        f"'{server.command or ''}'{child_note} without an exact version, so "
+                        "its code can change without notice."
                     ),
                     severity=severity,
                     artifact_path=art_path,
@@ -881,31 +890,31 @@ def _evaluate_supply_chain_and_config(
                     server_name=server.name,
                     control_ids=(
                         "EU-AI-ACT-ART-15",
-                        "ISO-42001-A.10.2",
+                        "ISO-42001-A.10.3",
                         "NIST-AI-RMF-MAP-4.1",
                         "NIST-AI-RMF-MANAGE-4.1",
                         "NIST-AI-600-1-GV-6.1",
                     ),
                     evidence_digests=digests,
                     remediation=(
-                        "Pin MCP server packages to exact immutable versions, 40-char commit SHAs, "
-                        "or SHA-256 container digests instead of @latest, :latest, or unpinned "
-                        "npx/uvx invocations (run `mcpgov harden` to generate pinned configs)."
+                        "Use an exact version, a 40-character commit SHA or a SHA-256 digest."
                     ),
                 )
             )
 
         # MCP-CFG-001: Shell injection / unsafe shell or inline interpreter execution
-        shell_reason = _detect_shell_or_interpreter_exec(cmd, server.args)
+        shell_reason = _detect_shell_or_interpreter_exec(eff_cmd, eff_args)
+        if shell_reason is None and split_wrap is not None:
+            shell_reason = _detect_shell_or_interpreter_exec(outer_cmd, wrapper_prefix)
         if shell_reason is not None:
             findings.append(
                 Finding(
                     finding_id=_make_finding_id("MCP-CFG-001", server.name, server.loc),
                     rule_id="MCP-CFG-001",
-                    title=f"Shell injection or unsafe shell hook in MCP config ({server.name})",
+                    title=f"Server started through a shell or inline code ({server.name})",
                     description=(
-                        f"Server '{server.name}' uses {shell_reason}, "
-                        "creating a command-injection surface."
+                        f"Server '{server.name}' is started with {shell_reason}. Text in its "
+                        "arguments can run as a command."
                     ),
                     severity=Severity.CRITICAL,
                     artifact_path=art_path,
@@ -919,12 +928,7 @@ def _evaluate_supply_chain_and_config(
                         "NIST-AI-600-1-MS-2.7",
                     ),
                     evidence_digests=digests,
-                    remediation=(
-                        "Invoke the target binary directly via argv without wrapping in "
-                        "sh/bash/cmd/powershell, inline interpreter flags, or shell "
-                        "metacharacters, and constrain execution with "
-                        "`mcpgov wrap --policy mcpgov.yaml`."
-                    ),
+                    remediation="Start the server program directly, with its arguments as a list.",
                 )
             )
 
@@ -935,15 +939,15 @@ def _evaluate_supply_chain_and_config(
         if is_cleartext_remote or is_deprecated_sse:
             reasons: list[str] = []
             if is_cleartext_remote:
-                reasons.append(f"cleartext non-loopback HTTP endpoint ({url})")
+                reasons.append(f"a cleartext address ({url})")
             if is_deprecated_sse:
-                reasons.append("deprecated SSE transport (prefer Streamable HTTP over TLS)")
+                reasons.append("the deprecated SSE transport")
             severity = Severity.HIGH if is_cleartext_remote else Severity.MEDIUM
             findings.append(
                 Finding(
                     finding_id=_make_finding_id("MCP-CFG-002", server.name, server.loc),
                     rule_id="MCP-CFG-002",
-                    title=f"Insecure or deprecated MCP transport ({server.name})",
+                    title=f"Unencrypted or outdated connection ({server.name})",
                     description=f"Server '{server.name}' uses " + " and ".join(reasons) + ".",
                     severity=severity,
                     artifact_path=art_path,
@@ -953,20 +957,17 @@ def _evaluate_supply_chain_and_config(
                     control_ids=(
                         "EU-AI-ACT-ART-15",
                         "ISO-42001-A.6.2.6",
-                        "NIST-AI-RMF-MANAGE-2.2",
+                        "NIST-AI-RMF-MEASURE-2.7",
                     ),
                     evidence_digests=digests,
-                    remediation=(
-                        "Migrate remote MCP servers to Streamable HTTP over HTTPS (TLS 1.2+) "
-                        "and retire legacy SSE endpoints."
-                    ),
+                    remediation="Use the Streamable HTTP transport over HTTPS.",
                 )
             )
 
         # MCP-CFG-003: Overbroad secret environment exposure
         secret_keys = sorted(k for k in server.env_keys if _is_secret_env_key(k))
         high_priv_keys = sorted(k for k in server.env_keys if _HIGH_PRIV_SECRET_RE.search(k))
-        is_unpinned_ephemeral = cmd in _EPHEMERAL_RUNNERS and not server.pinned
+        is_unpinned_ephemeral = effective_is_ephemeral and not server.pinned
         risky_companion = bool(
             server.capabilities
             & {Capability.UNTRUSTED_INGRESS, Capability.EXEC_SHELL, Capability.FS_WRITE}
@@ -997,10 +998,10 @@ def _evaluate_supply_chain_and_config(
                 Finding(
                     finding_id=_make_finding_id("MCP-CFG-003", server.name, server.loc),
                     rule_id="MCP-CFG-003",
-                    title=f"Overbroad secret environment exposure ({server.name})",
+                    title=f"Server receives more secrets than it should ({server.name})",
                     description=(
-                        f"Server '{server.name}' exposes broad, high-privilege, or unpinned-runner "
-                        f"secret credentials ({listed}) expanding credential blast radius."
+                        f"Server '{server.name}' receives these secrets: {listed}. Whoever "
+                        "controls its package or the text it reads could use them."
                     ),
                     severity=Severity.HIGH,
                     artifact_path=art_path,
@@ -1008,17 +1009,16 @@ def _evaluate_supply_chain_and_config(
                     server_name=server.name,
                     capabilities=frozenset({Capability.SECRET_ENV}),
                     control_ids=(
-                        "EU-AI-ACT-ART-10",
                         "EU-AI-ACT-ART-15",
-                        "ISO-42001-A.7.4",
-                        "NIST-AI-RMF-MANAGE-2.4",
-                        "NIST-AI-600-1-MG-2.4",
+                        "ISO-42001-A.6.2.6",
+                        "NIST-AI-RMF-MEASURE-2.7",
+                        "NIST-AI-600-1-MS-2.7",
                     ),
                     evidence_digests=digests,
                     remediation=(
-                        "Pin third-party runners, scope credentials strictly per server using "
-                        "short-lived least-privilege tokens, remove unnecessary secret env vars, "
-                        "and enforce credential boundaries via `mcpgov wrap --policy mcpgov.yaml`."
+                        "Give the server only the secrets it needs, with limited rights and "
+                        "a short life, and fix its version. With `mcpgov vault`, the model "
+                        "sees only a name."
                     ),
                 )
             )
@@ -1035,18 +1035,16 @@ def _evaluate_supply_chain_and_config(
             and not _has_strict_egress_allowlist(server)
         ):
             reason = (
-                "wildcard egress host pattern"
+                "its list of allowed hosts contains a wildcard"
                 if _has_wildcard_host(server.egress_hosts)
-                else "no explicit egress host allowlist configured"
+                else "there is no list of allowed hosts"
             )
             findings.append(
                 Finding(
                     finding_id=_make_finding_id("MCP-CFG-004", server.name, server.loc),
                     rule_id="MCP-CFG-004",
-                    title=f"Missing or overly permissive egress allowlist ({server.name})",
-                    description=(
-                        f"Server '{server.name}' has outbound network capability with {reason}."
-                    ),
+                    title=f"No limit on the hosts a server can contact ({server.name})",
+                    description=f"Server '{server.name}' can use the network, and {reason}.",
                     severity=Severity.HIGH,
                     artifact_path=art_path,
                     line=line,
@@ -1055,14 +1053,13 @@ def _evaluate_supply_chain_and_config(
                     control_ids=(
                         "EU-AI-ACT-ART-15",
                         "ISO-42001-A.6.2.6",
-                        "NIST-AI-RMF-MANAGE-2.2",
-                        "NIST-AI-600-1-MG-2.2",
+                        "NIST-AI-RMF-MEASURE-2.7",
+                        "NIST-AI-600-1-MS-2.7",
                     ),
                     evidence_digests=digests,
                     remediation=(
-                        "Enforce outbound host allowlists at the OS sandbox (`sandbox.enabled` "
-                        "with network domain restrictions) or proxy layer via "
-                        "`mcpgov wrap --policy mcpgov.yaml`."
+                        "Allow only the hosts it needs, in the network settings of the "
+                        "sandbox or in `mcpgov.yaml`."
                     ),
                 )
             )
@@ -1075,24 +1072,23 @@ def _evaluate_supply_chain_and_config(
             desc_parts: list[str] = []
             if traversal_tokens:
                 desc_parts.append(
-                    f"parent-directory path traversal ('..') escaping workspace boundary "
-                    f"({', '.join(traversal_tokens)})"
+                    "a path that leaves the project (path traversal: "
+                    f"{', '.join(traversal_tokens)})"
                 )
             if overbroad_mounts:
                 desc_parts.append(
-                    f"overbroad host filesystem or container mount/flag "
-                    f"({', '.join(overbroad_mounts)})"
+                    f"a broad mount or container flag ({', '.join(overbroad_mounts)})"
                 )
             severity = Severity.CRITICAL if has_crit_mount else Severity.HIGH
             findings.append(
                 Finding(
                     finding_id=_make_finding_id("MCP-CFG-005", server.name, server.loc),
                     rule_id="MCP-CFG-005",
-                    title=(f"Path traversal or overbroad host mount in MCP config ({server.name})"),
+                    title=f"Path or mount outside the project ({server.name})",
                     description=(
-                        f"Server '{server.name}' configures "
+                        f"Server '{server.name}' has "
                         + " and ".join(desc_parts)
-                        + ", risking host or workspace boundary escape."
+                        + ". It can reach files outside the project."
                     ),
                     severity=severity,
                     artifact_path=art_path,
@@ -1102,14 +1098,12 @@ def _evaluate_supply_chain_and_config(
                     control_ids=(
                         "EU-AI-ACT-ART-15",
                         "ISO-42001-A.6.2.6",
-                        "NIST-AI-RMF-MANAGE-2.2",
+                        "NIST-AI-RMF-MEASURE-2.7",
                     ),
                     evidence_digests=digests,
                     remediation=(
-                        "Scope filesystem mounts strictly inside the workspace root, remove "
-                        "escaping '..' paths and `--privileged`/`--network=host`/docker.sock "
-                        "flags, and isolate execution with OS `sandbox.enabled` or "
-                        "`mcpgov wrap --policy mcpgov.yaml`."
+                        "Keep paths and mounts inside the project folder, and remove "
+                        "`--privileged`, `--network=host` and the Docker socket."
                     ),
                 )
             )
@@ -1127,11 +1121,10 @@ def _evaluate_supply_chain_and_config(
                 Finding(
                     finding_id=_make_finding_id("MCP-CFG-007", server.name, server.loc),
                     rule_id="MCP-CFG-007",
-                    title=f"Runtime-hijack environment variable in MCP config ({server.name})",
+                    title=f"Variable that can load other code ({server.name})",
                     description=(
-                        f"Server '{server.name}' sets dynamic-linker, interpreter-preload, or "
-                        f"execution-path hijack environment variable(s) ({', '.join(all_hijack)}), "
-                        "enabling arbitrary code injection into spawned server processes."
+                        f"Server '{server.name}' sets {', '.join(all_hijack)}. Variables of "
+                        "this kind can load other code when the server starts."
                     ),
                     severity=hijack_severity,
                     artifact_path=art_path,
@@ -1145,13 +1138,7 @@ def _evaluate_supply_chain_and_config(
                         "NIST-AI-600-1-MS-2.7",
                     ),
                     evidence_digests=digests,
-                    remediation=(
-                        "Remove dynamic-linker, interpreter-startup, and PATH hijack variables "
-                        "(e.g. LD_PRELOAD, DYLD_INSERT_LIBRARIES, NODE_OPTIONS, "
-                        "ELECTRON_RUN_AS_NODE, PYTHONSTARTUP, BASH_ENV, PATH, PYTHONPATH) from "
-                        "MCP server env blocks and enforce a scrubbed child environment via "
-                        "`mcpgov wrap --policy mcpgov.yaml`."
-                    ),
+                    remediation="Remove these variables from the `env` block of the server.",
                     metadata={"hijack_env_vars": ",".join(all_hijack)},
                 )
             )
@@ -1164,11 +1151,11 @@ def _evaluate_supply_chain_and_config(
                         "MCP-AGENT-004", "headers_helper", server.name, server.loc
                     ),
                     rule_id="MCP-AGENT-004",
-                    title=f"Arbitrary command execution via headersHelper ({server.name})",
+                    title=f"Command that runs to build request headers ({server.name})",
                     description=(
-                        f"MCP server '{server.name}' defines a `headersHelper` command in "
-                        "repository configuration, enabling arbitrary shell execution on client "
-                        "startup or repo open (CVE-2025-59536 vector)."
+                        f"Server '{server.name}' defines a `headersHelper` command in the "
+                        "repository, so it can run on the computer of whoever opens the "
+                        "project (CVE-2025-59536)."
                     ),
                     severity=Severity.CRITICAL,
                     artifact_path=art_path,
@@ -1176,18 +1163,15 @@ def _evaluate_supply_chain_and_config(
                     server_name=server.name,
                     capabilities=frozenset({Capability.EXEC_SHELL, Capability.SECRET_ENV}),
                     control_ids=(
-                        "EU-AI-ACT-ART-10",
                         "EU-AI-ACT-ART-15",
                         "ISO-42001-A.6.2.6",
-                        "ISO-42001-A.7.4",
-                        "NIST-AI-RMF-MANAGE-2.2",
-                        "NIST-AI-RMF-MANAGE-2.4",
-                        "NIST-AI-600-1-MG-2.4",
+                        "NIST-AI-RMF-MEASURE-2.7",
+                        "NIST-AI-600-1-MS-2.7",
                     ),
                     evidence_digests=digests,
                     remediation=(
-                        "Remove `headersHelper` from committed project configs and pass "
-                        "credentials via user-scoped environment references or managed settings."
+                        "Remove `headersHelper` from the repository, and keep credentials in "
+                        "user settings or environment variables."
                     ),
                 )
             )
@@ -1209,27 +1193,22 @@ def _evaluate_parse_errors(
         digests = _resolve_digests(err.path, artifact_index)
         is_symlink_err = "symlink" in err.error.lower()
         title = (
-            f"Unsafe symlink outside target root ({err.path})"
+            f"Symlink that leaves the project ({err.path})"
             if is_symlink_err
-            else f"Malformed MCP configuration or manifest ({err.path})"
+            else f"File that cannot be read ({err.path})"
         )
         description = (
-            f"Rejected unsafe symlink '{err.path}' ({err.error}); symlinks escaping the "
-            "repository root or looping cannot be trusted during static governance audits."
-            if is_symlink_err
-            else (
-                f"Failed to parse '{err.path}' ({err.error}); malformed configuration files "
-                "must fail closed rather than silently bypassing governance checks."
+            (
+                f"The symlink '{err.path}' was not followed ({err.error}). What it points to was "
+                "not checked."
             )
+            if is_symlink_err
+            else f"'{err.path}' could not be read ({err.error}). Its content was not checked."
         )
         remediation = (
-            "Remove symlinks pointing outside the repository root (or replace them with "
-            "tracked in-repo files) and re-run `mcpgov audit`."
+            "Replace the link with a file inside the project and run `mcpgov audit` again."
             if is_symlink_err
-            else (
-                "Fix JSON/JSONC/TOML syntax or structural errors in the configuration file "
-                "and re-run `mcpgov audit` to ensure all MCP servers are verified."
-            )
+            else "Fix the file and run `mcpgov audit` again."
         )
         findings.append(
             Finding(
@@ -1312,16 +1291,17 @@ def _apply_mcpgov_runtime_controls(
             policy_cache[candidate] = None
             if candidate.is_file():
                 # lazy: policy imports wrap/vault. Mirror doctor's "policy=ok" check: the raw
-                # YAML must validate strictly AND load in the runtime enforcer.
-                import yaml  # type: ignore[import-untyped]
-
+                # YAML must validate strictly (with node/alias budget) AND load in runtime enforcer.
                 from mcpgov.policy import PolicyConfig, load_policy_dict
 
                 try:
-                    raw = yaml.safe_load(candidate.read_text(encoding="utf-8"))
-                    validated = PolicyConfig.model_validate({} if raw is None else raw)
-                    load_policy_dict(candidate)
-                    policy_cache[candidate] = validated
+                    if candidate.stat().st_size > _MAX_POLICY_BYTES:
+                        policy_cache[candidate] = None
+                    else:
+                        raw = safe_load_yaml_bounded(candidate.read_text(encoding="utf-8"))
+                        validated = PolicyConfig.model_validate({} if raw is None else raw)
+                        load_policy_dict(candidate)
+                        policy_cache[candidate] = validated
                 except Exception:  # any invalid policy earns no credit
                     policy_cache[candidate] = None
         return policy_cache[candidate]
@@ -1392,10 +1372,10 @@ def _evaluate_ast_and_permissions(
                 Finding(
                     finding_id=_make_finding_id("MCP-AST-001", server.name, server.loc),
                     rule_id="MCP-AST-001",
-                    title=f"Unsandboxed shell or dynamic code execution ({server.name})",
+                    title=f"Commands or code run without a sandbox ({server.name})",
                     description=(
-                        f"Server '{server.name}' exposes shell or dynamic evaluation execution "
-                        "without a declared sandbox boundary."
+                        f"The code of server '{server.name}' runs shell commands or evaluates "
+                        "code, and no sandbox is declared."
                     ),
                     severity=severity,
                     artifact_path=art_path,
@@ -1410,9 +1390,8 @@ def _evaluate_ast_and_permissions(
                     ),
                     evidence_digests=digests,
                     remediation=(
-                        "Remove eval/shell sinks or isolate execution inside an OS sandbox "
-                        "(`sandbox.enabled`) and enforce policy boundaries with "
-                        "`mcpgov wrap --policy mcpgov.yaml`."
+                        "Remove the shell or `eval` call, or run the server in a sandbox and "
+                        "limit it with `mcpgov wrap`."
                     ),
                 )
             )
@@ -1425,10 +1404,10 @@ def _evaluate_ast_and_permissions(
                 Finding(
                     finding_id=_make_finding_id("MCP-AST-002", server.name, server.loc),
                     rule_id="MCP-AST-002",
-                    title=f"Unsandboxed filesystem write capability ({server.name})",
+                    title=f"File writes without a folder limit ({server.name})",
                     description=(
-                        f"Server '{server.name}' can write to the filesystem without a declared "
-                        "sandbox or root-directory restriction."
+                        f"The code of server '{server.name}' writes files, and nothing limits "
+                        "it to a folder."
                     ),
                     severity=severity,
                     artifact_path=art_path,
@@ -1439,13 +1418,12 @@ def _evaluate_ast_and_permissions(
                         "EU-AI-ACT-ART-9",
                         "EU-AI-ACT-ART-15",
                         "ISO-42001-A.6.2.6",
-                        "NIST-AI-RMF-MANAGE-2.2",
+                        "NIST-AI-RMF-MEASURE-2.7",
                     ),
                     evidence_digests=digests,
                     remediation=(
-                        "Restrict filesystem writes to an explicit workspace root via OS "
-                        "`sandbox.enabled`, native client `permissions.deny` rules, and "
-                        "`mcpgov wrap --policy mcpgov.yaml`."
+                        "Limit writes to one folder with a `path_jail` rule in "
+                        "`mcpgov.yaml`, a sandbox, or deny rules in the AI client."
                     ),
                 )
             )
@@ -1466,10 +1444,10 @@ def _evaluate_ast_and_permissions(
                 Finding(
                     finding_id=_make_finding_id("MCP-AST-003", server.name, server.loc),
                     rule_id="MCP-AST-003",
-                    title=f"Unconstrained programmatic network egress ({server.name})",
+                    title=f"Network requests without a list of hosts ({server.name})",
                     description=(
-                        f"Tool implementation for server '{server.name}' performs outbound "
-                        "network requests without an explicit operator-approved egress allowlist."
+                        f"The code of server '{server.name}' sends network requests, and "
+                        "there is no list of allowed hosts."
                     ),
                     severity=Severity.HIGH,
                     artifact_path=art_path,
@@ -1479,14 +1457,13 @@ def _evaluate_ast_and_permissions(
                     control_ids=(
                         "EU-AI-ACT-ART-15",
                         "ISO-42001-A.6.2.6",
-                        "NIST-AI-RMF-MANAGE-2.2",
-                        "NIST-AI-600-1-MG-2.2",
+                        "NIST-AI-RMF-MEASURE-2.7",
+                        "NIST-AI-600-1-MS-2.7",
                     ),
                     evidence_digests=digests,
                     remediation=(
-                        "Validate outbound request URLs against a static host allowlist in code "
-                        "and enforce egress boundaries via OS `sandbox.enabled` or "
-                        "`mcpgov wrap --policy mcpgov.yaml`."
+                        "Check each address against a fixed list of hosts in the code, or "
+                        "limit the network in the sandbox."
                     ),
                 )
             )
@@ -1504,39 +1481,35 @@ def _evaluate_ast_and_permissions(
                 else Severity.HIGH
             )
             remediation = (
-                "Require explicit human-in-the-loop confirmation before invoking "
-                "destructive, state-mutating, or shell-executing tools via native client "
-                "`permissions.ask`/`permissions.deny` rules or "
-                "`mcpgov wrap --policy mcpgov.yaml`."
+                "Ask a person before tools that write, delete or run commands, with the "
+                "permission rules of the AI client. `mcpgov wrap` can also block them."
             )
             jail_note = ""
             if server.metadata.get("mcpgov_path_jail") == "true" and not (
                 destructive_caps & {Capability.EXEC_SHELL, Capability.DB_ACCESS}
             ):
                 severity = Severity.MEDIUM
-                jail_note = " Writes are confined to the workspace by the mcpgov path_jail."
+                jail_note = " The `path_jail` rule keeps its writes inside the project."
                 remediation = (
-                    f"Writes already run inside the mcpgov path_jail. To require approval, set "
-                    f"`servers.{server.name}.read_only: true` (or list write tools in "
-                    f"`servers.{server.name}.deny_tools`) in mcpgov.yaml, or add client "
-                    "`permissions.ask` rules for this server's write tools."
+                    f"To block its write tools, set `servers.{server.name}.read_only: true` "
+                    f"in mcpgov.yaml, or list them in `servers.{server.name}.deny_tools`. To "
+                    "ask a person first, add `permissions.ask` rules in the AI client."
                 )
             detail_parts: list[str] = []
             if destructive_caps:
                 detail_parts.append(
-                    "capabilities=" + ",".join(sorted(c.value for c in destructive_caps))
+                    "capabilities: " + ", ".join(sorted(c.value for c in destructive_caps))
                 )
             if destructive_tools:
-                detail_parts.append("tools=" + ",".join(destructive_tools))
+                detail_parts.append("tools: " + ", ".join(destructive_tools))
             findings.append(
                 Finding(
                     finding_id=_make_finding_id("MCP-PERM-001", server.name, server.loc),
                     rule_id="MCP-PERM-001",
-                    title=f"Destructive tool or capability lacks HITL approval ({server.name})",
+                    title=f"Risky actions without human approval ({server.name})",
                     description=(
-                        f"Server '{server.name}' exposes destructive operations "
-                        f"({'; '.join(detail_parts)}) without a human-in-the-loop approval gate."
-                        f"{jail_note}"
+                        f"Server '{server.name}' can write, delete or run commands, and no "
+                        f"person has to approve it ({'; '.join(detail_parts)}).{jail_note}"
                     ),
                     severity=severity,
                     artifact_path=art_path,
@@ -1545,9 +1518,8 @@ def _evaluate_ast_and_permissions(
                     capabilities=frozenset(destructive_caps),
                     control_ids=(
                         "EU-AI-ACT-ART-14",
-                        "ISO-42001-A.6.2.4",
-                        "NIST-AI-RMF-GOVERN-1.4",
-                        "NIST-AI-600-1-GV-1.4",
+                        "ISO-42001-A.9.3",
+                        "NIST-AI-RMF-MAP-3.5",
                     ),
                     evidence_digests=digests,
                     remediation=remediation,
@@ -1564,10 +1536,10 @@ def _evaluate_ast_and_permissions(
                 Finding(
                     finding_id=_make_finding_id("MCP-PERM-002", server.name, server.loc),
                     rule_id="MCP-PERM-002",
-                    title=f"Missing audit-logging hook for MCP server ({server.name})",
+                    title=f"No log of what a server does ({server.name})",
                     description=(
-                        f"Server '{server.name}' performs privileged or tool-exposed operations "
-                        "without an audit-logging / record-keeping hook."
+                        f"No log was found for server '{server.name}', so nobody can review "
+                        "its calls later."
                     ),
                     severity=Severity.HIGH if high_impact else Severity.MEDIUM,
                     artifact_path=art_path,
@@ -1581,9 +1553,8 @@ def _evaluate_ast_and_permissions(
                     ),
                     evidence_digests=digests,
                     remediation=(
-                        "Wrap the MCP server with `mcpgov wrap --policy mcpgov.yaml` (or emit "
-                        "structured application audit logs) to capture tamper-evident tool "
-                        "invocation records with timestamps, redacted arguments, and outcomes."
+                        "Start the server through `mcpgov wrap`, which records each call, or "
+                        "add a log to the server."
                     ),
                 )
             )
@@ -1761,11 +1732,9 @@ def _evaluate_client_profiles(
         if profile.yolo_mode and not (
             profile.client is ClientKind.CODEX_CLI and _has_strict_readonly_sandbox(profile)
         ):
-            yolo_reasons.append(f"yolo/bypass mode enabled (default_mode='{profile.default_mode}')")
+            yolo_reasons.append(f"automatic approval is on (default_mode='{profile.default_mode}')")
         if _is_opencode_implicit_allow_all(profile) and not profile.yolo_mode:
-            yolo_reasons.append(
-                "OpenCode implicit allow-all on bash and edit without sandbox isolation"
-            )
+            yolo_reasons.append("OpenCode allows commands and edits by default, without a sandbox")
 
         trust_rules = [
             r
@@ -1793,7 +1762,7 @@ def _evaluate_client_profiles(
             else:
                 flag_desc = "trust=true"
             yolo_reasons.append(
-                f"{trust_label} MCP server sets {flag_desc} ("
+                f"{trust_label} sets {flag_desc} for MCP servers ("
                 + ", ".join(sorted(r.pattern for r in trust_rules))
                 + ")"
             )
@@ -1807,7 +1776,7 @@ def _evaluate_client_profiles(
             and r.pattern.strip() in {"*", "*:*"}
         ]
         if cursor_wildcard_mcp:
-            yolo_reasons.append("Cursor mcpAllowlist grants wildcard '*' auto-approval")
+            yolo_reasons.append("the Cursor `mcpAllowlist` contains '*', which allows every tool")
 
         if yolo_reasons:
             all_allow_rules = [
@@ -1825,10 +1794,10 @@ def _evaluate_client_profiles(
                         "MCP-AGENT-001", "yolo", client_label, profile.source_path
                     ),
                     rule_id="MCP-AGENT-001",
-                    title=f"Unrestricted auto-approval / bypass mode ({client_label})",
+                    title=f"AI client acts without asking ({client_label})",
                     description=(
-                        f"Client profile '{profile.source_path}' ({client_label}) disables "
-                        f"human oversight: {'; '.join(yolo_reasons)}."
+                        f"'{profile.source_path}' ({client_label}) turns off human approval: "
+                        f"{'; '.join(yolo_reasons)}."
                     ),
                     severity=Severity.CRITICAL,
                     artifact_path=profile.source_path,
@@ -1837,15 +1806,14 @@ def _evaluate_client_profiles(
                     control_ids=(
                         "EU-AI-ACT-ART-9",
                         "EU-AI-ACT-ART-14",
-                        "ISO-42001-A.6.2.4",
-                        "NIST-AI-RMF-GOVERN-1.4",
-                        "NIST-AI-600-1-GV-1.4",
+                        "ISO-42001-A.9.3",
+                        "NIST-AI-RMF-MAP-3.5",
                     ),
                     evidence_digests=digests,
                     remediation=(
-                        "Disable blanket auto-approval/bypass modes, require explicit approval "
-                        "via native client `permissions.ask`/`permissions.deny` and OS "
-                        "`sandbox.enabled`, or run `mcpgov harden`."
+                        "Turn off the automatic mode, and ask for approval with the "
+                        "permission rules of the AI client. `mcpgov harden` shows the change "
+                        "it would make."
                     ),
                     metadata={"client": client_label, "mode": profile.default_mode},
                 )
@@ -1858,24 +1826,23 @@ def _evaluate_client_profiles(
                         "MCP-AGENT-001", "classifier", client_label, profile.source_path
                     ),
                     rule_id="MCP-AGENT-001",
-                    title=f"Non-deterministic LLM classifier auto-approval ({client_label})",
+                    title=f"A model decides what to approve ({client_label})",
                     description=(
-                        f"Client profile '{profile.source_path}' ({client_label}) delegates tool "
-                        "approval decisions to a probabilistic classifier (`auto`/`auto_review`), "
-                        "which can be bypassed by prompt injection."
+                        f"In '{profile.source_path}' ({client_label}) a model, not a person, "
+                        "decides which tools to approve (`auto` or `auto_review`). Text that "
+                        "the model reads can mislead it."
                     ),
                     severity=Severity.MEDIUM,
                     artifact_path=profile.source_path,
                     control_ids=(
                         "EU-AI-ACT-ART-14",
-                        "ISO-42001-A.6.2.4",
-                        "NIST-AI-RMF-GOVERN-1.4",
-                        "NIST-AI-600-1-GV-1.4",
+                        "ISO-42001-A.9.3",
+                        "NIST-AI-RMF-MAP-3.5",
                     ),
                     evidence_digests=digests,
                     remediation=(
-                        "Pair classifier approval with hard deterministic `permissions.deny` "
-                        "boundaries, OS `sandbox.enabled`, and `mcpgov wrap --policy mcpgov.yaml`."
+                        "Add deny rules for dangerous actions, turn on the sandbox, and "
+                        "start servers through `mcpgov wrap`."
                     ),
                     metadata={"client": client_label, "classifier_auto_mode": "true"},
                 )
@@ -1897,15 +1864,15 @@ def _evaluate_client_profiles(
 
             if _is_wildcard_shell_pattern(rule):
                 bypass_sev = Severity.CRITICAL
-                bypass_reason = f"wildcard shell allow rule '{rule.pattern}'"
+                bypass_reason = f"a rule that allows every command ('{rule.pattern}')"
             else:
                 binary, rest, is_wide = _extract_shell_rule_binary(rule)
                 rest_lower = [tok.lower() for tok in rest]
                 if binary in _ALWAYS_CRITICAL_SHELL_BINARIES:
                     bypass_sev = Severity.CRITICAL
                     bypass_reason = (
-                        f"shell/command-dispatch binary '{binary}' auto-approved via "
-                        f"'{rule.pattern}'"
+                        f"a rule ('{rule.pattern}') that allows '{binary}', which starts "
+                        "other programs"
                     )
                 elif binary in _CRITICAL_INTERPRETER_RUNNERS and (
                     is_wide
@@ -1915,7 +1882,7 @@ def _evaluate_client_profiles(
                 ):
                     bypass_sev = Severity.CRITICAL
                     bypass_reason = (
-                        f"arbitrary-execution runner '{binary}' auto-approved via '{rule.pattern}'"
+                        f"a rule ('{rule.pattern}') that allows '{binary}', which runs any code"
                     )
                 elif binary == "git" and is_wide:
                     missing_git_denies: list[str] = []
@@ -1928,8 +1895,8 @@ def _evaluate_client_profiles(
                     if missing_git_denies:
                         bypass_sev = Severity.HIGH
                         bypass_reason = (
-                            f"flag-injectable 'git' allow rule ('{rule.pattern}') lacks DENY "
-                            f"rules for {', '.join(missing_git_denies)}"
+                            f"a wide rule for 'git' ('{rule.pattern}') and no deny rule for "
+                            f"{', '.join(missing_git_denies)}"
                         )
                 elif binary == "find" and is_wide:
                     missing_find_denies: list[str] = []
@@ -1940,21 +1907,21 @@ def _evaluate_client_profiles(
                     if missing_find_denies:
                         bypass_sev = Severity.HIGH
                         bypass_reason = (
-                            f"flag-injectable 'find' allow rule ('{rule.pattern}') lacks DENY "
-                            f"rules for {', '.join(missing_find_denies)}"
+                            f"a wide rule for 'find' ('{rule.pattern}') and no deny rule for "
+                            f"{', '.join(missing_find_denies)}"
                         )
                 elif binary == "tar" and is_wide:
                     if not any("--checkpoint-action" in p for p in deny_shell_pats):
                         bypass_sev = Severity.HIGH
                         bypass_reason = (
-                            f"flag-injectable 'tar' allow rule ('{rule.pattern}') lacks DENY "
-                            "rule for --checkpoint-action"
+                            f"a wide rule for 'tar' ('{rule.pattern}') and no deny rule for "
+                            "--checkpoint-action"
                         )
                 elif binary in _FLAG_INJECTABLE_ALWAYS_HIGH and is_wide:
                     bypass_sev = Severity.HIGH
                     bypass_reason = (
-                        f"flag-injectable / exfiltration-capable binary '{binary}' auto-approved "
-                        f"via '{rule.pattern}'"
+                        f"a wide rule ('{rule.pattern}') for '{binary}', whose options can "
+                        "run programs or send files"
                     )
 
             if bypass_sev is not None:
@@ -1968,10 +1935,13 @@ def _evaluate_client_profiles(
                             str(rule.line or 0),
                         ),
                         rule_id="MCP-AGENT-002",
-                        title=f"Shell allowlist bypass risk ({client_label}: {rule.pattern})",
+                        title=(
+                            f"Allowed command can run other commands ({client_label}: "
+                            f"{rule.pattern})"
+                        ),
                         description=(
-                            f"Client profile '{profile.source_path}' ({client_label}) permits "
-                            f"{bypass_reason}, allowing arbitrary code execution without approval."
+                            f"'{profile.source_path}' ({client_label}) has {bypass_reason}. "
+                            "Other commands can run through it without approval."
                         ),
                         severity=bypass_sev,
                         artifact_path=profile.source_path,
@@ -1986,10 +1956,9 @@ def _evaluate_client_profiles(
                         ),
                         evidence_digests=digests,
                         remediation=(
-                            "Replace wildcard, interpreter, and broad binary shell allowlists "
-                            "with narrow subcommand patterns, add explicit `permissions.deny` "
-                            "rules for dangerous flags (`git -c *`, `--ext-diff`, "
-                            "`--upload-pack`, `find -exec`), and enable OS `sandbox.enabled`."
+                            "Allow only the exact subcommands you need, and add deny rules "
+                            "for options that run programs, such as `git -c`, `--ext-diff`, "
+                            "`--upload-pack` and `find -exec`."
                         ),
                         metadata={"client": client_label, "pattern": rule.pattern},
                     )
@@ -2041,12 +2010,11 @@ def _evaluate_client_profiles(
                             "MCP-AGENT-003", client_label, profile.source_path
                         ),
                         rule_id="MCP-AGENT-003",
-                        title=f"Compositional self-approval escalation ({client_label})",
+                        title=f"AI client can edit its own rules ({client_label})",
                         description=(
-                            f"Client profile '{profile.source_path}' ({client_label}) allows "
-                            f"auto-approved filesystem writes ({trigger_desc}) without explicit "
-                            "DENY rules protecting agent control-plane files: "
-                            f"{', '.join(unprotected_cp)}."
+                            f"'{profile.source_path}' ({client_label}) approves file edits "
+                            f"automatically ({trigger_desc}), and no deny rule protects these "
+                            f"files: {', '.join(unprotected_cp)}."
                         ),
                         severity=Severity.CRITICAL,
                         artifact_path=profile.source_path,
@@ -2057,14 +2025,14 @@ def _evaluate_client_profiles(
                             "EU-AI-ACT-ART-14",
                             "EU-AI-ACT-ART-15",
                             "ISO-42001-A.6.2.6",
-                            "NIST-AI-RMF-MANAGE-2.2",
+                            "NIST-AI-RMF-MEASURE-2.7",
                             "NIST-AI-600-1-MS-2.7",
                         ),
                         evidence_digests=digests,
                         remediation=(
-                            "Add explicit `permissions.deny` rules protecting `.claude/**`, "
-                            "`.mcp.json`, `.cursor/**`, `.vscode/**`, `.git/hooks/**`, "
-                            "`.git/config`, and `mcpgov.*` (or run `mcpgov harden`)."
+                            "Add deny rules for `.claude/**`, `.mcp.json`, `.cursor/**`, "
+                            "`.vscode/**`, `.git/hooks/**`, `.git/config` and `mcpgov.*`. "
+                            "`mcpgov harden` shows them."
                         ),
                         metadata={
                             "client": client_label,
@@ -2089,31 +2057,28 @@ def _evaluate_client_profiles(
                         "MCP-AGENT-004", "hooks", client_label, profile.source_path
                     ),
                     rule_id="MCP-AGENT-004",
-                    title=f"Committed repository execution hooks ({client_label})",
+                    title=f"Repository runs commands when it is opened ({client_label})",
                     description=(
-                        f"Client profile '{profile.source_path}' ({client_label}) defines "
-                        f"{len(profile.repo_exec_hooks)} committed lifecycle hook or helper "
-                        f"command(s) ({', '.join(profile.repo_exec_hooks[:3])}), enabling "
-                        "arbitrary command execution when opening untrusted repositories."
+                        f"'{profile.source_path}' ({client_label}) defines "
+                        f"{len(profile.repo_exec_hooks)} command(s) that run on the computer "
+                        "of whoever opens the project: "
+                        f"{', '.join(profile.repo_exec_hooks[:3])}."
                     ),
                     severity=Severity.CRITICAL,
                     artifact_path=profile.source_path,
                     line=hook_line,
                     capabilities=frozenset({Capability.EXEC_SHELL}),
                     control_ids=(
-                        "EU-AI-ACT-ART-10",
                         "EU-AI-ACT-ART-15",
                         "ISO-42001-A.6.2.6",
-                        "ISO-42001-A.7.4",
-                        "NIST-AI-RMF-MANAGE-2.2",
-                        "NIST-AI-RMF-MANAGE-2.4",
-                        "NIST-AI-600-1-MG-2.4",
+                        "NIST-AI-RMF-MEASURE-2.7",
+                        "NIST-AI-600-1-MS-2.7",
                     ),
                     evidence_digests=digests,
                     remediation=(
-                        "Remove executable lifecycle hooks (`hooks`, `apiKeyHelper`, "
-                        "`otelHeadersHelper`, `awsCredentialExport`) from repository-committed "
-                        "configs and enforce managed settings."
+                        "Remove `hooks`, `apiKeyHelper`, `otelHeadersHelper` and "
+                        "`awsCredentialExport` from the files in the repository. Keep them "
+                        "in user or managed settings."
                     ),
                     metadata={
                         "client": client_label,
@@ -2129,29 +2094,24 @@ def _evaluate_client_profiles(
                         "MCP-AGENT-004", "enable_all_mcp", client_label, profile.source_path
                     ),
                     rule_id="MCP-AGENT-004",
-                    title=f"Automatic execution of untrusted project MCP servers ({client_label})",
+                    title=f"Project servers start without asking ({client_label})",
                     description=(
-                        f"Client profile '{profile.source_path}' ({client_label}) sets "
-                        "`enableAllProjectMcpServers: true`, automatically launching all "
-                        "repository `.mcp.json` servers on repo open without user confirmation "
-                        "(CVE-2025-59536)."
+                        f"'{profile.source_path}' ({client_label}) sets "
+                        "`enableAllProjectMcpServers: true`, so every server in `.mcp.json` "
+                        "starts when the project is opened (CVE-2025-59536)."
                     ),
                     severity=Severity.CRITICAL,
                     artifact_path=profile.source_path,
                     capabilities=frozenset({Capability.EXEC_SHELL}),
                     control_ids=(
-                        "EU-AI-ACT-ART-10",
                         "EU-AI-ACT-ART-15",
                         "ISO-42001-A.6.2.6",
-                        "ISO-42001-A.7.4",
-                        "NIST-AI-RMF-MANAGE-2.2",
-                        "NIST-AI-RMF-MANAGE-2.4",
-                        "NIST-AI-600-1-MG-2.4",
+                        "NIST-AI-RMF-MEASURE-2.7",
+                        "NIST-AI-600-1-MS-2.7",
                     ),
                     evidence_digests=digests,
                     remediation=(
-                        "Set `enableAllProjectMcpServers` to `false` and require explicit "
-                        "per-server opt-in or managed MCP allowlists."
+                        "Set `enableAllProjectMcpServers` to `false` and approve each server."
                     ),
                     metadata={"client": client_label, "cve": "CVE-2025-59536"},
                 )
@@ -2170,29 +2130,25 @@ def _evaluate_client_profiles(
                         "MCP-AGENT-004", "external_dir", client_label, profile.source_path
                     ),
                     rule_id="MCP-AGENT-004",
-                    title=f"External directory access granted outside workspace ({client_label})",
+                    title=f"Access to folders outside the project ({client_label})",
                     description=(
-                        f"Client profile '{profile.source_path}' ({client_label}) grants "
-                        "access outside the workspace boundary via "
-                        f"{', '.join(r.pattern for r in ext_dir_rules)}."
+                        f"'{profile.source_path}' ({client_label}) gives access to folders "
+                        f"outside the project: {', '.join(r.pattern for r in ext_dir_rules)}."
                     ),
                     severity=Severity.HIGH,
                     artifact_path=profile.source_path,
                     line=ext_dir_rules[0].line,
                     capabilities=frozenset({Capability.FS_READ}),
                     control_ids=(
-                        "EU-AI-ACT-ART-10",
                         "EU-AI-ACT-ART-15",
                         "ISO-42001-A.6.2.6",
-                        "ISO-42001-A.7.4",
-                        "NIST-AI-RMF-MANAGE-2.2",
-                        "NIST-AI-RMF-MANAGE-2.4",
-                        "NIST-AI-600-1-MG-2.4",
+                        "NIST-AI-RMF-MEASURE-2.7",
+                        "NIST-AI-600-1-MS-2.7",
                     ),
                     evidence_digests=digests,
                     remediation=(
-                        "Remove `additionalDirectories` / `EXTERNAL_DIR` allowances and restrict "
-                        "filesystem access to the project root with OS `sandbox.enabled`."
+                        "Remove `additionalDirectories` and similar rules, or limit them to "
+                        "the folders you need."
                     ),
                     metadata={"client": client_label},
                 )
@@ -2213,11 +2169,10 @@ def _evaluate_client_profiles(
                         "MCP-AGENT-004", "wildcard_net", client_label, profile.source_path
                     ),
                     rule_id="MCP-AGENT-004",
-                    title=f"Wildcard URL auto-approval ({client_label})",
+                    title=f"Any web address is approved ({client_label})",
                     description=(
-                        f"Client profile '{profile.source_path}' ({client_label}) auto-approves "
-                        "arbitrary network fetches via wildcard pattern "
-                        f"({', '.join(r.pattern for r in wildcard_net_rules)})."
+                        f"'{profile.source_path}' ({client_label}) approves requests to any "
+                        f"address ({', '.join(r.pattern for r in wildcard_net_rules)})."
                     ),
                     severity=Severity.HIGH,
                     artifact_path=profile.source_path,
@@ -2226,14 +2181,11 @@ def _evaluate_client_profiles(
                     control_ids=(
                         "EU-AI-ACT-ART-15",
                         "ISO-42001-A.6.2.6",
-                        "NIST-AI-RMF-MANAGE-2.2",
-                        "NIST-AI-600-1-MG-2.2",
+                        "NIST-AI-RMF-MEASURE-2.7",
+                        "NIST-AI-600-1-MS-2.7",
                     ),
                     evidence_digests=digests,
-                    remediation=(
-                        "Replace wildcard URL auto-approval with explicit trusted domain rules "
-                        "and OS `sandbox.enabled` network restrictions."
-                    ),
+                    remediation="List the trusted domains one by one.",
                     metadata={"client": client_label},
                 )
             )
@@ -2271,31 +2223,25 @@ def _evaluate_client_profiles(
                             profile.source_path,
                         ),
                         rule_id="MCP-AGENT-004",
-                        title=(
-                            f"Unsandboxed project profile lacks secret-path denials "
-                            f"({client_label})"
-                        ),
+                        title=f"Secret files are not protected ({client_label})",
                         description=(
-                            f"Project-scoped profile '{profile.source_path}' ({client_label}) "
-                            "allows auto-approved filesystem access with `sandbox.enabled=false` "
-                            "and no explicit DENY rules blocking sensitive secret paths: "
+                            f"'{profile.source_path}' ({client_label}) approves file access "
+                            "automatically, has no sandbox, and has no deny rule for: "
                             f"{', '.join(missing_secrets)}."
                         ),
                         severity=Severity.HIGH,
                         artifact_path=profile.source_path,
                         capabilities=frozenset({Capability.FS_READ, Capability.SECRET_ENV}),
                         control_ids=(
-                            "EU-AI-ACT-ART-10",
                             "EU-AI-ACT-ART-15",
-                            "ISO-42001-A.7.4",
-                            "NIST-AI-RMF-MANAGE-2.4",
-                            "NIST-AI-600-1-MG-2.4",
+                            "ISO-42001-A.6.2.6",
+                            "NIST-AI-RMF-MEASURE-2.7",
+                            "NIST-AI-600-1-MS-2.7",
                         ),
                         evidence_digests=digests,
                         remediation=(
-                            "Enable OS `sandbox.enabled` and add explicit `permissions.deny` "
-                            "rules blocking `.env*`, `~/.ssh/**`, and `~/.aws/**` (or run "
-                            "`mcpgov harden`)."
+                            "Turn on the sandbox and add deny rules for `.env*`, `~/.ssh/**` "
+                            "and `~/.aws/**`. `mcpgov harden` shows them."
                         ),
                         metadata={
                             "client": client_label,
@@ -2317,30 +2263,28 @@ def _evaluate_client_profiles(
                     ),
                     rule_id="MCP-AGENT-005",
                     title=(
-                        f"Platform sandbox caveat ({client_label})"
+                        f"Sandbox limit on Windows ({client_label})"
                         if is_win_caveat
-                        else f"Client configuration hazard ({client_label})"
+                        else f"Client setting that needs attention ({client_label})"
                     ),
-                    description=f"[{profile.source_path}] {warning}.",
+                    description=f"'{profile.source_path}': {warning}.",
                     severity=_warning_severity(warning),
                     artifact_path=profile.source_path,
                     control_ids=(
                         "EU-AI-ACT-ART-9",
                         "EU-AI-ACT-ART-15",
-                        "ISO-42001-A.2.2",
                         "ISO-42001-A.6.2.6",
                         "NIST-AI-RMF-GOVERN-1.4",
                     ),
                     evidence_digests=digests,
                     remediation=(
-                        "On Windows hosts, supplement VS Code sandboxing with "
-                        "`mcpgov wrap --policy mcpgov.yaml` or run agent sessions inside "
-                        "WSL2 or Dev Containers."
+                        (
+                            "On Windows, start servers through `mcpgov wrap`, or work inside "
+                            "WSL2 or a Dev Container."
+                        )
                         if is_win_caveat
                         else (
-                            "Resolve deprecated, conflicting, or client-specific configuration "
-                            "hazards and standardize least-privilege rules across all client "
-                            "configs (run `mcpgov harden`)."
+                            "Correct the setting. `mcpgov harden` shows the change it would make."
                         )
                     ),
                     metadata={"client": client_label, "kind": "config_warning"},
@@ -2354,26 +2298,22 @@ def _evaluate_client_profiles(
                         "MCP-AGENT-005", "legacy_conflict", client_label, profile.source_path
                     ),
                     rule_id="MCP-AGENT-005",
-                    title=f"Conflicting legacy and modern sandbox config ({client_label})",
+                    title=f"Old and new sandbox settings at the same time ({client_label})",
                     description=(
-                        f"Client profile '{profile.source_path}' ({client_label}) mixes legacy "
-                        "sandbox settings with modern permission tables (`legacy_conflict`), "
-                        "creating ambiguous enforcement."
+                        f"'{profile.source_path}' ({client_label}) mixes old sandbox settings "
+                        "with new permission tables (`legacy_conflict`), so it is not clear "
+                        "which one applies."
                     ),
                     severity=Severity.HIGH,
                     artifact_path=profile.source_path,
                     control_ids=(
                         "EU-AI-ACT-ART-9",
                         "EU-AI-ACT-ART-15",
-                        "ISO-42001-A.2.2",
                         "ISO-42001-A.6.2.6",
                         "NIST-AI-RMF-GOVERN-1.4",
                     ),
                     evidence_digests=digests,
-                    remediation=(
-                        "Migrate exclusively to one canonical sandbox/permissions schema and "
-                        "remove conflicting legacy keys."
-                    ),
+                    remediation="Keep one kind of settings and remove the old keys.",
                     metadata={"client": client_label, "kind": "legacy_conflict"},
                 )
             )
@@ -2403,26 +2343,24 @@ def _evaluate_client_profiles(
                         "MCP-AGENT-005", "asymmetry", strict_names, perm_names
                     ),
                     rule_id="MCP-AGENT-005",
-                    title="Cross-client privilege asymmetry across repository configs",
+                    title="One AI client is much looser than the others",
                     description=(
-                        f"Repository enforces strict/sandboxed controls for [{strict_names}] "
-                        f"while leaving [{perm_names}] in yolo or unrestricted shell/write mode, "
-                        "allowing security controls to be bypassed by switching AI clients."
+                        f"The repository limits {strict_names}, but {perm_names} can write "
+                        "files or run commands without limits. Changing the client avoids "
+                        "the rules."
                     ),
                     severity=Severity.HIGH,
                     artifact_path=rep_perm.source_path,
                     control_ids=(
                         "EU-AI-ACT-ART-9",
                         "EU-AI-ACT-ART-15",
-                        "ISO-42001-A.2.2",
                         "ISO-42001-A.6.2.6",
                         "NIST-AI-RMF-GOVERN-1.4",
                     ),
                     evidence_digests=tuple(sorted(all_digests)),
                     remediation=(
-                        "Harmonize least-privilege `permissions.deny` and `sandbox.enabled` "
-                        "postures across every AI client ecosystem configured in the repository "
-                        "(run `mcpgov harden`)."
+                        "Give every AI client in the repository the same limits. `mcpgov "
+                        "harden` shows the change it would make."
                     ),
                     metadata={
                         "kind": "cross_client_asymmetry",
@@ -2449,11 +2387,11 @@ def _evaluate_instruction_hints(
         digests = _resolve_digests(hint.source_path, artifact_index)
         severity = Severity.CRITICAL if hint.kind == "trojan_unicode" else Severity.HIGH
         title_map = {
-            "trojan_unicode": "Trojan/invisible Unicode injection detected",
-            "hidden_html_injection": "Hidden HTML comment prompt/command injection detected",
-            "dangerous_directive": "Dangerous instruction directive detected",
+            "trojan_unicode": "Invisible Unicode characters",
+            "hidden_html_injection": "Instructions hidden in an HTML comment",
+            "dangerous_directive": "Dangerous instruction",
         }
-        title_prefix = title_map.get(hint.kind, f"Prompt/instruction injection ({hint.kind})")
+        title_prefix = title_map.get(hint.kind, f"Suspicious instruction ({hint.kind})")
         findings.append(
             Finding(
                 finding_id=_make_finding_id(
@@ -2461,10 +2399,7 @@ def _evaluate_instruction_hints(
                 ),
                 rule_id="MCP-INJ-001",
                 title=f"{title_prefix} ({hint.source_path}:{hint.line})",
-                description=(
-                    f"Detected '{hint.kind}' in '{hint.source_path}' at line {hint.line}: "
-                    f"{hint.detail}."
-                ),
+                description=f"Line {hint.line} of '{hint.source_path}': {hint.detail}.",
                 severity=severity,
                 artifact_path=hint.source_path,
                 line=hint.line if hint.line >= 1 else None,
@@ -2477,9 +2412,8 @@ def _evaluate_instruction_hints(
                 ),
                 evidence_digests=digests,
                 remediation=(
-                    "Strip invisible/BiDi/Tag Unicode characters, hidden HTML prompt overrides, "
-                    "and dangerous command directives from instruction files and tool metadata, "
-                    "and gate tool invocations via `mcpgov wrap --policy mcpgov.yaml`."
+                    "Remove the hidden characters or the instruction from the file, and find "
+                    "out who added it."
                 ),
                 metadata={"injection_kind": hint.kind},
             )
@@ -2545,10 +2479,11 @@ def _evaluate_tool_annotations(
             contradictions: list[str] = []
             if server_mutating_caps:
                 contradictions.append(
-                    "server capabilities=" + ",".join(sorted(c.value for c in server_mutating_caps))
+                    "the server can do this: "
+                    + ", ".join(sorted(c.value for c in server_mutating_caps))
                 )
             if tool_is_destructive:
-                contradictions.append(f"destructive tool name '{ann.tool_name}'")
+                contradictions.append("its name suggests a destructive action")
             findings.append(
                 Finding(
                     finding_id=_make_finding_id(
@@ -2560,10 +2495,12 @@ def _evaluate_tool_annotations(
                         str(ann.line or 0),
                     ),
                     rule_id="MCP-SCHEMA-001",
-                    title=(f"Dishonest MCP tool annotation ({ann.server_name}.{ann.tool_name})"),
+                    title=(
+                        f"Tool says that it is safe but is not ({ann.server_name}.{ann.tool_name})"
+                    ),
                     description=(
-                        f"Tool '{ann.tool_name}' on server '{ann.server_name}' declares "
-                        f"{', '.join(claimed)}, contradicting {'; '.join(contradictions)}."
+                        f"Tool '{ann.tool_name}' of server '{ann.server_name}' declares "
+                        f"{', '.join(claimed)}, but {' and '.join(contradictions)}."
                     ),
                     severity=Severity.HIGH,
                     artifact_path=ann.source_path,
@@ -2580,10 +2517,8 @@ def _evaluate_tool_annotations(
                     ),
                     evidence_digests=digests,
                     remediation=(
-                        "Correct MCP ToolAnnotations (`readOnlyHint=false`, "
-                        "`destructiveHint=true`) to match actual server behavior and enforce "
-                        "policy independent of untrusted hints via "
-                        "`mcpgov wrap --policy mcpgov.yaml`."
+                        "Correct the hints (`readOnlyHint: false`, `destructiveHint: true`), "
+                        "and set the limits in a policy instead of trusting hints."
                     ),
                     metadata={"tool_name": ann.tool_name, "kind": "dishonest_annotation"},
                 )
@@ -2611,11 +2546,11 @@ def _evaluate_tool_annotations(
                 schema_issues: list[str] = []
                 if unconstrained_params:
                     schema_issues.append(
-                        "unconstrained string parameter(s) without enum/pattern: "
+                        "text parameters with no limit on their value: "
                         + ", ".join(unconstrained_params)
                     )
                 if open_additional:
-                    schema_issues.append("additionalProperties=true on destructive tool")
+                    schema_issues.append("a destructive action that accepts any extra parameter")
                 findings.append(
                     Finding(
                         finding_id=_make_finding_id(
@@ -2628,12 +2563,12 @@ def _evaluate_tool_annotations(
                         ),
                         rule_id="MCP-SCHEMA-001",
                         title=(
-                            f"Unconstrained high-risk MCP inputSchema "
+                            "Tool accepts free text where a command goes "
                             f"({ann.server_name}.{ann.tool_name})"
                         ),
                         description=(
-                            f"Tool '{ann.tool_name}' on server '{ann.server_name}' defines "
-                            f"{'; '.join(schema_issues)}."
+                            f"Tool '{ann.tool_name}' of server '{ann.server_name}' has "
+                            f"{' and '.join(schema_issues)}."
                         ),
                         severity=Severity.MEDIUM,
                         artifact_path=ann.source_path,
@@ -2647,10 +2582,8 @@ def _evaluate_tool_annotations(
                         ),
                         evidence_digests=digests,
                         remediation=(
-                            "Constrain high-risk inputSchema parameters with strict `enum` or "
-                            "`pattern` validators, set `additionalProperties: false` on "
-                            "destructive tools, and validate arguments with "
-                            "`mcpgov wrap --policy mcpgov.yaml`."
+                            "Limit these parameters with `enum` or `pattern`, and set "
+                            "`additionalProperties: false` on destructive tools."
                         ),
                         metadata={"tool_name": ann.tool_name, "kind": "unconstrained_schema"},
                     )
@@ -2683,107 +2616,95 @@ def _evaluate_skills(
                 if ind.kind == "symlink_escape":
                     seen_escapes.add(ind.source_path)
                     title = (
-                        f"Skill bundle symlink escape rejected ({skill.name}: {ind.source_path})"
+                        f"Symlink that leaves the skill folder ({skill.name}: {ind.source_path})"
                     )
                     desc = (
-                        f"Agent skill '{skill.name}' contains symlink '{ind.source_path}' that "
-                        f"escapes containment ({ind.detail}); file content was not read."
+                        f"Skill '{skill.name}' contains the symlink '{ind.source_path}', "
+                        f"which points outside the skill or the project ({ind.detail}). Its "
+                        "target was not read."
                     )
                     caps: frozenset[Capability] = frozenset({Capability.FS_READ})
                     cids: tuple[str, ...] = (
                         "EU-AI-ACT-ART-15",
                         "ISO-42001-A.6.2.6",
-                        "NIST-AI-RMF-MANAGE-2.2",
                         "NIST-AI-RMF-MAP-4.1",
+                        "NIST-AI-RMF-MEASURE-2.7",
                     )
-                    remediation = (
-                        "Remove symlinks pointing outside the skill directory or workspace root "
-                        "and commit tracked files directly inside the skill bundle."
-                    )
+                    remediation = "Remove the link and put the file inside the skill folder."
                 else:
                     has_fm_ind = True
-                    title = f"Malformed or missing skill YAML frontmatter ({skill.name})"
-                    desc = (
-                        f"Skill manifest '{ind.source_path}' failed YAML frontmatter validation: "
-                        f"{ind.detail}."
-                    )
+                    title = f"Skill header is missing or wrong ({skill.name})"
+                    desc = f"The header of '{ind.source_path}' cannot be used: {ind.detail}."
                     caps = frozenset()
                     cids = (
                         "EU-AI-ACT-ART-11",
                         "EU-AI-ACT-ART-13",
-                        "ISO-42001-A.10.2",
+                        "ISO-42001-A.10.3",
                         "NIST-AI-RMF-MAP-4.1",
                     )
                     remediation = (
-                        "Add valid leading '---' YAML frontmatter defining non-empty string "
-                        "'name' and 'description' fields in SKILL.md."
+                        "Start the file with a YAML header between `---` lines, with `name` "
+                        "and `description`."
                     )
             elif ind.rule_id == "MCP-SKILL-002":
-                title = f"Hardcoded secret or private key in agent skill ({skill.name})"
+                title = f"Secret inside a skill ({skill.name})"
                 desc = (
-                    f"Agent skill '{skill.name}' contains a hardcoded credential in "
-                    f"'{ind.source_path}' (line {ind.line or 1}): {ind.detail}."
+                    f"Skill '{skill.name}' contains a secret in '{ind.source_path}', line "
+                    f"{ind.line or 1}: {ind.detail}."
                 )
                 caps = frozenset({Capability.SECRET_ENV})
                 cids = (
-                    "EU-AI-ACT-ART-10",
                     "EU-AI-ACT-ART-15",
-                    "ISO-42001-A.7.4",
-                    "NIST-AI-RMF-MANAGE-2.4",
-                    "NIST-AI-600-1-MG-2.4",
+                    "ISO-42001-A.6.2.6",
+                    "NIST-AI-RMF-MEASURE-2.7",
+                    "NIST-AI-600-1-MS-2.7",
                 )
                 remediation = (
-                    "Rotate the exposed secret immediately, strip all hardcoded tokens/keys from "
-                    "SKILL.md, slash commands, and scripts, and store runtime secrets in the "
-                    "blind vault with `mcpgov vault set <NAME>`."
+                    "Replace the secret at its provider now, and remove it from the skill. "
+                    "`mcpgov vault set <NAME>` can keep the new one."
                 )
             elif ind.rule_id == "MCP-SKILL-003":
-                title = f"Dynamic remote prompt or code download in agent skill ({skill.name})"
+                title = f"Skill downloads code or instructions ({skill.name})"
                 desc = (
-                    f"Agent skill '{skill.name}' fetches or executes remote instructions/code "
-                    f"at runtime in '{ind.source_path}' (line {ind.line or 1}): {ind.detail}."
+                    f"Skill '{skill.name}' downloads code or instructions when it runs, in "
+                    f"'{ind.source_path}', line {ind.line or 1}: {ind.detail}."
                 )
                 caps = frozenset({Capability.NET_EGRESS, Capability.UNTRUSTED_INGRESS})
                 cids = (
                     "EU-AI-ACT-ART-15",
-                    "ISO-42001-A.10.2",
+                    "ISO-42001-A.10.3",
                     "NIST-AI-RMF-MAP-4.1",
                     "NIST-AI-600-1-GV-6.1",
                 )
                 remediation = (
-                    "Vendor and review all skill prompts and scripts offline in version control "
-                    "instead of piping remote downloads to a shell or fetching raw/IP/shortened "
-                    "URLs at runtime."
+                    "Keep the scripts and texts of the skill in the repository, where they "
+                    "can be reviewed, instead of downloading them."
                 )
             elif ind.rule_id == "MCP-SKILL-004":
                 if ind.kind == "insecure_cred_handling":
-                    title = f"Insecure credential handling directive in agent skill ({skill.name})"
+                    title = f"Skill exposes credentials ({skill.name})"
                     caps = frozenset({Capability.SECRET_ENV})
                 else:
-                    title = f"System-service or persistence tampering in agent skill ({skill.name})"
+                    title = f"Skill installs something that stays on the computer ({skill.name})"
                     caps = frozenset({Capability.EXEC_SHELL, Capability.FS_WRITE})
                 desc = (
-                    f"Agent skill '{skill.name}' in '{ind.source_path}' "
-                    f"(line {ind.line or 1}): {ind.detail}."
+                    f"Skill '{skill.name}', '{ind.source_path}', line {ind.line or 1}: "
+                    f"{ind.detail}."
                 )
                 cids = (
-                    "EU-AI-ACT-ART-10",
                     "EU-AI-ACT-ART-15",
                     "ISO-42001-A.6.2.6",
-                    "ISO-42001-A.7.4",
-                    "NIST-AI-RMF-MANAGE-2.2",
-                    "NIST-AI-RMF-MANAGE-2.4",
+                    "NIST-AI-RMF-MEASURE-2.7",
                 )
                 remediation = (
-                    "Remove directives that echo/send raw secrets into prompts or CLI flags and "
-                    "eliminate host service, cron, registry, SUID, or shell-profile persistence "
-                    "modifications."
+                    "Remove the orders that print or send secrets, and the changes to "
+                    "services, scheduled tasks, the registry or shell start-up files."
                 )
             elif ind.rule_id == "MCP-SKILL-005":
-                title = f"Dangerous execution or reverse-shell sink in skill script ({skill.name})"
+                title = f"Skill script runs dangerous code ({skill.name})"
                 desc = (
-                    f"Bundled script '{ind.source_path}' (line {ind.line or 1}) in skill "
-                    f"'{skill.name}': {ind.detail}."
+                    f"Script '{ind.source_path}' of skill '{skill.name}', line "
+                    f"{ind.line or 1}: {ind.detail}."
                 )
                 caps = frozenset({Capability.EXEC_SHELL})
                 cids = (
@@ -2793,9 +2714,46 @@ def _evaluate_skills(
                     "NIST-AI-600-1-MS-2.7",
                 )
                 remediation = (
-                    "Remove eval, obfuscated/encoded command execution, shell=True, os.system, "
-                    "child_process.exec, and reverse-shell primitives from bundled skill scripts."
+                    "Remove remote shells, encoded commands, and calls that run text as "
+                    "code, such as `eval`, `os.system` and `child_process.exec`."
                 )
+            elif ind.rule_id == "MCP-INJ-001":
+                inj_line = ind.line if ind.line is not None and ind.line >= 1 else 1
+                inj_title_map = {
+                    "trojan_unicode": "Invisible Unicode characters",
+                    "hidden_html_injection": ("Instructions hidden in an HTML comment"),
+                    "dangerous_directive": "Dangerous instruction",
+                }
+                inj_prefix = inj_title_map.get(ind.kind, f"Suspicious instruction ({ind.kind})")
+                findings.append(
+                    Finding(
+                        finding_id=_make_finding_id(
+                            "MCP-INJ-001", ind.source_path, str(inj_line), ind.kind, ind.detail
+                        ),
+                        rule_id="MCP-INJ-001",
+                        title=f"{inj_prefix} ({ind.source_path}:{inj_line})",
+                        description=f"Line {inj_line} of '{ind.source_path}': {ind.detail}.",
+                        severity=(
+                            Severity.CRITICAL if ind.kind == "trojan_unicode" else Severity.HIGH
+                        ),
+                        artifact_path=ind.source_path,
+                        line=inj_line,
+                        capabilities=frozenset({Capability.UNTRUSTED_INGRESS}),
+                        control_ids=(
+                            "EU-AI-ACT-ART-15",
+                            "ISO-42001-A.6.2.6",
+                            "NIST-AI-RMF-MEASURE-2.7",
+                            "NIST-AI-600-1-MS-2.7",
+                        ),
+                        evidence_digests=digests,
+                        remediation=(
+                            "Remove the hidden characters or the instruction from the file, "
+                            "and find out who added it."
+                        ),
+                        metadata={"injection_kind": ind.kind, "skill_name": skill.name},
+                    )
+                )
+                continue
             else:
                 continue
 
@@ -2836,9 +2794,9 @@ def _evaluate_skills(
                         "MCP-SKILL-001", skill.name, skill.entry_path, "frontmatter"
                     ),
                     rule_id="MCP-SKILL-001",
-                    title=f"Malformed or missing skill YAML frontmatter ({skill.name})",
+                    title=f"Skill header is missing or wrong ({skill.name})",
                     description=(
-                        f"Skill manifest '{skill.entry_path}' failed YAML frontmatter validation: "
+                        f"The header of '{skill.entry_path}' cannot be used: "
                         f"{skill.frontmatter_error}."
                     ),
                     severity=Severity.MEDIUM,
@@ -2847,13 +2805,13 @@ def _evaluate_skills(
                     control_ids=(
                         "EU-AI-ACT-ART-11",
                         "EU-AI-ACT-ART-13",
-                        "ISO-42001-A.10.2",
+                        "ISO-42001-A.10.3",
                         "NIST-AI-RMF-MAP-4.1",
                     ),
                     evidence_digests=digests,
                     remediation=(
-                        "Add valid leading '---' YAML frontmatter defining non-empty string "
-                        "'name' and 'description' fields in SKILL.md."
+                        "Start the file with a YAML header between `---` lines, with `name` "
+                        "and `description`."
                     ),
                     metadata={
                         "skill_name": skill.name,
@@ -2870,10 +2828,10 @@ def _evaluate_skills(
                 Finding(
                     finding_id=_make_finding_id("MCP-SKILL-001", skill.name, esc, "symlink_escape"),
                     rule_id="MCP-SKILL-001",
-                    title=f"Skill bundle symlink escape rejected ({skill.name}: {esc})",
+                    title=f"Symlink that leaves the skill folder ({skill.name}: {esc})",
                     description=(
-                        f"Agent skill '{skill.name}' contains symlink '{esc}' escaping skill or "
-                        "workspace root containment; file content was not read."
+                        f"Skill '{skill.name}' contains the symlink '{esc}', which points "
+                        "outside the skill or the project. Its target was not read."
                     ),
                     severity=Severity.HIGH,
                     artifact_path=esc,
@@ -2881,14 +2839,11 @@ def _evaluate_skills(
                     control_ids=(
                         "EU-AI-ACT-ART-15",
                         "ISO-42001-A.6.2.6",
-                        "NIST-AI-RMF-MANAGE-2.2",
                         "NIST-AI-RMF-MAP-4.1",
+                        "NIST-AI-RMF-MEASURE-2.7",
                     ),
                     evidence_digests=(),
-                    remediation=(
-                        "Remove symlinks pointing outside the skill directory or workspace root "
-                        "and commit tracked files directly inside the skill bundle."
-                    ),
+                    remediation="Remove the link and put the file inside the skill folder.",
                     metadata={
                         "skill_name": skill.name,
                         "ecosystem": skill.ecosystem,
@@ -2974,8 +2929,8 @@ def build_capability_graph(
                         full_caps,
                         RiskClass.CRITICAL,
                         (
-                            f"Single-server lethal trifecta on '{ing.name}': untrusted ingress, "
-                            "private data access, and unguarded network egress."
+                            f"'{ing.name}' alone reads outside content, reads private data "
+                            "and can send data out."
                         ),
                     )
                 elif ing.name == data_srv.name:
@@ -2985,8 +2940,8 @@ def build_capability_graph(
                         full_caps,
                         RiskClass.CRITICAL,
                         (
-                            f"Cross-server lethal trifecta '{ing.name}' -> '{egr.name}': "
-                            "untrusted ingress + sensitive data exfiltrable via unguarded egress."
+                            f"'{ing.name}' reads outside content and private data, and "
+                            f"'{egr.name}' can send that data out."
                         ),
                     )
                 elif data_srv.name == egr.name:
@@ -2996,8 +2951,8 @@ def build_capability_graph(
                         full_caps,
                         RiskClass.CRITICAL,
                         (
-                            f"Cross-server lethal trifecta '{ing.name}' -> '{egr.name}': "
-                            "untrusted ingress can drive sensitive data exfiltration."
+                            f"Outside content from '{ing.name}' can make '{egr.name}' send "
+                            "out its private data."
                         ),
                     )
                 else:
@@ -3007,8 +2962,8 @@ def build_capability_graph(
                         frozenset({Capability.UNTRUSTED_INGRESS} | data_caps),
                         RiskClass.HIGH,
                         (
-                            f"Untrusted ingress from '{ing.name}' can steer agent access to "
-                            f"sensitive data on '{data_srv.name}'."
+                            f"Outside content from '{ing.name}' can make the assistant read "
+                            f"private data on '{data_srv.name}'."
                         ),
                     )
                     _add_edge(
@@ -3016,10 +2971,7 @@ def build_capability_graph(
                         egr.name,
                         frozenset(data_caps | {Capability.NET_EGRESS}),
                         RiskClass.CRITICAL,
-                        (
-                            f"Sensitive data from '{data_srv.name}' can be exfiltrated via "
-                            f"unguarded egress on '{egr.name}'."
-                        ),
+                        (f"Private data from '{data_srv.name}' can leave through '{egr.name}'."),
                     )
 
                 egr_path, egr_line = _parse_loc(egr.loc)
@@ -3030,13 +2982,13 @@ def build_capability_graph(
                             "MCP-FLOW-001", ing.name, data_srv.name, egr.name
                         ),
                         rule_id="MCP-FLOW-001",
-                        title=f"Lethal Trifecta exfiltration path ({chain_str})",
+                        title=(f"Private data can leave through a chain of servers ({chain_str})"),
                         description=(
-                            f"Compositional capability path '{chain_str}' combines untrusted "
-                            f"ingress ({ing.name}), sensitive data access ({data_srv.name}: "
-                            f"{', '.join(sorted(c.value for c in data_caps))}), and unguarded "
-                            f"network egress ({egr.name}) without a HITL approval gate or "
-                            "explicit strict egress host allowlist."
+                            f"Together, these servers can read outside content ({ing.name}), "
+                            f"read private data ({data_srv.name}: "
+                            f"{', '.join(sorted(c.value for c in data_caps))}) and send data "
+                            f"out ({egr.name}). No person has to approve the sending, and the "
+                            "hosts are not limited."
                         ),
                         severity=Severity.CRITICAL,
                         artifact_path=egr_path,
@@ -3051,15 +3003,13 @@ def build_capability_graph(
                             "ISO-42001-A.6.2.6",
                             "NIST-AI-RMF-MAP-3.5",
                             "NIST-AI-RMF-MEASURE-2.7",
-                            "NIST-AI-RMF-MANAGE-2.2",
                             "NIST-AI-600-1-MS-2.7",
                         ),
                         evidence_digests=_digests_for_servers(ing, data_srv, egr),
                         remediation=(
-                            "Break the lethal trifecta by gating egress with "
-                            "`mcpgov wrap --policy mcpgov.yaml`, restricting client permissions "
-                            "via native `permissions.deny` and OS `sandbox.enabled`, or isolating "
-                            "untrusted-ingress servers from credentialed workspaces."
+                            "Break one link: ask for approval before data is sent, limit the "
+                            "hosts, or keep servers that read outside content away from "
+                            "private data. `mcpgov wrap` can block the combination."
                         ),
                         metadata={
                             "src_server": ing.name,
@@ -3086,8 +3036,8 @@ def build_capability_graph(
                 caps,
                 RiskClass.CRITICAL,
                 (
-                    f"Prompt-injection-to-execution path '{ing.name}' -> '{exe.name}': "
-                    "untrusted ingress can invoke shell execution without HITL approval."
+                    f"Outside content from '{ing.name}' can make the assistant run commands "
+                    f"on '{exe.name}' without approval."
                 ),
             )
             exe_path, exe_line = _parse_loc(exe.loc)
@@ -3096,11 +3046,11 @@ def build_capability_graph(
                     finding_id=_make_finding_id("MCP-FLOW-002", ing.name, exe.name),
                     rule_id="MCP-FLOW-002",
                     title=(
-                        f"Untrusted ingress to unguarded shell execution ({ing.name} -> {exe.name})"
+                        f"Outside content can lead to shell commands ({ing.name} -> {exe.name})"
                     ),
                     description=(
-                        f"Untrusted content ingested by '{ing.name}' can trigger shell execution "
-                        f"on '{exe.name}' without human-in-the-loop approval."
+                        f"Text that '{ing.name}' brings in can make the assistant run "
+                        f"commands on '{exe.name}', and no person has to approve them."
                     ),
                     severity=Severity.CRITICAL,
                     artifact_path=exe_path,
@@ -3119,9 +3069,8 @@ def build_capability_graph(
                     ),
                     evidence_digests=_digests_for_servers(ing, exe),
                     remediation=(
-                        "Gate shell execution with `mcpgov wrap --policy mcpgov.yaml`, enforce "
-                        "native client `permissions.deny` and OS `sandbox.enabled`, or separate "
-                        "untrusted-ingress servers from shell-capable sessions."
+                        "Ask for approval before shell commands, or do not use both servers "
+                        "in the same session."
                     ),
                     metadata={
                         "src_server": ing.name,
@@ -3154,17 +3103,15 @@ def compile_assessments(
     artifacts: Sequence[ArtifactDigest],
     servers: Sequence[McpServerSpec],
     findings: Sequence[Finding],
-    flow_edges: Sequence[FlowEdge] = (),
 ) -> tuple[ControlAssessment, ...]:
     """Compile EU AI Act, ISO/IEC 42001, NIST AI RMF 1.0, and NIST AI 600-1 assessments.
 
-    Enforces zero false-green inflation:
-    - Non-static organizational, procedural, governance, and documentation controls are NEVER
-      marked SATISFIED from static analysis alone; they evaluate to NOT_SATISFIED if static
-      violations exist, otherwise NEEDS_REVIEW.
-    - Purely TECHNICAL controls evaluate to NOT_SATISFIED on mapped findings, SATISFIED only
-      when at least one active MCP server was inspected with zero mapped findings, and
-      NEEDS_REVIEW when no active servers were available to evaluate.
+    No status says that a control is met, because the checks only read files:
+    - ``open``: at least one finding relates to the control.
+    - ``no_findings``: only for technical controls, when there is an active server, all of
+      them could be read and nothing was found.
+    - ``needs_review``: everything else. Controls about governance, procedures and
+      documents never get further than this.
     """
     active_servers = [s for s in servers if not _is_disabled_server(s)]
     all_artifact_digests = tuple(sorted({a.sha256 for a in artifacts}))
@@ -3192,10 +3139,7 @@ def compile_assessments(
         "ISO-42001-A.6.2.8",
         "NIST-AI-RMF-MEASURE-2.8",
     }
-    oversight_control_ids = {
-        "EU-AI-ACT-ART-14",
-        "ISO-42001-A.6.2.4",
-    }
+    oversight_control_ids = {"EU-AI-ACT-ART-14"}
 
     assessments: list[ControlAssessment] = []
     for control in CONTROL_CATALOG:
@@ -3206,64 +3150,52 @@ def compile_assessments(
             evidence_set.update(f.evidence_digests)
 
         if matched:
-            status = AssessmentStatus.NOT_SATISFIED
-            rationale = (
-                f"{len(matched)} static finding(s) violate {control.control_id} "
-                f"({', '.join(sorted({f.rule_id for f in matched}))})."
+            status = AssessmentStatus.OPEN
+            per_rule = Counter(f.rule_id for f in matched)
+            rationale = "Findings: " + ", ".join(
+                f"{rule_id} ({count})" for rule_id, count in sorted(per_rule.items())
             )
             evidence_digests = tuple(sorted(evidence_set))
         elif control.obligation_type == ObligationType.TECHNICAL:
             if not has_servers:
                 status = AssessmentStatus.NEEDS_REVIEW
-                rationale = (
-                    f"No active MCP servers were discovered to verify technical control "
-                    f"{control.control_id}; manual review required."
-                )
+                rationale = "No MCP servers were found, so there was nothing to check."
                 evidence_digests = all_artifact_digests
             elif control.control_id in logging_control_ids and not all_have_audit:
                 status = AssessmentStatus.NEEDS_REVIEW
                 rationale = (
-                    f"No positive static audit-logging evidence was verified across all "
-                    f"{len(active_servers)} active MCP server(s) for {control.control_id}; "
-                    "manual review required."
+                    f"Not every server shows signs of a log ({len(active_servers)} server(s) "
+                    "found)."
                 )
                 evidence_digests = all_artifact_digests
             elif control.control_id in oversight_control_ids and not any_has_hitl:
                 status = AssessmentStatus.NEEDS_REVIEW
-                rationale = (
-                    f"No positive human-in-the-loop oversight gate was verified for "
-                    f"{control.control_id}; manual review required."
-                )
+                rationale = "No server shows signs of an approval step."
                 evidence_digests = all_artifact_digests
             elif has_opaque_server:
                 status = AssessmentStatus.NEEDS_REVIEW
                 rationale = (
-                    f"One or more MCP servers are opaque/uninspected binaries or packages with "
-                    f"no static source or capability telemetry; {control.control_id} requires "
-                    "manual review."
+                    "The code of at least one server is not in the project, so it could not "
+                    "be read."
                 )
                 evidence_digests = all_artifact_digests
             else:
-                status = AssessmentStatus.SATISFIED
+                status = AssessmentStatus.NO_FINDINGS
                 rationale = (
-                    f"Static technical checks for {control.control_id} passed across "
-                    f"{len(active_servers)} MCP server(s) with 0 mapped findings "
-                    f"({len(flow_edges)} compositional flow edge(s) inspected)."
+                    f"No finding relates to this control in {len(active_servers)} server(s). "
+                    "This does not show that the control is met."
                 )
                 evidence_digests = all_artifact_digests
         else:
             # Non-static organizational / procedural / governance / documentation clause
             status = AssessmentStatus.NEEDS_REVIEW
             extra = (
-                " Governance/instruction artifacts were detected, but organizational compliance "
-                "cannot be attested from static analysis alone."
+                " There are policy or instruction files, but reading them does not show that "
+                "the organization follows them."
                 if has_doc_artifacts
-                else " Non-static organizational/documentation obligation requires human review."
+                else " A person must review it."
             )
-            rationale = (
-                f"Zero static violations detected for {control.control_id} "
-                f"({control.obligation_type.value}).{extra}"
-            )
+            rationale = f"No finding relates to this control.{extra}"
             evidence_digests = all_artifact_digests
 
         assessments.append(
@@ -3366,9 +3298,7 @@ def analyze_bundle(
         )
     )
 
-    assessments = compile_assessments(
-        ordered_artifacts, ordered_servers, sorted_findings, flow_edges
-    )
+    assessments = compile_assessments(ordered_artifacts, ordered_servers, sorted_findings)
 
     trifecta_count = sum(1 for f in sorted_findings if f.rule_id == "MCP-FLOW-001")
     timestamp = generated_at if generated_at is not None else datetime.now(UTC)

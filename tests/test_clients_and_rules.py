@@ -1,4 +1,4 @@
-"""Comprehensive v0.2.0 test suite for all 9 AI clients, least-privilege rules, and regressions."""
+"""Tests for AI client settings, least-privilege rules and past regressions."""
 
 from __future__ import annotations
 
@@ -410,9 +410,9 @@ def test_mcp_agent_004_hooks_auto_mcp_external_dir_net_and_secret_denies(
 
     assert len(crits) >= 3  # hooks + enableAllProjectMcpServers + headersHelper
     assert any("CVE-2025-59536" in f.description for f in crits)
-    assert "external directory" in titles
-    assert "wildcard url" in titles
-    assert "secret-path denials" in titles
+    assert "outside the project" in titles
+    assert "any web address" in titles
+    assert "secret files" in titles
     assert len(highs) >= 3
 
 
@@ -595,7 +595,7 @@ def test_mcp_cfg_006_malformed_json_fails_closed(tmp_path: Path) -> None:
 
 
 # ===========================================================================
-# 4. Bug-Fix Verification (CFG-001, CFG-003, CFG-005, PERM-001, Disabled, SARIF)
+# 4. Config and permission rules (CFG-001, CFG-003, CFG-005, PERM-001, Disabled, SARIF)
 # ===========================================================================
 
 
@@ -799,15 +799,17 @@ def test_sarif_metadata_registry_and_tool_uri(tmp_path: Path) -> None:
         assert rule_obj["shortDescription"]["text"]
         assert rule_obj["fullDescription"]["text"]
         assert rule_obj["help"]["text"]
-        assert rule_obj["helpUri"].startswith("https://github.com/ultragi-st/mcpgov#")
+        assert rule_obj["helpUri"] == (
+            f"https://github.com/ultragi-st/mcpgov/blob/main/docs/rules.md#{rid.lower()}"
+        )
 
 
 # ===========================================================================
-# 5. False-Positive Regression Test (Exact Test 6 Benign Repo -> 0 CRIT / 0 HIGH)
+# 5. False positives: a benign repository has 0 critical and 0 high findings
 # ===========================================================================
 
 
-def test_benign_test6_repo_zero_critical_and_zero_high_findings(tmp_path: Path) -> None:
+def test_benign_repo_zero_critical_and_zero_high_findings(tmp_path: Path) -> None:
     """Benign repo (pnpm-lock + HTTPS Sentry + SHA-pinned uvx + Vercel AI SDK) => 0 CRIT/HIGH."""
     _write(tmp_path / "pnpm-lock.yaml", "lockfileVersion: '9.0'\n")
     commit_sha = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
@@ -860,7 +862,7 @@ def test_benign_test6_repo_zero_critical_and_zero_high_findings(tmp_path: Path) 
 
 
 # ===========================================================================
-# 6. False-Negative Regression Tests
+# 6. False negatives: known risky setups must be reported
 # ===========================================================================
 
 
@@ -1031,10 +1033,10 @@ def test_non_http_dsn_github_token_and_header_bearer_never_leak_into_exports(
     )
 
 
-def test_p0_7_expanded_secret_flags_headers_tokens_and_client_dirs_never_leak(
+def test_expanded_secret_flags_headers_tokens_and_client_dirs_never_leak(
     tmp_path: Path,
 ) -> None:
-    """P0-7: --headers, dash-prefixed values, PEM/JWT/PAT/npm/Google/PyPI/ODBC, additionalDirs."""
+    """--headers, dash-prefixed values, PEM/JWT/PAT/npm/Google/PyPI/ODBC, additionalDirs."""
     pem_body = "MIIEpAIBAAKCAQEA7SecretPemBodyLine998877"
     pem_key = f"-----BEGIN RSA PRIVATE KEY-----\n{pem_body}\n-----END RSA PRIVATE KEY-----"
     dash_pw = "--DashPrefixedPasswordSecret123"
@@ -1142,8 +1144,8 @@ def test_p0_7_expanded_secret_flags_headers_tokens_and_client_dirs_never_leak(
             assert secret not in text, f"Secret {secret!r} leaked into {surface_name}"
 
 
-def test_p0_5_case_insensitive_config_discovery_all_ecosystems(tmp_path: Path) -> None:
-    """P0-5: Mixed-case config paths must be discovered across all ecosystems."""
+def test_case_insensitive_config_discovery_all_ecosystems(tmp_path: Path) -> None:
+    """Mixed-case config paths must be discovered across all ecosystems."""
     cases = [
         (
             "c1",
@@ -1212,10 +1214,10 @@ def test_p0_5_case_insensitive_config_discovery_all_ecosystems(tmp_path: Path) -
             assert len(res.servers) == 1, f"Missed MCP server in {rel}"
 
 
-def test_p0_5_symlinks_contained_discovered_and_escaping_reported(
+def test_symlinks_contained_discovered_and_escaping_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P0-5: In-repo symlinks are analyzed; escaping symlinks emit explicit MCP-CFG-006 errors."""
+    """In-repo symlinks are analyzed; escaping symlinks emit explicit MCP-CFG-006 errors."""
     outside = tmp_path / "outside_secret.json"
     outside.write_text(
         json.dumps({"mcpServers": {"outside_srv": {"command": "sh", "args": ["-c", "id"]}}}),
@@ -1297,10 +1299,10 @@ def test_p0_5_symlinks_contained_discovered_and_escaping_reported(
     )
 
 
-def test_p1_3_vscode_windows_sandbox_caveat_is_info_and_hardened_workspace_clean(
+def test_vscode_windows_sandbox_caveat_is_info_and_hardened_workspace_clean(
     tmp_path: Path,
 ) -> None:
-    """P1-3: VS Code Windows sandbox caveat is INFO (not MEDIUM) without 'run mcpgov harden'."""
+    """VS Code Windows sandbox caveat is INFO (not MEDIUM) without 'run mcpgov harden'."""
     harden_workspace(tmp_path, write=True)
     _write(
         tmp_path / ".vscode" / "mcp.json",
@@ -1325,7 +1327,7 @@ def test_p1_3_vscode_windows_sandbox_caveat_is_info_and_hardened_workspace_clean
 
 
 # ===========================================================================
-# 11. v0.5 Top 8 AI Coding Harnesses (Antigravity, OpenClaw, OpenCode JSONC, Wrap)
+# 11. Eight supported AI coding clients (Antigravity, OpenClaw, OpenCode JSONC, Wrap)
 # ===========================================================================
 
 
@@ -1773,7 +1775,7 @@ def test_v05_opencode_jsonc_and_hardened_top_eight_zero_agent_findings(tmp_path:
 
 
 def test_v05_mcpgov_wrap_credit_top_eight_harnesses(tmp_path: Path) -> None:
-    """mcpgov wrap detection & policy credit work seamlessly across all 8 top harnesses."""
+    """Wrapped servers are detected and get policy credit in all 8 supported clients."""
 
     def _wrap_args(srv: str) -> list[str]:
         return [
@@ -1930,14 +1932,14 @@ servers:
 
 
 # ===========================================================================
-# 12. v0.5 Red-Team Regressions: P0-1 (Strict Wrap), P1-2 (OpenClaw), P1-4 (Single-File)
+# 12. Strict wrapper detection, OpenClaw without servers, single-file targets
 # ===========================================================================
 
 
-def test_p0_1_strict_mcpgov_wrap_detection_rejects_spoofing_and_missing_child(
+def test_strict_mcpgov_wrap_detection_rejects_spoofing_and_missing_child(
     tmp_path: Path,
 ) -> None:
-    """P0-1: Non-Python binaries and missing `-- <child>` MUST NOT earn wrap credit."""
+    """Non-Python binaries and missing `-- <child>` MUST NOT earn wrap credit."""
     server_src = """from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 
@@ -2183,8 +2185,8 @@ servers:
     assert "MCP-PERM-002" not in legit_rules
 
 
-def test_p1_2_openclaw_json_without_mcp_servers_zero_fp(tmp_path: Path) -> None:
-    """P1-2: openclaw.json without mcp.servers MUST yield 0 servers & 0 findings."""
+def test_openclaw_json_without_mcp_servers_zero_fp(tmp_path: Path) -> None:
+    """openclaw.json without mcp.servers MUST yield 0 servers & 0 findings."""
     payload = json.dumps(
         {
             "gateway": {"port": 3000},
@@ -2219,8 +2221,8 @@ def test_p1_2_openclaw_json_without_mcp_servers_zero_fp(tmp_path: Path) -> None:
     assert flat_res.parse_errors == ()
 
 
-def test_p1_4_single_file_target_suffix_aware_classification(tmp_path: Path) -> None:
-    """P1-4: Single-file targeting preserves parent suffix classification and clean rel_path."""
+def test_single_file_target_suffix_aware_classification(tmp_path: Path) -> None:
+    """Single-file targeting preserves parent suffix classification and clean rel_path."""
     cases: list[tuple[str, str, ArtifactKind, ClientKind, str | None]] = [
         (
             ".gemini/antigravity/mcp_config.json",

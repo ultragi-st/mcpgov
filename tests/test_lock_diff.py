@@ -1,4 +1,4 @@
-"""Comprehensive tests for the offline-first mcpgov lockfile & semantic diff engine."""
+"""Tests for the offline-first mcpgov lockfile & semantic diff engine."""
 
 from __future__ import annotations
 
@@ -958,8 +958,8 @@ def test_diff_formatters_text_json_and_sarif() -> None:
     assert "No lockfile drift detected." in clean_text
 
 
-def test_p0_7_lockfile_redacts_expanded_secrets_and_tool_descriptions() -> None:
-    """P0-7: lock.py scrubs expanded flags/tokens/URIs from args, url, AND description_snapshot."""
+def test_lockfile_redacts_expanded_secrets_and_tool_descriptions() -> None:
+    """lock.py scrubs expanded flags/tokens/URIs from args, url, AND description_snapshot."""
     pem_body = "MIIEpAIBAAKCAQEA7LockSecretPemBody99"
     pem_key = f"-----BEGIN RSA PRIVATE KEY-----\n{pem_body}\n-----END RSA PRIVATE KEY-----"
     dash_pw = "--DashPrefixedLockPassword999"

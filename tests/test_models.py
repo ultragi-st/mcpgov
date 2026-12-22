@@ -98,7 +98,7 @@ def _sample_bundle() -> AuditBundle:
     )
     assessment = ControlAssessment(
         control=control,
-        status=AssessmentStatus.NOT_SATISFIED,
+        status=AssessmentStatus.OPEN,
         finding_ids=(finding.finding_id,),
         evidence_digests=(DIGEST_A, DIGEST_B),
         rationale="Missing human approval gate on high-risk capability flow.",
@@ -212,7 +212,7 @@ def test_referential_integrity_checks() -> None:
             assessments=(
                 ControlAssessment(
                     control=bundle.assessments[0].control,
-                    status=AssessmentStatus.NOT_SATISFIED,
+                    status=AssessmentStatus.OPEN,
                     finding_ids=("MISSING-ID",),
                 ),
             ),
@@ -227,7 +227,7 @@ def test_referential_integrity_checks() -> None:
             assessments=(
                 ControlAssessment(
                     control=bundle.assessments[0].control,
-                    status=AssessmentStatus.SATISFIED,
+                    status=AssessmentStatus.NO_FINDINGS,
                     evidence_digests=("f" * 64,),
                 ),
             ),

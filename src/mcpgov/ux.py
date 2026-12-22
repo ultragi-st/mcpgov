@@ -547,6 +547,7 @@ def run_setup(
         ".cursor/mcp.json",
         ".gemini/settings.json",
         ".gemini/antigravity/mcp_config.json",
+        ".gemini/config/mcp_config.json",
         ".agent/mcp.json",
         "openclaw.json",
         ".openclaw/openclaw.json",
@@ -1230,7 +1231,7 @@ def _run_demo_impl(*, keep_temp: bool = False) -> DemoReport:
                 status="BLOCKED" if ok1 else "FAILED",
                 neutralized=ok1,
                 elapsed_ms=dt1,
-                detail="Denied with uniform opaque error; secret never decrypted.",
+                detail="Denied with uniform opaque error; secret never sent to the server.",
                 rule="vault_secret_denied",
             )
 

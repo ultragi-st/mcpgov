@@ -300,8 +300,8 @@ def _format_audit_summary(bundle: AuditBundle, written: dict[str, Path]) -> str:
             f"info={sev_counts[Severity.INFO]}"
         ),
         (
-            f"  Controls: satisfied={status_counts[AssessmentStatus.SATISFIED]} "
-            f"not_satisfied={status_counts[AssessmentStatus.NOT_SATISFIED]} "
+            f"  Controls: open={status_counts[AssessmentStatus.OPEN]} "
+            f"no_findings={status_counts[AssessmentStatus.NO_FINDINGS]} "
             f"needs_review={status_counts[AssessmentStatus.NEEDS_REVIEW]} "
             f"not_applicable={status_counts[AssessmentStatus.NOT_APPLICABLE]}"
         ),
@@ -807,23 +807,21 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         for recomp_a in recomputed.assessments:
             cid = recomp_a.control.control_id
             rec_status = recorded_assessments.get(cid)
-            if recomp_a.status is AssessmentStatus.NOT_SATISFIED:
+            if recomp_a.status is AssessmentStatus.OPEN:
                 if rec_status is None:
-                    errors.append(
-                        f"Recomputed NOT_SATISFIED control assessment missing from bundle: {cid}"
-                    )
-                elif rec_status is not AssessmentStatus.NOT_SATISFIED:
+                    errors.append(f"Recomputed open control missing from bundle: {cid}")
+                elif rec_status is not AssessmentStatus.OPEN:
                     errors.append(
                         f"Forged control assessment for {cid}: "
-                        f"recomputed not_satisfied, bundle claims {rec_status.value}"
+                        f"recomputed open, bundle claims {rec_status.value}"
                     )
             elif (
-                recomp_a.status is not AssessmentStatus.SATISFIED
-                and rec_status is AssessmentStatus.SATISFIED
+                recomp_a.status is not AssessmentStatus.NO_FINDINGS
+                and rec_status is AssessmentStatus.NO_FINDINGS
             ):
                 errors.append(
                     f"Forged control assessment for {cid}: "
-                    f"recomputed {recomp_a.status.value}, bundle claims satisfied"
+                    f"recomputed {recomp_a.status.value}, bundle claims no_findings"
                 )
 
     errors.extend(_verify_sibling_exports(bundle, bundle_path))
@@ -1797,13 +1795,77 @@ def _cmd_taint_status(args: argparse.Namespace) -> int:
     return 0 if status["integrity"] == "ok" else 1
 
 
+def _taint_reset_signing_key(base_dir: Path, audit_path: Path, explicit: str | None) -> Path | None:
+    """Return the key that signs the audit log, so that the reset does not break its chain.
+
+    An unsigned record inside a signed log looks like tampering to ``verify`` and ``doctor``.
+    """
+    from mcpgov.signing import (
+        DEFAULT_SIGNING_KEY_NAME,
+        SigningError,
+        default_signing_key_dir,
+        load_private_key,
+    )
+    from mcpgov.wrap import resolve_signing_key_path
+
+    policy_path = base_dir / "mcpgov.yaml"
+    signing_cfg: dict[str, Any] = {"enabled": False}
+    if policy_path.is_file():
+        try:
+            signing_cfg = load_policy_dict(policy_path)["signing"]
+        except Exception as exc:
+            raise ValueError(f"cannot read {policy_path}: {exc}") from exc
+    key_path = resolve_signing_key_path(
+        signing_cfg, base_dir, Path(explicit) if explicit is not None else None
+    )
+    log_key_id: str | None = None
+    if audit_path.is_file():
+        with audit_path.open("rb") as fh:
+            fh.seek(max(0, audit_path.stat().st_size - 1_048_576))
+            tail = fh.read().splitlines()
+        for line in reversed(tail):
+            try:
+                last = json.loads(line)
+            except ValueError:  # empty, or cut in the middle
+                continue
+            if isinstance(last, dict) and "ed25519_sig" in last:
+                log_key_id = str(last.get("key_id"))
+            break
+    if key_path is None and log_key_id is None:
+        return None
+    if key_path is None:
+        key_path = default_signing_key_dir() / f"{DEFAULT_SIGNING_KEY_NAME}.pem"
+    try:
+        _, key_id = load_private_key(key_path)
+    except (SigningError, OSError, ValueError) as exc:
+        raise ValueError(
+            f"the audit log is signed and its key could not be read ({exc}). "
+            "Pass --signing-key with the key that signs it"
+        ) from exc
+    if log_key_id is not None and key_id != log_key_id:
+        raise ValueError(
+            f"the audit log is signed with key {log_key_id}, not with {key_id}. "
+            "Pass --signing-key with the key that signs it"
+        )
+    return key_path
+
+
 def _cmd_taint_reset(args: argparse.Namespace) -> int:
     target = Path(args.target)
     if args.state_file is None and not target.exists():
         print(f"error: target path does not exist: {target}", file=sys.stderr)
         return 2
 
-    _, state_path, audit_path = _resolve_taint_paths(args.target, args.state_file, args.audit_log)
+    base_dir, state_path, audit_path = _resolve_taint_paths(
+        args.target, args.state_file, args.audit_log
+    )
+    signing_key: Path | None = None
+    if audit_path is not None:
+        try:
+            signing_key = _taint_reset_signing_key(base_dir, audit_path, args.signing_key)
+        except (OSError, ValueError) as exc:
+            print(f"error: taint reset refused: {exc}", file=sys.stderr)
+            return 2
     try:
         removed = reset_taint_state(state_path)
     except (OSError, TimeoutError) as exc:
@@ -1814,7 +1876,7 @@ def _cmd_taint_reset(args: argparse.Namespace) -> int:
     if audit_path is not None:
         writer: _AuditChainWriter | None = None
         try:
-            writer = _AuditChainWriter(audit_path, "operator")
+            writer = _AuditChainWriter(audit_path, "operator", signing_key_path=signing_key)
             writer.log(
                 event="taint_reset",
                 decision="reset",
@@ -2047,8 +2109,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mcpgov",
         description=(
-            "Offline MCP & AI agent least-privilege governance engine: static audit, "
-            "cryptographic schema lockfiles, stdio runtime firewall, and hardening compiler."
+            "Checks and limits what AI assistants can do through MCP servers, "
+            "and writes evidence that an auditor can verify."
         ),
     )
     parser.add_argument(
@@ -2709,6 +2771,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--audit-log",
         default=None,
         help="Optional audit JSONL log path to append a chained taint_reset record.",
+    )
+    taint_reset_p.add_argument(
+        "--signing-key",
+        default=None,
+        help="Private key that signs the audit log (default: the one in mcpgov.yaml).",
     )
     taint_reset_p.set_defaults(func=_cmd_taint_reset)
 

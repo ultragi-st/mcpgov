@@ -1,4 +1,4 @@
-"""Comprehensive v0.4 test suite for Agent Skills, MCP-CFG-007, and config discovery gaps."""
+"""Tests for Agent Skills, MCP-CFG-007 and the discovery of configuration files."""
 
 from __future__ import annotations
 
@@ -785,11 +785,11 @@ def test_doctor_skill_surface_scoring_and_buckets(tmp_path: Path) -> None:
 
 
 # ===========================================================================
-# 10. Red-Team Regressions: B2, B3, B7, B8
+# 10. Nested frontmatter, secret names, bundle depth, and env wrapper bypasses
 # ===========================================================================
 
 
-def test_b2_deeply_nested_and_oversized_yaml_frontmatter_no_crash(tmp_path: Path) -> None:
+def test_deeply_nested_and_oversized_yaml_frontmatter_no_crash(tmp_path: Path) -> None:
     # ~3 KB deeply nested YAML triggers RecursionError inside yaml.safe_load
     deep_yaml = "---\na: " + ("[" * 1500) + ("]" * 1500) + "\n---\n# Deep skill\n"
     assert len(deep_yaml) > 3000
@@ -812,7 +812,7 @@ def test_b2_deeply_nested_and_oversized_yaml_frontmatter_no_crash(tmp_path: Path
     assert "exceeds maximum length" in s001[".claude/skills/huge-yaml/SKILL.md"].description
 
 
-def test_b3_skill_name_secret_scrubbed_across_all_outputs(tmp_path: Path) -> None:
+def test_skill_name_secret_scrubbed_across_all_outputs(tmp_path: Path) -> None:
     gh_secret = "ghp_FrontmatterNameLeakAbCdEf123456"
     aws_secret = "AKIA7788990011223344"
     oa_secret = "sk-proj-SlashCmdNameLeak1234567890ab"
@@ -871,7 +871,7 @@ def test_b3_skill_name_secret_scrubbed_across_all_outputs(tmp_path: Path) -> Non
         assert "<redacted>" in skill.name
 
 
-def test_b7_skill_bundle_widened_subdirectory_and_top_level_scanning(tmp_path: Path) -> None:
+def test_skill_bundle_widened_subdirectory_and_top_level_scanning(tmp_path: Path) -> None:
     sdir = tmp_path / ".claude/skills/hidden-payloads"
     _write(sdir / "SKILL.md", _valid_skill_md("hidden-payloads", desc="Clean frontmatter."))
 
@@ -929,7 +929,7 @@ def test_b7_skill_bundle_widened_subdirectory_and_top_level_scanning(tmp_path: P
     assert json_secret not in bundle_json
 
 
-def test_b8_mcp_cfg_007_env_wrapper_bypass_detection(tmp_path: Path) -> None:
+def test_mcp_cfg_007_env_wrapper_bypass_detection(tmp_path: Path) -> None:
     env_tok = "ghp_EnvWrapperSecret1234567890ab"
     _write(
         tmp_path / ".mcp.json",

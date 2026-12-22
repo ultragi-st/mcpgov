@@ -222,16 +222,18 @@ _DANGEROUS_FIELD_TOKENS: frozenset[str] = frozenset(
         "sql",
     }
 )
-_EMBEDDED_SCHEME_URL_RE: re.Pattern[str] = re.compile(r"""[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"'<>]+""")
+_EMBEDDED_SCHEME_URL_RE: re.Pattern[str] = re.compile(
+    r"""(?<![a-zA-Z0-9+.-])[0-9+.-]*+([a-zA-Z][a-zA-Z0-9+.-]*+://[^\s"'<>]++)"""
+)
 _EMBEDDED_PROTO_REL_URL_RE: re.Pattern[str] = re.compile(
-    r"""(?<![A-Za-z0-9+.-:/])//[A-Za-z0-9._:@\[\]-]+(?:[/?#][^\s"'<>]*)?"""
+    r"""(?<![A-Za-z0-9+.-:/])//[A-Za-z0-9._:@\[\]-]++(?:[/?#][^\s"'<>]*+)?"""
 )
 _HANDLE_PREFIX_LOWER = "mcpgov://secret/"
 _AMBIGUOUS_KEY_CHARS: frozenset[str] = frozenset({".", "[", "]", ":"})
 _MAX_JSON_SCAN_DEPTH = 4
 _MAX_JSON_SCAN_LEN = 1_000_000
 _ESC_RUN_RE: re.Pattern[str] = re.compile(
-    r"(?:\\x[0-9A-Fa-f]{2})+|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}"
+    r"(?:\\x[0-9A-Fa-f]{2})+|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}|\\/"
 )
 _PCT_RUN_RE: re.Pattern[str] = re.compile(r"(?:%[0-9A-Fa-f]{2})+")
 _PCT_HEX_RE: re.Pattern[str] = re.compile(r"%[0-9A-Fa-f]{2}")
@@ -239,7 +241,8 @@ _HTML_ENTITY_RE: re.Pattern[str] = re.compile(
     r"&(?:#[0-9]{1,10};?|#[xX][0-9A-Fa-f]{1,8};?|[A-Za-z][A-Za-z0-9]{1,31};)"
 )
 _WRAPPED_B64_BLOCK_RE: re.Pattern[str] = re.compile(
-    r"[A-Za-z0-9+/=_-]+(?:(?:\r\n|\r|\n|\\r\\n|\\n|\\r)[ \t]*[A-Za-z0-9+/=_-]+)+"
+    r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]++"
+    r"(?:(?>\r\n|\r|\n|\\r\\n|\\n|\\r)[ \t]*+[A-Za-z0-9+/=_-]++)++"
 )
 _WRAPPED_B64_SEP_RE: re.Pattern[str] = re.compile(r"(?:\r\n|\r|\n|\\r\\n|\\n|\\r)[ \t]*")
 _URL_SCHEMES_STRICT: frozenset[str] = frozenset({"https", "wss"})
@@ -1416,6 +1419,8 @@ def _decode_bytes_run_with_spans(
 def _decode_esc_shadow(text: str) -> str:
     def _sub(m: re.Match[str]) -> str:
         tok = m.group(0)
+        if tok == "\\/":
+            return "/"
         if tok.startswith("\\x"):
             raw = bytes.fromhex(tok.replace("\\x", ""))
             chars, _ = _decode_bytes_run_with_spans(raw, m.start(), 4)
@@ -1441,7 +1446,11 @@ def _decode_esc_with_spans(text: str) -> tuple[str, list[tuple[int, int]], list[
                 spans.append((idx, idx + 1))
                 flags.append(False)
         tok = m.group(0)
-        if tok.startswith("\\x"):
+        if tok == "\\/":
+            out_chars.append("/")
+            spans.append((start, end))
+            flags.append(True)
+        elif tok.startswith("\\x"):
             raw = bytes.fromhex(tok.replace("\\x", ""))
             d_chars, d_spans = _decode_bytes_run_with_spans(raw, start, 4)
             out_chars.extend(d_chars)
@@ -1566,6 +1575,7 @@ class SecretScrubber:
         self._compiled: re.Pattern[str] | None = None
         self._exact_compiled: re.Pattern[str] | None = None
         self._has_space_secret: bool = False
+        self._multiline_patterns: tuple[str, ...] = ()
 
     @property
     def registered_names(self) -> tuple[str, ...]:
@@ -1585,7 +1595,20 @@ class SecretScrubber:
             if " " in secret_value:
                 self._has_space_secret = True
             self._add_patterns_locked(name, secret_value, raw_bytes)
+            self._multiline_patterns = tuple(p for p in self._exact_patterns if "\n" in p)
             self._rebuild_regex_locked()
+
+    def multiline_prefix_start(self, text: str) -> int | None:
+        """Return where a trailing, incomplete multi-line secret starts in ``text``, if any."""
+        with self._lock:
+            patterns = self._multiline_patterns
+        longest = 0
+        for pattern in patterns:
+            for size in range(min(len(pattern) - 1, len(text)), longest, -1):
+                if pattern[size - 1] == text[-1] and text.endswith(pattern[:size]):
+                    longest = size
+                    break
+        return len(text) - longest if longest else None
 
     def _add_exact_locked(
         self, pattern: str, name: str, replacement: str, *, is_exact: bool
@@ -1616,12 +1639,21 @@ class SecretScrubber:
 
         # 1. Exact literal and JSON-escaped variants -> mcpgov://secret/{name}
         self._add_exact_locked(secret_str, name, handle_repl, is_exact=True)
+        if "\n" in secret_str:
+            lf_only = secret_str.replace("\r\n", "\n")
+            for newline_variant in (lf_only, lf_only.replace("\n", "\r\n")):
+                self._add_exact_locked(newline_variant, name, handle_repl, is_exact=True)
         json_ascii = json.dumps(secret_str, ensure_ascii=True)[1:-1]
         if json_ascii != secret_str:
             self._add_exact_locked(json_ascii, name, handle_repl, is_exact=True)
         json_utf8 = json.dumps(secret_str, ensure_ascii=False)[1:-1]
         if json_utf8 != secret_str and json_utf8 != json_ascii:
             self._add_exact_locked(json_utf8, name, handle_repl, is_exact=True)
+        if "/" in secret_str:
+            for json_variant in (json_ascii, json_utf8):
+                slash_escaped = json_variant.replace("/", "\\/")
+                if slash_escaped != secret_str:
+                    self._add_exact_locked(slash_escaped, name, handle_repl, is_exact=True)
 
         # 2. 3-phase Base64 and Base64URL kernels over UTF-8 bytes
         for kernel in _b64_phase_kernels(raw_bytes, urlsafe=False):
@@ -1890,7 +1922,7 @@ class SecretScrubber:
                 matched_out.append(name)
             return repl
 
-        has_esc = "\\u" in text or "\\x" in text or "\\U" in text
+        has_esc = "\\u" in text or "\\x" in text or "\\U" in text or "\\/" in text
         has_pct = "%" in text or (has_space_secret and "+" in text)
         has_html = "&" in text
         has_wrap = "\n" in text or "\r" in text or "\\n" in text or "\\r" in text
@@ -1901,8 +1933,8 @@ class SecretScrubber:
 
         current = exact_compiled.sub(_replace, text) if exact_compiled is not None else text
 
-        # Pass 1: \uXXXX / \xXX / \UXXXXXXXX escape decode-inspect pass.
-        if "\\u" in current or "\\x" in current or "\\U" in current:
+        # Pass 1: \uXXXX / \xXX / \UXXXXXXXX / \/ escape decode-inspect pass.
+        if "\\u" in current or "\\x" in current or "\\U" in current or "\\/" in current:
             shadow = _decode_esc_shadow(current)
             if shadow != current and compiled.search(shadow):
                 dec, spans, flags = _decode_esc_with_spans(current)
@@ -2002,7 +2034,7 @@ class SecretScrubber:
         return scrubbed, matched
 
     def scrub_obj(self, obj: Any) -> tuple[Any, list[str]]:
-        """Recursively scrub strings in dicts (keys and values), lists, and tuples."""
+        """Iteratively scrub strings in dicts (keys and values), lists, and tuples."""
         compiled, exact_compiled, exact_map, ci_map, has_space = self._snapshot()
         if compiled is None:
             return obj, []
@@ -2010,30 +2042,64 @@ class SecretScrubber:
         matched: list[str] = []
         seen: set[str] = set()
 
-        def _walk(node: Any) -> Any:
+        if isinstance(obj, str):
+            return (
+                self._scrub_text_with_snapshot(
+                    obj, compiled, exact_compiled, exact_map, ci_map, has_space, matched, seen
+                ),
+                matched,
+            )
+        if not isinstance(obj, (dict, list, tuple)):
+            return obj, matched
+
+        root: list[Any] = [None]
+        # Stack ops:
+        #   (0, node, parent, slot) -> visit node and store into parent[slot]
+        #   (1, key, val, target_dict) -> scrub dict key, then push visit for val
+        #   (2, buf, parent, slot) -> freeze tuple(buf) into parent[slot]
+        stack: list[tuple[int, Any, Any, Any]] = [(0, obj, root, 0)]
+        while stack:
+            op, a, b, c = stack.pop()
+            if op == 2:
+                b[c] = tuple(a)
+                continue
+            if op == 1:
+                new_k = (
+                    self._scrub_text_with_snapshot(
+                        a, compiled, exact_compiled, exact_map, ci_map, has_space, matched, seen
+                    )
+                    if isinstance(a, str)
+                    else a
+                )
+                c[new_k] = None
+                stack.append((0, b, c, new_k))
+                continue
+
+            node, parent, slot = a, b, c
             if isinstance(node, str):
-                return self._scrub_text_with_snapshot(
+                parent[slot] = self._scrub_text_with_snapshot(
                     node, compiled, exact_compiled, exact_map, ci_map, has_space, matched, seen
                 )
-            if isinstance(node, dict):
-                out: dict[Any, Any] = {}
-                for k, v in node.items():
-                    new_k = (
-                        self._scrub_text_with_snapshot(
-                            k, compiled, exact_compiled, exact_map, ci_map, has_space, matched, seen
-                        )
-                        if isinstance(k, str)
-                        else k
-                    )
-                    out[new_k] = _walk(v)
-                return out
-            if isinstance(node, list):
-                return [_walk(item) for item in node]
-            if isinstance(node, tuple):
-                return tuple(_walk(item) for item in node)
-            return node
+            elif isinstance(node, dict):
+                out_dict: dict[Any, Any] = {}
+                parent[slot] = out_dict
+                items = list(node.items())
+                for k, v in reversed(items):
+                    stack.append((1, k, v, out_dict))
+            elif isinstance(node, list):
+                out_list: list[Any] = [None] * len(node)
+                parent[slot] = out_list
+                for idx in range(len(node) - 1, -1, -1):
+                    stack.append((0, node[idx], out_list, idx))
+            elif isinstance(node, tuple):
+                buf: list[Any] = [None] * len(node)
+                stack.append((2, buf, parent, slot))
+                for idx in range(len(node) - 1, -1, -1):
+                    stack.append((0, node[idx], buf, idx))
+            else:
+                parent[slot] = node
 
-        return _walk(obj), matched
+        return root[0], matched
 
 
 def _tokenize_identifier(name: str) -> list[str]:
@@ -2149,7 +2215,7 @@ def _extract_embedded_urls(sentinel_text: str) -> list[str]:
     scheme_spans: list[tuple[int, int]] = []
     for m in _EMBEDDED_SCHEME_URL_RE.finditer(sentinel_text):
         scheme_spans.append(m.span())
-        trimmed = _trim_embedded_url(m.group(0))
+        trimmed = _trim_embedded_url(m.group(1))
         if trimmed:
             urls.append(trimmed)
     for m in _EMBEDDED_PROTO_REL_URL_RE.finditer(sentinel_text):
@@ -2296,18 +2362,37 @@ def _handle_in_url_query_or_fragment(value: str, key: str | None) -> bool:
 
 
 def _contains_handle_prefix_ci(node: Any) -> bool:
-    if isinstance(node, str):
-        return _HANDLE_PREFIX_LOWER in node.lower()
-    if isinstance(node, Mapping):
-        for k, v in node.items():
-            if isinstance(k, str) and _HANDLE_PREFIX_LOWER in k.lower():
+    stack: list[Any] = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if _HANDLE_PREFIX_LOWER in cur.lower():
                 return True
-            if _contains_handle_prefix_ci(v):
-                return True
-        return False
-    if isinstance(node, (list, tuple)):
-        return any(_contains_handle_prefix_ci(item) for item in node)
+        elif isinstance(cur, Mapping):
+            for k, v in cur.items():
+                if isinstance(k, str) and _HANDLE_PREFIX_LOWER in k.lower():
+                    return True
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
     return False
+
+
+def _decode_json_sequence(text: str) -> list[Any] | None:
+    """Decode whitespace-separated JSON values, or return None if any part is not JSON."""
+    decoder = json.JSONDecoder()
+    values: list[Any] = []
+    pos = 0
+    while pos < len(text):
+        if text[pos].isspace():
+            pos += 1
+            continue
+        try:
+            value, pos = decoder.raw_decode(text, pos)
+        except (ValueError, RecursionError):
+            return None
+        values.append(value)
+    return values
 
 
 class VaultBroker:
@@ -2358,6 +2443,8 @@ class VaultBroker:
                     raise VaultAccessDenied(OPAQUE_DENY_MESSAGE) from exc
                 self._cached_doc = doc
                 self._cached_raw = raw_bytes
+                # Invalidate cached VMK on any on-disk vault mutation (re-init/rotation/slot edit).
+                self._vmk = None
 
             if self._vmk is None:
                 try:
@@ -2435,16 +2522,26 @@ class VaultBroker:
         if not _contains_handle_prefix_ci(arguments):
             return arguments, []
 
-        # Walk arguments to collect handle occurrences, URL/host candidates, and placement.
+        # Walk arguments iteratively to collect handles, URL/host candidates, and placement.
         # Tuple: (path_segments, field_path, secret_name, handle_str)
         handle_occurrences: list[tuple[tuple[str | int, ...], str, str, str]] = []
         # Tuple: (sentinelized_candidate, allow_bare_host)
         url_candidates: list[tuple[str, bool]] = []
         forbidden_url_secrets: set[str] = set()
         query_gated_url_secrets: set[str] = set()
+        dangerous_sink_secrets: set[str] = set()
         handle_in_dict_key = False
         malformed_handle = False
         ambiguous_handle_path = False
+        json_scan_limit_exceeded = False
+
+        def _looks_like_json_container_or_string(stripped_text: str) -> bool:
+            if not stripped_text:
+                return False
+            first = stripped_text[0]
+            if first in "{[":
+                return True
+            return first == '"' and len(stripped_text) >= 2 and stripped_text.rstrip().endswith('"')
 
         def _inspect_string_urls(
             node: str,
@@ -2452,7 +2549,8 @@ class VaultBroker:
             sentinel_str: str,
             sentinel_map: Mapping[str, str],
             json_depth: int,
-        ) -> None:
+        ) -> list[tuple[Any, str | None, int]]:
+            nonlocal json_scan_limit_exceeded
             stripped = sentinel_str.lstrip()
             is_url_key = _key_is_url_field(leaf_key)
             allow_bare_host = _key_allows_bare_host(leaf_key)
@@ -2494,62 +2592,112 @@ class VaultBroker:
                                 forbidden_url_secrets.update(always_n)
                                 query_gated_url_secrets.update(gated_n)
 
-            # Bounded recursive scan of JSON-encoded strings (depth <= 4).
-            if json_depth < _MAX_JSON_SCAN_DEPTH and len(node) <= _MAX_JSON_SCAN_LEN:
-                raw_stripped = node.lstrip()
-                if raw_stripped.startswith(("{", "[", '"{', '"[')):
+            # Bounded fail-closed scan of JSON-encoded strings (depth <= _MAX_JSON_SCAN_DEPTH).
+            nested_work: list[tuple[Any, str | None, int]] = []
+            raw_stripped = node.lstrip()
+            if _looks_like_json_container_or_string(raw_stripped):
+                if len(node) > _MAX_JSON_SCAN_LEN:
+                    json_scan_limit_exceeded = True
+                else:
                     try:
                         parsed_json = json.loads(raw_stripped)
-                    except (json.JSONDecodeError, RecursionError, ValueError, TypeError):
+                    except RecursionError:
+                        json_scan_limit_exceeded = True
                         parsed_json = None
-                    if isinstance(parsed_json, (dict, list, str)):
-                        _scan(parsed_json, (), None, json_depth + 1)
+                    except (json.JSONDecodeError, ValueError, TypeError):
+                        # NDJSON / concatenated JSON: inspect every record; if the text only
+                        # looks like JSON, an escaped or handle-bearing string is opaque.
+                        parsed_json = _decode_json_sequence(raw_stripped)
+                        if parsed_json is None and (
+                            _HANDLE_PREFIX_LOWER in node.lower() or "\\/" in node or "\\u" in node
+                        ):
+                            json_scan_limit_exceeded = True
 
-        def _scan(
-            node: Any,
-            path_segments: tuple[str | int, ...],
-            leaf_key: str | None,
-            json_depth: int,
-        ) -> None:
-            nonlocal handle_in_dict_key, malformed_handle, ambiguous_handle_path
+                    if isinstance(parsed_json, (dict, list)):
+                        if json_depth >= _MAX_JSON_SCAN_DEPTH:
+                            json_scan_limit_exceeded = True
+                        else:
+                            nested_work.append((parsed_json, None, json_depth + 1))
+                    elif isinstance(parsed_json, str) and parsed_json != node:
+                        if json_depth >= _MAX_JSON_SCAN_DEPTH:
+                            json_scan_limit_exceeded = True
+                        else:
+                            nested_work.append((parsed_json, leaf_key, json_depth + 1))
+            return nested_work
+
+        path_stack: list[str | int] = []
+        # Scan stack ops:
+        #   (0, node, leaf_key, json_depth) -> visit node at current path_stack
+        #   (1, seg, node, leaf_key, json_depth) -> push seg, schedule pop, visit node
+        #   (2, None, None, None, 0) -> pop seg from path_stack
+        scan_stack: list[tuple[int, Any, Any, Any, int]] = [(0, arguments, None, None, 0)]
+        while scan_stack:
+            op, a, b, c, json_depth = scan_stack.pop()
+            if op == 2:
+                path_stack.pop()
+                continue
+            if op == 1:
+                path_stack.append(a)
+                scan_stack.append((2, None, None, None, 0))
+                scan_stack.append((0, b, c, None, json_depth))
+                continue
+
+            node, leaf_key = a, b
             if isinstance(node, str):
                 sentinel_str, sentinel_map = _sentinelize_handles(node)
-                if json_depth == 0:
-                    prefix_count = node.lower().count(_HANDLE_PREFIX_LOWER)
-                    if prefix_count > 0:
-                        matches = list(SECRET_HANDLE_RE.finditer(node))
+                prefix_count = node.lower().count(_HANDLE_PREFIX_LOWER)
+                if prefix_count > 0:
+                    matches = list(SECRET_HANDLE_RE.finditer(node))
+                    if json_depth == 0:
                         if len(matches) != prefix_count:
                             malformed_handle = True
                         if any(
                             isinstance(seg, str) and any(ch in seg for ch in _AMBIGUOUS_KEY_CHARS)
-                            for seg in path_segments
+                            for seg in path_stack
                         ):
                             ambiguous_handle_path = True
-                        field_path = _format_field_path(path_segments)
+                        path_tuple = tuple(path_stack)
+                        field_path = _format_field_path(path_tuple)
                         for m in matches:
                             handle_occurrences.append(
-                                (path_segments, field_path, m.group("name"), m.group(0))
+                                (path_tuple, field_path, m.group("name"), m.group(0))
                             )
-                _inspect_string_urls(node, leaf_key, sentinel_str, sentinel_map, json_depth)
-                return
-            if isinstance(node, Mapping):
-                for k, v in node.items():
-                    k_str = str(k)
+                    elif _is_dangerous_field_path(path_stack):
+                        for m in matches:
+                            dangerous_sink_secrets.add(m.group("name"))
+                nested_work = _inspect_string_urls(
+                    node, leaf_key, sentinel_str, sentinel_map, json_depth
+                )
+                for n_obj, n_leaf, n_depth in reversed(nested_work):
+                    scan_stack.append((0, n_obj, n_leaf, None, n_depth))
+            elif isinstance(node, Mapping):
+                items = list(node.items())
+                for k, _ in items:
                     if isinstance(k, str):
-                        if json_depth == 0 and _HANDLE_PREFIX_LOWER in k.lower():
-                            handle_in_dict_key = True
+                        if _HANDLE_PREFIX_LOWER in k.lower():
+                            if json_depth == 0:
+                                handle_in_dict_key = True
+                            elif _is_dangerous_field_path((*path_stack, k)):
+                                for m in SECRET_HANDLE_RE.finditer(k):
+                                    dangerous_sink_secrets.add(m.group("name"))
                         if "://" in k or "//" in k:
                             k_sent, k_smap = _sentinelize_handles(k)
-                            _inspect_string_urls(k, None, k_sent, k_smap, json_depth)
-                    _scan(v, (*path_segments, k_str), k_str, json_depth)
-                return
-            if isinstance(node, (list, tuple)):
-                for idx, item in enumerate(node):
-                    _scan(item, (*path_segments, idx), leaf_key, json_depth)
+                            nested_k = _inspect_string_urls(k, None, k_sent, k_smap, json_depth)
+                            for n_obj, n_leaf, n_depth in reversed(nested_k):
+                                scan_stack.append((0, n_obj, n_leaf, None, n_depth))
+                for k, v in reversed(items):
+                    k_str = str(k)
+                    scan_stack.append((1, k_str, v, k_str, json_depth))
+            elif isinstance(node, (list, tuple)):
+                for idx in range(len(node) - 1, -1, -1):
+                    scan_stack.append((1, idx, node[idx], leaf_key, json_depth))
 
-        _scan(arguments, (), None, 0)
-
-        if handle_in_dict_key or malformed_handle or ambiguous_handle_path:
+        if (
+            handle_in_dict_key
+            or malformed_handle
+            or ambiguous_handle_path
+            or json_scan_limit_exceeded
+        ):
             raise VaultAccessDenied(OPAQUE_DENY_MESSAGE)
 
         if not handle_occurrences:
@@ -2588,8 +2736,12 @@ class VaultBroker:
             except (VaultError, InvalidTag, ValueError) as exc:
                 raise VaultAccessDenied(OPAQUE_DENY_MESSAGE) from exc
 
-            # Hard sink denylist check (tool name AND field key segments).
-            is_dangerous_sink = tool_is_dangerous_sink or _is_dangerous_field_path(path_segments)
+            # Hard sink denylist check (tool name, outer field segments, AND nested JSON keys).
+            is_dangerous_sink = (
+                tool_is_dangerous_sink
+                or _is_dangerous_field_path(path_segments)
+                or secret_name in dangerous_sink_secrets
+            )
             if is_dangerous_sink and not scope["allow_dangerous_sink"]:
                 raise VaultAccessDenied(OPAQUE_DENY_MESSAGE)
 
@@ -2624,23 +2776,57 @@ class VaultBroker:
                 seen_handles.add(handle_str)
                 ordered_handles.append(handle_str)
 
-        # Build substituted copy BEFORE registering in scrubber so post-substitution
-        # fail-closed checks preserve all-or-nothing atomicity.
-        def _substitute(node: Any) -> Any:
-            if isinstance(node, str):
-                if _HANDLE_PREFIX_LOWER not in node.lower():
-                    return node
-                out = SECRET_HANDLE_RE.sub(lambda m: decrypted[m.group("name")], node)
-                if _HANDLE_PREFIX_LOWER in out.lower():
+        # Build substituted copy iteratively BEFORE registering in scrubber so post-substitution
+        # fail-closed checks preserve all-or-nothing atomicity without recursion depth limits.
+        def _substitute(root_node: Any) -> Any:
+            if isinstance(root_node, str):
+                if _HANDLE_PREFIX_LOWER not in root_node.lower():
+                    return root_node
+                out_s = SECRET_HANDLE_RE.sub(lambda m: decrypted[m.group("name")], root_node)
+                if _HANDLE_PREFIX_LOWER in out_s.lower():
                     raise VaultAccessDenied(OPAQUE_DENY_MESSAGE)
-                return out
-            if isinstance(node, Mapping):
-                return {k: _substitute(v) for k, v in node.items()}
-            if isinstance(node, list):
-                return [_substitute(item) for item in node]
-            if isinstance(node, tuple):
-                return tuple(_substitute(item) for item in node)
-            return node
+                return out_s
+            if not isinstance(root_node, (Mapping, list, tuple)):
+                return root_node
+
+            holder: list[Any] = [None]
+            # Ops: (0, node, parent, slot) -> visit; (1, buf, parent, slot) -> freeze tuple
+            sub_stack: list[tuple[int, Any, Any, Any]] = [(0, root_node, holder, 0)]
+            while sub_stack:
+                op, a, b, c = sub_stack.pop()
+                if op == 1:
+                    b[c] = tuple(a)
+                    continue
+                node, parent, slot = a, b, c
+                if isinstance(node, str):
+                    if _HANDLE_PREFIX_LOWER not in node.lower():
+                        parent[slot] = node
+                    else:
+                        out = SECRET_HANDLE_RE.sub(lambda m: decrypted[m.group("name")], node)
+                        if _HANDLE_PREFIX_LOWER in out.lower():
+                            raise VaultAccessDenied(OPAQUE_DENY_MESSAGE)
+                        parent[slot] = out
+                elif isinstance(node, Mapping):
+                    out_dict: dict[Any, Any] = {}
+                    parent[slot] = out_dict
+                    items = list(node.items())
+                    for k, _ in items:
+                        out_dict[k] = None
+                    for k, v in reversed(items):
+                        sub_stack.append((0, v, out_dict, k))
+                elif isinstance(node, list):
+                    out_list: list[Any] = [None] * len(node)
+                    parent[slot] = out_list
+                    for idx in range(len(node) - 1, -1, -1):
+                        sub_stack.append((0, node[idx], out_list, idx))
+                elif isinstance(node, tuple):
+                    buf: list[Any] = [None] * len(node)
+                    sub_stack.append((1, buf, parent, slot))
+                    for idx in range(len(node) - 1, -1, -1):
+                        sub_stack.append((0, node[idx], buf, idx))
+                else:
+                    parent[slot] = node
+            return holder[0]
 
         substituted = _substitute(arguments)
 

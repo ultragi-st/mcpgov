@@ -1215,18 +1215,18 @@ def test_e2e_tampered_taint_state_fails_closed_and_warn_mode(tmp_path: Path) -> 
 
 
 # ---------------------------------------------------------------------------
-# 9. Wave 4D Red-Team Regression Tests (A[P0-1..3], A[P1-3], B[P0-2], B[P1-1,4,5])
+# 8. Envelope leaks, stderr scrubbing, post-substitution checks, and I/O failures
 # ---------------------------------------------------------------------------
 
 
-def test_redteam_a_p0_1_method_id_jsonrpc_and_unsolicited_response_secret_leaks(
+def test_method_id_jsonrpc_and_unsolicited_response_secret_leaks(
     tmp_path: Path,
 ) -> None:
     import io
 
     from mcpgov.wrap import StdioEnforcer, _AuditChainWriter
 
-    ws = tmp_path / "p01_leak_ws"
+    ws = tmp_path / "leak_ws"
     ws.mkdir()
     audit_path = ws / ".mcpgov" / "audit.jsonl"
     taint_path = ws / DEFAULT_TAINT_STATE_REL_PATH
@@ -1332,8 +1332,8 @@ def test_redteam_a_p0_1_method_id_jsonrpc_and_unsolicited_response_secret_leaks(
     assert ok, f"Audit verification failed: {errs}"
 
 
-def test_redteam_a_p0_2_child_stderr_secret_scrubbing_e2e(tmp_path: Path) -> None:
-    ws = tmp_path / "p02_stderr_ws"
+def test_child_stderr_secret_scrubbing_e2e(tmp_path: Path) -> None:
+    ws = tmp_path / "stderr_ws"
     ws.mkdir()
     vault_path = ws / DEFAULT_VAULT_REL_PATH
     env_key = generate_env_key()
@@ -1433,8 +1433,8 @@ for raw in sys.stdin:
     assert LABEL_SENSITIVE_DATA in status["active_labels"]
 
 
-def test_redteam_a_p0_3_post_sub_gate5_and_b_p1_4_vault_taint_mark_e2e(tmp_path: Path) -> None:
-    ws = tmp_path / "p03_postsub_ws"
+def test_post_substitution_gate5_and_vault_taint_mark_e2e(tmp_path: Path) -> None:
+    ws = tmp_path / "postsub_ws"
     ws.mkdir()
     vault_path = ws / DEFAULT_VAULT_REL_PATH
     env_key = generate_env_key()
@@ -1502,21 +1502,21 @@ def test_redteam_a_p0_3_post_sub_gate5_and_b_p1_4_vault_taint_mark_e2e(tmp_path:
     ) as sess:
         sess.rpc("initialize", {"capabilities": {}})
 
-        # 1a. A[P0-3]: Pre-sub "SELECT 'mcpgov://secret/SQL_INJ'" passes sql_read_only,
+        # 1a. Pre-sub "SELECT 'mcpgov://secret/SQL_INJ'" passes sql_read_only,
         # but post-sub resolves to "SELECT '1'; DROP TABLE users;--'" -> MUST be denied!
         denied_sql = sess.call_tool("call_api", {"filter_expr": "SELECT 'mcpgov://secret/SQL_INJ'"})
         assert denied_sql["result"]["isError"] is True
         assert denied_sql["result"]["content"][0]["text"] == OPAQUE_DENY_MESSAGE
         assert sql_inj_secret not in json.dumps(denied_sql)
 
-        # 1b. A[P0-3]: Pre-sub "mcpgov://secret/SHELL_INJ" passes no_shell_meta,
+        # 1b. Pre-sub "mcpgov://secret/SHELL_INJ" passes no_shell_meta,
         # but post-sub resolves to "safe_val; cat /etc/passwd" -> MUST be denied!
         denied_shell = sess.call_tool("call_api", {"git_ref": "mcpgov://secret/SHELL_INJ"})
         assert denied_shell["result"]["isError"] is True
         assert denied_shell["result"]["content"][0]["text"] == OPAQUE_DENY_MESSAGE
         assert shell_inj_secret not in json.dumps(denied_shell)
 
-        # 2. B[P1-4]: Even with tool_tags={"call_api": ["taint_exempt"]}, injecting a blind
+        # 2. Even with tool_tags={"call_api": ["taint_exempt"]}, injecting a blind
         # secret handle MUST mark LABEL_SENSITIVE_DATA in session_taint.json!
         reset_taint_state(ws / DEFAULT_TAINT_STATE_REL_PATH)
         ok_call = sess.call_tool(
@@ -1543,8 +1543,8 @@ def test_redteam_a_p0_3_post_sub_gate5_and_b_p1_4_vault_taint_mark_e2e(tmp_path:
     assert ok, f"Audit verification failed: {errs}"
 
 
-def test_redteam_a_p1_3_non_mapping_tools_call_arguments_rejected_e2e(tmp_path: Path) -> None:
-    ws = tmp_path / "p13_nonmap_ws"
+def test_non_mapping_tools_call_arguments_rejected_e2e(tmp_path: Path) -> None:
+    ws = tmp_path / "nonmap_ws"
     ws.mkdir()
     srv_script = ws / "adv_srv.py"
     srv_script.write_text(_ADVERSARIAL_SERVER_SRC, encoding="utf-8")
@@ -1575,8 +1575,8 @@ def test_redteam_a_p1_3_non_mapping_tools_call_arguments_rejected_e2e(tmp_path: 
     assert ok, f"Audit verification failed: {errs}"
 
 
-def test_redteam_b_p0_2_prompts_get_gated_through_gates_4_5_6_6b_e2e(tmp_path: Path) -> None:
-    ws = tmp_path / "p02_prompts_ws"
+def test_prompts_get_gated_through_gates_4_5_6_6b_e2e(tmp_path: Path) -> None:
+    ws = tmp_path / "prompts_ws"
     ws.mkdir()
     (ws / "src").mkdir()
     vault_path = ws / DEFAULT_VAULT_REL_PATH
@@ -1711,14 +1711,14 @@ for raw in sys.stdin:
     assert ok, f"Audit verification failed: {errs}"
 
 
-def test_redteam_b_p1_1_concurrent_two_server_audit_chain_and_live_taint_reset(
+def test_concurrent_two_server_audit_chain_and_live_taint_reset(
     tmp_path: Path,
 ) -> None:
     import threading
 
     from mcpgov.wrap import _AuditChainWriter
 
-    ws = tmp_path / "p11_concurrent_audit_ws"
+    ws = tmp_path / "concurrent_audit_ws"
     ws.mkdir()
     audit_path = ws / ".mcpgov" / "audit.jsonl"
     taint_path = ws / DEFAULT_TAINT_STATE_REL_PATH
@@ -1823,12 +1823,12 @@ def test_redteam_b_p1_1_concurrent_two_server_audit_chain_and_live_taint_reset(
     assert ok, f"Cross-process audit hash chain broken: {errs}"
 
 
-def test_redteam_b_p1_5_unwritable_taint_state_fails_closed_no_deadlock_e2e(
+def test_unwritable_taint_state_fails_closed_no_deadlock_e2e(
     tmp_path: Path,
 ) -> None:
     import stat
 
-    ws = tmp_path / "p15_io_ws"
+    ws = tmp_path / "io_ws"
     ws.mkdir()
     policy_path = _write_policy(
         ws / "mcpgov.yaml",

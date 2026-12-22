@@ -643,12 +643,12 @@ def test_demo_server_prod_ops_under_mcpgov_wrap(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Wave 4D Regressions: B[P1-6] & B[P1-7]
+# Taint status, policy paths, weakened guardrails, and false positives
 # ---------------------------------------------------------------------------
 
 
 def test_doctor_delegates_session_taint_and_resolves_policy_paths(tmp_path: Path) -> None:
-    """B[P1-6]: Active taint via mcpgov.taint reports 'tainted'; custom paths respected."""
+    """Active taint via mcpgov.taint reports 'tainted'; custom paths respected."""
     _make_hardened_workspace(tmp_path)
 
     # Absent taint file -> clean (not corrupt)
@@ -689,7 +689,7 @@ def test_doctor_delegates_session_taint_and_resolves_policy_paths(tmp_path: Path
 
 
 def test_doctor_anti_gaming_penalizes_weakened_and_invalid_policy(tmp_path: Path) -> None:
-    """B[P1-6]: Disabling guardrails or invalid schema in mcpgov.yaml must be penalized."""
+    """Disabling guardrails or invalid schema in mcpgov.yaml must be penalized."""
     import yaml  # type: ignore[import-untyped]
 
     base_ws = _make_hardened_workspace(tmp_path / "base")
@@ -747,7 +747,7 @@ def test_doctor_anti_gaming_penalizes_weakened_and_invalid_policy(tmp_path: Path
 
 
 def test_doctor_zero_fp_non_ai_vscode_tests_helpers_and_examples(tmp_path: Path) -> None:
-    """B[P1-7]: Non-AI .vscode, pytest files, MCP clients, and examples/ have 0 FPs."""
+    """Non-AI .vscode, pytest files, MCP clients, and examples/ have 0 FPs."""
     import warnings
 
     # 1. Plain C++/editor .vscode/settings.json (simdjson FP)

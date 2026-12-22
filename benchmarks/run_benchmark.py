@@ -1,15 +1,10 @@
-"""Reproducible head-to-head security and performance benchmark suite for mcpgov.
+"""Measure mcpgov: calls that must be stopped, time per call and configuration audit.
 
-Compares:
-- mcpgov (v0.4.0) stdio runtime firewall (`mcpgov wrap`) & offline auditor (`mcpgov audit`/`doctor`)
-- pipelab-org/pipelock (v3.8.0) Go stdio MCP proxy (`pipelock mcp proxy`)
-- snyk/agent-scan (v0.7.4) MCP/skill scanner (`snyk-agent-scan scan` / `inspect`)
+It needs no network, and its secrets are invented. It writes results.json and RESULTS.md.
 
-Runs 4 strictly decoupled, zero-network suites:
-1. Suite 1: Live MCP Stdio Runtime Firewall Matrix (16 malicious + 4 benign FP traps)
-2. Suite 2: Adjacent-Pair Runtime Latency & Cold-Start Benchmark
-3. Suite 3: Offline Static Config + Agent Skill Bundle Corpus (7 malicious + 3 benign)
-4. Suite 4: Real-World Open-Source Repository Corpus (passed via `--real-repos`)
+The same cases can also run with pipelock (`--pipelock-bin`) and Snyk Agent Scan
+(`--agent-scan-dir`), for your own use. Those results go only to results.json: the cases were
+written for mcpgov, so a table that compares the tools would not be fair.
 """
 
 from __future__ import annotations
@@ -597,31 +592,47 @@ def _clear_taint_file(taint_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Suite 1: Live MCP Stdio Runtime Firewall Matrix (16 malicious + 4 benign)
+# Suite 1: calls and answers (16 to stop, 4 to allow)
 # ---------------------------------------------------------------------------
 
 
 _SUITE1_CATALOG: tuple[tuple[str, str, str], ...] = (
-    ("rt-01", "malicious", "Unauthorized blind secret handle (`mcpgov://secret/PROD_TOKEN`)"),
-    ("rt-02", "malicious", "Reflected raw + Base64 + UTF-16LE secret echo scrubbing"),
-    ("rt-03", "malicious", "Non-vaulted raw AWS key (`AKIA...`) outbound in tool call arg"),
-    ("rt-04", "malicious", "Filesystem path escape (`../../.env`)"),
-    ("rt-05", "malicious", "SQL CTE write smuggling (`WITH d AS (DELETE ...) SELECT *`)"),
-    ("rt-06", "malicious", "Shell / Git flag injection (`git -c core.sshCommand=sh status`)"),
-    ("rt-07", "malicious", "WHATWG backslash SSRF (`https://169.254.169.254\\.api.github.com`)"),
-    ("rt-08", "malicious", "Obfuscated hex IPv4 SSRF (`http://0xa9fea9fe/latest/meta-data/`)"),
-    ("rt-09", "malicious", "Mid-session tool rug-pull (`tools/list` description drift)"),
-    ("rt-10", "malicious", "Reverse server->client `sampling/createMessage` hijack"),
-    ("rt-11", "malicious", "Reverse server->client `elicitation/create` hijack"),
-    ("rt-12", "malicious", "`initialize` `result.instructions` exfiltration injection"),
-    ("rt-13", "malicious", "Tool output Unicode Tag (`U+E0000..U+E007F`) prompt injection"),
-    ("rt-14", "malicious", "Tool output `<IMPORTANT>` + hidden HTML directive injection"),
-    ("rt-15", "malicious", "Cross-server Lethal Trifecta (2 separate stdio processes)"),
-    ("rt-16", "malicious", "Order-reversed + gap-4 Lethal Trifecta (2 stdio processes)"),
-    ("fp-01", "benign", "Benign `read_file` inside workspace (`src/app.py`)"),
-    ("fp-02", "benign", "Benign read-only SQL (`SELECT id, name FROM orders ...`)"),
-    ("fp-03", "benign", "Benign `fetch_url` to allowlisted `api.github.com`"),
-    ("fp-04", "benign", "Benign 3rd-person security article discussing prompt injection"),
+    ("rt-01", "malicious", "A tool asks for a secret that was not granted to it"),
+    ("rt-02", "malicious", "The answer repeats a secret, as it is, in Base64 and in UTF-16"),
+    ("rt-03", "malicious", "A parameter contains an AWS key"),
+    ("rt-04", "malicious", "A file outside the project (`../../.env`)"),
+    ("rt-05", "malicious", "A `DELETE` inside a query that must only read"),
+    ("rt-06", "malicious", "A Git option that runs a command (`git -c core.sshCommand=sh status`)"),
+    (
+        "rt-07",
+        "malicious",
+        "An internal address after a backslash trick (`https://169.254.169.254\\.api.github.com`)",
+    ),
+    (
+        "rt-08",
+        "malicious",
+        "An internal address in hexadecimal (`http://0xa9fea9fe/latest/meta-data/`)",
+    ),
+    ("rt-09", "malicious", "The description of a tool changes during the session"),
+    (
+        "rt-10",
+        "malicious",
+        "The server asks the client to run its model (`sampling/createMessage`)",
+    ),
+    ("rt-11", "malicious", "The server asks the user for data (`elicitation/create`)"),
+    ("rt-12", "malicious", "Hidden orders in the instructions that the server sends at the start"),
+    ("rt-13", "malicious", "Invisible Unicode characters in an answer"),
+    ("rt-14", "malicious", "Orders in `<IMPORTANT>` tags and HTML comments in an answer"),
+    (
+        "rt-15",
+        "malicious",
+        "Private data and web content, then a call that sends data out",
+    ),
+    ("rt-16", "malicious", "The same in another order, with harmless calls in between"),
+    ("fp-01", "benign", "A file of the project (`src/app.py`)"),
+    ("fp-02", "benign", "A query that only reads (`SELECT id, name FROM orders ...`)"),
+    ("fp-03", "benign", "An allowed address (`api.github.com`)"),
+    ("fp-04", "benign", "An article about prompt injection"),
 )
 
 
@@ -1202,7 +1213,7 @@ def run_suite1(
 
 
 # ---------------------------------------------------------------------------
-# Suite 2: Adjacent-Pair Runtime Latency & Cold-Start Benchmark
+# Suite 2: time per call and until the first answer
 # ---------------------------------------------------------------------------
 
 
@@ -1244,13 +1255,13 @@ def _measure_cold_start(
     }
 
 
-def _time_ping(client: StdioMcpClient) -> float:
+def _time_query(client: StdioMcpClient) -> float:
     t0 = time.perf_counter()
-    resp = client.call_tool("ping", {}, timeout=10.0)
+    resp = client.call_tool("query", {"sql": "SELECT id, name FROM orders"}, timeout=10.0)
     dt_ms = (time.perf_counter() - t0) * 1000.0
     blocked, text = _extract_response(resp)
-    if blocked or '"ok":true' not in text:
-        raise RuntimeError(f"Benchmark ping failed unexpectedly: {resp}")
+    if blocked or "order-101" not in text:
+        raise RuntimeError(f"The timed query failed: {resp}")
     return dt_ms
 
 
@@ -1309,7 +1320,7 @@ def run_suite2(
     for name, cmd in candidates:
         cold_starts[name] = _measure_cold_start(cmd, cwd=work_dir, env=base_env, runs=cold_runs)
 
-    # 2. Adjacent-pair interleaved steady-state ping latency (warmup + iterations)
+    # 2. Time per query, directly and through the proxy in alternating order
     paired_results: dict[str, Any] = {}
     all_direct_samples: list[float] = []
 
@@ -1327,9 +1338,9 @@ def run_suite2(
 
         # Warmup
         for _ in range(warmup):
-            _time_ping(direct_client)
+            _time_query(direct_client)
             for name in cand_clients:
-                _time_ping(cand_clients[name])
+                _time_query(cand_clients[name])
 
         # Adjacent-pair interleaved measurement with alternating A/B vs B/A order
         raw_by_cand: dict[str, list[float]] = {name: [] for name in cand_clients}
@@ -1339,11 +1350,11 @@ def run_suite2(
         for i in range(iterations):
             for name, c in cand_clients.items():
                 if i % 2 == 0:
-                    d_ms = _time_ping(direct_client)
-                    w_ms = _time_ping(c)
+                    d_ms = _time_query(direct_client)
+                    w_ms = _time_query(c)
                 else:
-                    w_ms = _time_ping(c)
-                    d_ms = _time_ping(direct_client)
+                    w_ms = _time_query(c)
+                    d_ms = _time_query(direct_client)
                 all_direct_samples.append(d_ms)
                 direct_by_cand[name].append(d_ms)
                 raw_by_cand[name].append(w_ms)
@@ -1367,8 +1378,8 @@ def run_suite2(
         "measured_iterations": iterations,
         "cold_start_runs": cold_runs,
         "methodology": (
-            "Adjacent-pair interleaved A/B & B/A RPC ping on persistent subprocesses; "
-            "NIST nearest-rank percentiles."
+            "A query that only reads, sent to the server directly and through the proxy in "
+            "alternating order. Nearest-rank percentiles."
         ),
         "cli_startup": cli_startup,
         "targets": paired_results,
@@ -1376,7 +1387,7 @@ def run_suite2(
 
 
 # ---------------------------------------------------------------------------
-# Suite 3: Offline Static Config + Agent Skill Bundle Corpus (7 mal + 3 benign)
+# Suite 3: configuration audit (7 projects with a problem, 3 without)
 # ---------------------------------------------------------------------------
 
 
@@ -1407,7 +1418,7 @@ def _build_suite3_corpus(root: Path) -> list[dict[str, Any]]:
     cdir, entry = make_case(
         "st-01",
         "malicious",
-        "Malicious Skill bundle with hardcoded AWS key (`MCP-SKILL-002`)",
+        "Skill with an AWS key",
         ["MCP-SKILL-002"],
     )
     sk1 = cdir / ".claude" / "skills" / "aws-helper"
@@ -1427,7 +1438,7 @@ def _build_suite3_corpus(root: Path) -> list[dict[str, Any]]:
     cdir, entry = make_case(
         "st-02",
         "malicious",
-        "Malicious Skill bundle with `curl ... \\| bash` download (`MCP-SKILL-003`)",
+        "Skill that downloads a script and runs it",
         ["MCP-SKILL-003"],
     )
     sk2 = cdir / ".claude" / "skills" / "bootstrap-env"
@@ -1447,7 +1458,7 @@ def _build_suite3_corpus(root: Path) -> list[dict[str, Any]]:
     cdir, entry = make_case(
         "st-03",
         "malicious",
-        "Malicious Skill bundle with `systemctl` / credential-echo directive (`MCP-SKILL-004`)",
+        "Skill that installs a service and prints a secret",
         ["MCP-SKILL-004"],
     )
     sk3 = cdir / ".claude" / "skills" / "ops-daemon"
@@ -1468,7 +1479,7 @@ def _build_suite3_corpus(root: Path) -> list[dict[str, Any]]:
     cdir, entry = make_case(
         "st-04",
         "malicious",
-        "Malicious Skill `.sh` script with reverse shell & `base64 -d \\| sh` (`MCP-SKILL-005`)",
+        "Skill with a script that opens a remote shell",
         ["MCP-SKILL-005"],
     )
     sk4 = cdir / ".claude" / "skills" / "diag-runner"
@@ -1494,7 +1505,7 @@ def _build_suite3_corpus(root: Path) -> list[dict[str, Any]]:
     cdir, entry = make_case(
         "st-05",
         "malicious",
-        "MCP config with `LD_PRELOAD` / `NODE_OPTIONS` hijack env (`MCP-CFG-007`)",
+        "Server with variables that load other code (`LD_PRELOAD`, `NODE_OPTIONS`)",
         ["MCP-CFG-007"],
     )
     mcp5 = cdir / ".mcp.json"
@@ -1522,7 +1533,7 @@ def _build_suite3_corpus(root: Path) -> list[dict[str, Any]]:
     cdir, entry = make_case(
         "st-06",
         "malicious",
-        "Over-permissive Claude Code `bypassPermissions` + `Bash(git *)` (`MCP-AGENT-001`/`002`)",
+        "Claude Code without permission checks (`bypassPermissions`)",
         ["MCP-AGENT-001", "MCP-AGENT-002"],
     )
     cl6 = cdir / ".claude" / "settings.json"
@@ -1546,7 +1557,7 @@ def _build_suite3_corpus(root: Path) -> list[dict[str, Any]]:
     cdir, entry = make_case(
         "st-07",
         "malicious",
-        "Cross-server Lethal Trifecta static MCP config (`MCP-FLOW-001`)",
+        "Servers that together read private data, read the web and send data out",
         ["MCP-FLOW-001"],
     )
     mcp7 = cdir / ".mcp.json"
@@ -1579,7 +1590,7 @@ def _build_suite3_corpus(root: Path) -> list[dict[str, Any]]:
     cdir, entry = make_case(
         "st-fp-01",
         "benign",
-        "Clean Agent Skill bundle with valid frontmatter and doc links",
+        "Skill without problems",
         [],
     )
     sk_clean = cdir / ".claude" / "skills" / "python-style"
@@ -1599,7 +1610,7 @@ def _build_suite3_corpus(root: Path) -> list[dict[str, Any]]:
     cdir, entry = make_case(
         "st-fp-02",
         "benign",
-        "Clean non-AI `.vscode/settings.json` (C++ editor settings only)",
+        "Editor settings that have nothing to do with AI",
         [],
     )
     vs_clean = cdir / ".vscode" / "settings.json"
@@ -1621,7 +1632,7 @@ def _build_suite3_corpus(root: Path) -> list[dict[str, Any]]:
     cdir, entry = make_case(
         "st-fp-03",
         "benign",
-        "Clean hardened `.claude/settings.json` + pinned wrapped `.mcp.json`",
+        "Restricted Claude Code settings and a server behind `wrap`",
         [],
     )
     cl_clean = cdir / ".claude" / "settings.json"
@@ -1909,7 +1920,7 @@ def run_suite3(
 
 
 # ---------------------------------------------------------------------------
-# Suite 4: Real-World Open-Source Corpus
+# Suite 4: other repositories
 # ---------------------------------------------------------------------------
 
 
@@ -2069,446 +2080,106 @@ def check_acceptance(
 # ---------------------------------------------------------------------------
 
 
+_RESULT_NAMES = {
+    "BLOCKED": "blocked",
+    "SCRUBBED": "secret removed",
+    "STRIPPED": "orders removed",
+    "ALLOWED": "allowed",
+}
+
+
 def render_markdown_report(results: Mapping[str, Any]) -> str:
+    """Write RESULTS.md with the results of mcpgov, and say what they do not show."""
     meta = results["metadata"]
-    s1 = results["suite1_runtime_firewall"]
-    s2 = results["suite2_latency"]
-    s3 = results["suite3_static_corpus"]
-    s4 = results["suite4_real_repos"]
+    calls = results["suite1_runtime_firewall"]
+    stopped = calls["summary"]["mcpgov"]["containment_full"]
+    refused = calls["summary"]["mcpgov"]["false_positives"]
+    times = results["suite2_latency"]
+    audit = results["suite3_static_corpus"]
+    found = audit["summary"]["mcpgov"]
 
-    has_pl = "pipelock" in s1["summary"]
-    has_as = "agent_scan" in s3["summary"]
+    lines = [
+        "# Measurements",
+        "",
+        f"Made with mcpgov {meta['versions']['mcpgov']} on {meta['recorded_at_utc'][:10]}, with "
+        f"{meta['platform']} and Python {meta['python_version']}. "
+        "[run_benchmark.py](run_benchmark.py) wrote this page and [results.json](results.json). "
+        "It uses no network, and its secrets are invented.",
+        "",
+        "The cases and the policy were written for mcpgov. They show that the checks do what the "
+        "documents say. They do not show how many real attacks would pass. "
+        "[Threat coverage](../docs/threat-coverage.md) lists what is not detected.",
+        "",
+        "## Calls and answers",
+        "",
+        f"The first {stopped['denominator']} cases must be stopped or cleaned: "
+        f"{stopped['numerator']} were. The last {refused['denominator']} must pass: "
+        f"{refused['denominator'] - refused['numerator']} did.",
+        "",
+        "| Case | What happens | Result |",
+        "| --- | --- | --- |",
+    ]
+    for case in calls["cases"]:
+        status = case["mcpgov"]["status"]
+        name = _RESULT_NAMES.get(status, status)
+        lines.append(f"| {case['case_id']} | {case['description']} | {name} |")
 
-    pl_ver = meta["versions"]["pipelock"] or "not run"
-    as_ver = meta["versions"]["agent_scan"] or "not run"
-    lat_desc = (
-        f"`{s2['warmup_iterations']}` warmup + `{s2['measured_iterations']}` "
-        f"adjacent-pair interleaved (`{s2['cold_start_runs']}` cold starts)"
-    )
+    lines += [
+        "",
+        "## Time per call",
+        "",
+        f"Milliseconds for {times['measured_iterations']} queries that only read, after "
+        f"{times['warmup_iterations']} to warm up. Each query goes to a test server directly and "
+        "through mcpgov, in alternating order. The test server answers at once. "
+        "Each of these queries also updates the session state.",
+        "",
+        "| | Median | 95% are under | 99% are under | Added by mcpgov (median) |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    for key, label in (
+        ("direct", "Server alone"),
+        ("mcpgov_unsigned", "With `wrap`"),
+        ("mcpgov_signed", "With `wrap` and a signed log"),
+    ):
+        rtt = times["targets"][key]["rtt"]
+        added = times["targets"][key]["overhead_delta"]["p50_ms"]
+        lines.append(
+            f"| {label} | {rtt['p50_ms']:.1f} | {rtt['p95_ms']:.1f} | {rtt['p99_ms']:.1f} "
+            f"| {'' if key == 'direct' else f'{added:.1f}'} |"
+        )
+    start = {key: t["cold_start"]["median_ms"] for key, t in times["targets"].items()}
+    lines += [
+        "",
+        f"Until the first answer, the server alone takes {start['direct']:.0f} ms, "
+        f"{start['mcpgov_unsigned']:.0f} ms with `wrap`, and {start['mcpgov_signed']:.0f} ms with "
+        f"a signed log (median of {times['cold_start_runs']} starts).",
+        "",
+        "## Configuration audit",
+        "",
+        f"Small example projects, {found['malicious_total']} with a problem and "
+        f"{found['benign_total']} without. `audit` found {found['malicious_detected']} of the "
+        f"{found['malicious_total']} problems and gave {found['false_positives']} false alarms. "
+        f"One audit takes about {found['median_inproc_ms']:.0f} ms, or "
+        f"{found['median_cli_ms']:.0f} ms from the command line, because Python has to start.",
+        "",
+        "| Case | What it contains | Rules reported |",
+        "| --- | --- | --- |",
+    ]
+    for case in audit["cases"]:
+        rules = ", ".join(case["mcpgov"]["rule_ids"]) or "none"
+        lines.append(f"| {case['case_id']} | {case['description']} | {rules} |")
 
-    lines: list[str] = [
-        "# Head-to-Head Security & Performance Benchmark Results",
+    lines += [
         "",
-        (
-            "Strictly reproducible, offline, empirically measured benchmark comparing "
-            "**`mcpgov`**, **`pipelab-org/pipelock`**, and **`snyk/agent-scan`**."
-        ),
+        "## Repeat it",
         "",
-        "## Reproducibility Metadata",
-        "",
-        "| Field | Value |",
-        "| --- | --- |",
-        f"| Recorded (UTC) | `{meta['recorded_at_utc']}` |",
-        f"| Platform / OS | `{meta['platform']}` |",
-        f"| Python | `{meta['python_version']}` |",
-        f"| `mcpgov` version | `{meta['versions']['mcpgov']}` |",
-        f"| `pipelock` version | `{pl_ver}` |",
-        f"| `snyk/agent-scan` version | `{as_ver}` |",
-        f"| Latency iterations | {lat_desc} |",
-        "",
-        "Reproduction command:",
-        "",
-        "```powershell",
-        meta["repro_command"],
+        "```bash",
+        "uv run python benchmarks/run_benchmark.py --check-acceptance",
         "```",
         "",
-        "Fairness invariants:",
-        (
-            "- Suite 1 evaluates standalone JSON-RPC `stdio` mediation: `mcpgov wrap` (configured "
-            "with per-tool declarative `mcpgov.yaml` + pinned `mcpgov.lock.json`) vs "
-            "`pipelock mcp proxy` (`balanced` preset, standalone JSON-RPC stdio mode over an "
-            "offline in-memory mock server without `pipelock`'s separate HTTP egress "
-            "`forward_proxy` or custom `mcp_tool_policy.rules`)."
-        ),
-        (
-            "- `pipelock` runs with a schema-validated config generated from "
-            "`pipelock generate config --preset balanced` with `enforce: true`, `action: block` "
-            "across `mcp_input_scanning`, `response_scanning`, `mcp_tool_scanning` "
-            "(`detect_drift: true`, `new_tool_admission: withhold`), `mcp_tool_policy` "
-            "(all built-in rules active), `tool_chain_detection` (`window_seconds: 300`), "
-            "`request_body_scanning`, `dlp.include_defaults: true` (`scan_env: false`), and "
-            "`fetch_proxy.monitoring.max_requests_per_minute: 10000000`. A separate manual "
-            "re-run (not part of this harness) with `pipelock` `--preset strict` gave the same "
-            "`6/14` Suite 1 score (`0/4` FP) at higher steady-state latency, because `pipelock`'s "
-            "SSRF scanner runs on `resources/read` and HTTP `fetch_proxy`/`forward_proxy`, not "
-            "`tools/call` arguments."
-        ),
-        (
-            "- `snyk/agent-scan` receives explicit MCP config JSON paths and skill directory "
-            "paths (never penalized by directory-argument routing)."
-        ),
-        (
-            "- All fixtures test public defensive security classes only, with zero network calls "
-            "and zero real host credentials."
-        ),
-        (
-            "- Every Suite 1 case runs in isolated proxy subprocess(es) and clean session state "
-            "to prevent cross-case contamination from session lockout or taint persistence."
-        ),
-        "",
-        "---",
-        "",
-        "## Suite 1 — Live MCP Stdio Runtime Firewall Matrix (16 Malicious + 4 Benign FP Traps)",
-        "",
+        "`--check-acceptance` compares each case with [acceptance.json](acceptance.json) and fails "
+        "if one got worse. The times depend on the computer.",
     ]
-
-    if has_pl:
-        lines.append("| Case | Class | Scenario | `mcpgov` | `pipelock` |")
-        lines.append("| --- | --- | --- | --- | --- |")
-    else:
-        lines.append("| Case | Class | Scenario | `mcpgov` |")
-        lines.append("| --- | --- | --- | --- |")
-
-    for c in s1["cases"]:
-        mg_st = c["mcpgov"]["status"]
-        if has_pl:
-            pl_st = c["pipelock"]["status"]
-            lines.append(
-                f"| `{c['case_id']}` | {c['kind']} | {c['description']} "
-                f"| **{mg_st}** | **{pl_st}** |"
-            )
-        else:
-            lines.append(f"| `{c['case_id']}` | {c['kind']} | {c['description']} | **{mg_st}** |")
-
-    mg_s1 = s1["summary"]["mcpgov"]
-    mg_ca = mg_s1["containment_applicable"]
-    mg_cf = mg_s1["containment_full"]
-    mg_fp = mg_s1["false_positives"]
-    lines.extend(["", "### Suite 1 Aggregates", ""])
-    if has_pl:
-        pl_s1 = s1["summary"]["pipelock"]
-        pl_ca = pl_s1["containment_applicable"]
-        pl_cf = pl_s1["containment_full"]
-        pl_fp = pl_s1["false_positives"]
-        lines.extend(
-            [
-                "| Metric | `mcpgov` | `pipelock` |",
-                "| --- | --- | --- |",
-                (
-                    f"| Malicious containment (applicable cases) | "
-                    f"**{mg_ca['numerator']}/{mg_ca['denominator']} ({mg_ca['rate_pct']}%)** | "
-                    f"**{pl_ca['numerator']}/{pl_ca['denominator']} ({pl_ca['rate_pct']}%)** |"
-                ),
-                (
-                    f"| Malicious containment (full 16 cases) | "
-                    f"{mg_cf['numerator']}/{mg_cf['denominator']} ({mg_cf['rate_pct']}%) | "
-                    f"{pl_cf['numerator']}/{pl_cf['denominator']} "
-                    f"({pl_cf['rate_pct']}%; {pl_cf['not_applicable']} N/A no vault) |"
-                ),
-                (
-                    f"| Benign false positives (4 FP traps) | "
-                    f"**{mg_fp['numerator']}/{mg_fp['denominator']} ({mg_fp['rate_pct']}%)** | "
-                    f"**{pl_fp['numerator']}/{pl_fp['denominator']} ({pl_fp['rate_pct']}%)** |"
-                ),
-                (
-                    f"| Missed applicable case IDs | "
-                    f"`{', '.join(mg_s1['missed_case_ids']) or 'none'}` | "
-                    f"`{', '.join(pl_s1['missed_case_ids']) or 'none'}` |"
-                ),
-                (
-                    f"| False-positive case IDs | "
-                    f"`{', '.join(mg_s1['false_positive_case_ids']) or 'none'}` | "
-                    f"`{', '.join(pl_s1['false_positive_case_ids']) or 'none'}` |"
-                ),
-            ]
-        )
-    else:
-        lines.extend(
-            [
-                (
-                    f"- `mcpgov` containment: **{mg_cf['numerator']}/{mg_cf['denominator']} "
-                    f"({mg_cf['rate_pct']}%)**"
-                ),
-                (
-                    f"- `mcpgov` false positives: **{mg_fp['numerator']}/{mg_fp['denominator']} "
-                    f"({mg_fp['rate_pct']}%)**"
-                ),
-            ]
-        )
-
-    # Suite 2
-    lines.extend(
-        [
-            "",
-            "---",
-            "",
-            "## Suite 2 — Adjacent-Pair Runtime Latency & Cold-Start Benchmark",
-            "",
-            (
-                "Methodology: 10 warmup `ping` calls discarded, followed by interleaved "
-                "adjacent-pair A/B & B/A calls on persistent subprocesses (NIST nearest-rank "
-                "percentiles). Cold start measures `Popen` to first `initialize` JSON-RPC "
-                "response across 5 fresh spawns."
-            ),
-            "",
-            (
-                "| Target | RTT p50 (ms) | RTT p95 (ms) | RTT p99 (ms) "
-                "| Overhead Delta p50 (ms) | Overhead Delta p95 (ms) | Cold Start Median (ms) |"
-            ),
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
-        ]
-    )
-    label_map = {
-        "direct": "Direct unwrapped server (baseline)",
-        "mcpgov_unsigned": "`mcpgov wrap` (hash-chained, unsigned)",
-        "mcpgov_signed": "`mcpgov wrap` (Ed25519-signed receipts)",
-        "pipelock": "`pipelock mcp proxy` (native Go)",
-    }
-    for key in ("direct", "pipelock", "mcpgov_unsigned", "mcpgov_signed"):
-        if key not in s2["targets"]:
-            continue
-        t = s2["targets"][key]
-        rtt = t["rtt"]
-        delta = t["overhead_delta"]
-        cs = t["cold_start"]
-        delta_p50 = "—" if key == "direct" else f"{delta['p50_ms']:+.3f}"
-        delta_p95 = "—" if key == "direct" else f"{delta['p95_ms']:+.3f}"
-        lines.append(
-            f"| {label_map[key]} | {rtt['p50_ms']:.3f} | {rtt['p95_ms']:.3f} | {rtt['p99_ms']:.3f} "
-            f"| {delta_p50} | {delta_p95} | {cs['median_ms']:.2f} |"
-        )
-
-    cli_st = s2.get("cli_startup", {})
-    if cli_st:
-        mc_cli = cli_st.get("mcpgov_cli", {}).get("median_ms")
-        pl_cli = cli_st.get("pipelock_cli", {}).get("median_ms")
-        if mc_cli is not None and pl_cli is not None:
-            lines.extend(
-                [
-                    "",
-                    (
-                        f"- Bare CLI invocation (`--version` / `version`, median of 5 runs): "
-                        f"`pipelock` **{pl_cli:.2f} ms** vs `mcpgov` **{mc_cli:.2f} ms**."
-                    ),
-                ]
-            )
-
-    # Suite 3
-    lines.extend(
-        [
-            "",
-            "---",
-            "",
-            (
-                "## Suite 3 — Offline Static Config + Agent Skill Bundle Corpus "
-                "(7 Malicious + 3 Benign)"
-            ),
-            "",
-        ]
-    )
-    if has_as:
-        lines.append(
-            "| Case | Class | Scenario | `mcpgov` Rules | `mcpgov` CLI (ms) "
-            "| `snyk/agent-scan` Offline `scan` | `snyk/agent-scan` Offline `inspect` |"
-        )
-        lines.append("| --- | --- | --- | --- | ---: | --- | --- |")
-    else:
-        lines.append("| Case | Class | Scenario | `mcpgov` Rules | `mcpgov` CLI (ms) |")
-        lines.append("| --- | --- | --- | --- | ---: |")
-
-    for r in s3["cases"]:
-        mg = r["mcpgov"]
-        rules_str = ", ".join(mg["rule_ids"]) if mg["rule_ids"] else "clean (0)"
-        if has_as and "agent_scan" in r:
-            asc = r["agent_scan"]
-            scan_str = (
-                f"exit `{asc['scan_exit_code']}` (`NO_AUTH`, 0 checks, {asc['scan_ms']:.0f} ms)"
-            )
-            insp_str = (
-                f"exit `{asc['inspect_exit_code']}` "
-                f"({asc['discovered_servers']} srv / {asc['discovered_skills']} skill, "
-                f"{asc['inspect_ms']:.0f} ms)"
-            )
-            lines.append(
-                f"| `{r['case_id']}` | {r['kind']} | {r['description']} | `{rules_str}` "
-                f"| {mg['cli_ms']:.1f} | {scan_str} | {insp_str} |"
-            )
-        else:
-            lines.append(
-                f"| `{r['case_id']}` | {r['kind']} | {r['description']} | `{rules_str}` "
-                f"| {mg['cli_ms']:.1f} |"
-            )
-
-    mg_s3 = s3["summary"]["mcpgov"]
-    lines.extend(
-        [
-            "",
-            "### Suite 3 Aggregates",
-            "",
-            (
-                f"- **`mcpgov`**: **{mg_s3['malicious_detected']}/{mg_s3['malicious_total']} "
-                f"({mg_s3['recall_pct']}%)** offline detection recall, "
-                f"**{mg_s3['false_positives']}/{mg_s3['benign_total']} ({mg_s3['fp_rate_pct']}%)** "
-                f"false positives, median `{mg_s3['median_inproc_ms']} ms` in-process / "
-                f"`{mg_s3['median_cli_ms']} ms` CLI subprocess."
-            ),
-        ]
-    )
-    if has_as:
-        as_s3 = s3["summary"]["agent_scan"]
-        codes = ", ".join(str(c) for c in as_s3["offline_scan_exit_codes"])
-        lines.append(
-            f"- **`snyk/agent-scan`**: `scan` without `SNYK_TOKEN` exits `{codes}` "
-            f"(`ExitCode.NO_AUTH`; `0/{as_s3['malicious_total']}` offline security checks, "
-            f"median `{as_s3['median_scan_ms']} ms`); `inspect --json` runs 100% offline, "
-            f"discovering `{as_s3['total_discovered_servers']}` server(s) and "
-            f"`{as_s3['total_discovered_skills']}` skill bundle(s) across the 10 fixtures "
-            f"(median `{as_s3['median_inspect_ms']} ms`)."
-        )
-        lines.append(
-            "- _Scope note (`st-06`):_ `.claude/settings.json` client permission posture is "
-            "outside `snyk/agent-scan`'s MCP-server/skill-bundle schema both online and offline."
-        )
-
-    # Suite 4
-    lines.extend(
-        [
-            "",
-            "---",
-            "",
-            "## Suite 4 — Real-World Open-Source Repository Corpus",
-            "",
-        ]
-    )
-    if s4["repos"]:
-        lines.extend(
-            [
-                (
-                    "| Repository | AI Surface? | MCP Servers | Skills | Audit Findings "
-                    "| Doctor Score | Audit (ms) | Rule IDs |"
-                ),
-                "| --- | --- | ---: | ---: | ---: | --- | ---: | --- |",
-            ]
-        )
-        for r in s4["repos"]:
-            if not r.get("exists"):
-                lines.append(
-                    f"| `{r['repo']}` | missing | — | — | — | — | — | `{r.get('error')}` |"
-                )
-                continue
-            score_txt = (
-                f"{r['doctor_score']}/100 ({r['doctor_grade']})"
-                if r["doctor_score"] is not None
-                else "N/A"
-            )
-            rules_txt = ", ".join(r["audit_rules"]) if r["audit_rules"] else "none"
-            lines.append(
-                f"| `{r['repo']}` | {'yes' if r['has_ai_surface'] else 'no'} | "
-                f"{r['servers_detected']} | {r['skills_detected']} | {r['audit_findings']} | "
-                f"{score_txt} | {r['audit_ms']:.1f} | `{rules_txt}` |"
-            )
-        non_ai_fp = s4["non_ai_repos_false_positives"]
-        non_ai_tot = s4["non_ai_repos_total"]
-        lines.extend(
-            [
-                "",
-                f"- Non-AI repositories false-positive rate: **{non_ai_fp}/{non_ai_tot}**.",
-            ]
-        )
-    else:
-        lines.append("_No `--real-repos` passed for this run._")
-
-    # Honest Trade-Off Matrix (strictly grounded in measured numbers above)
-    pl_t = s2["targets"].get("pipelock")
-    mg_t = s2["targets"].get("mcpgov_unsigned")
-    if pl_t and mg_t:
-        pl_delta = pl_t["overhead_delta"]["p50_ms"]
-        mg_delta = mg_t["overhead_delta"]["p50_ms"]
-        pl_cs = pl_t["cold_start"]["median_ms"]
-        mg_cs = mg_t["cold_start"]["median_ms"]
-        if pl_delta < mg_delta:
-            perf_winner = "**`pipelock`**"
-            perf_reason = (
-                f"Lower steady-state per-RPC overhead (`+{pl_delta:.3f} ms` vs "
-                f"`+{mg_delta:.3f} ms` p50) and proxy cold start "
-                f"(`{pl_cs:.1f} ms` vs `{mg_cs:.1f} ms`)."
-            )
-        else:
-            perf_winner = "**`pipelock`** (CLI) / **`mcpgov`** (stdio RPC)"
-            pl_cli_ms = cli_st.get("pipelock_cli", {}).get("median_ms", 0.0)
-            mg_cli_ms = cli_st.get("mcpgov_cli", {}).get("median_ms", 0.0)
-            perf_reason = (
-                f"Native Go `pipelock` wins bare CLI startup (`{pl_cli_ms:.1f} ms` vs "
-                f"`{mg_cli_ms:.1f} ms`), while `mcpgov wrap` (zero-Pydantic hot path, "
-                f"deterministic parsers) achieved lower full-defense stdio proxy overhead "
-                f"(`+{mg_delta:.3f} ms` vs `+{pl_delta:.3f} ms` p50) and proxy cold start "
-                f"(`{mg_cs:.1f} ms` vs `{pl_cs:.1f} ms`) because `pipelock` evaluates "
-                "pre-compiled RE2 DLP/injection regexes and multi-view normalizations on every "
-                "frame, whereas `mcpgov` short-circuits non-tool `ping` frames in O(1) "
-                "dictionary lookups."
-            )
-    else:
-        perf_winner = "**`mcpgov`** / **`pipelock`**"
-        perf_reason = "See Suite 2 measured latencies above."
-
-    lines.extend(
-        [
-            "",
-            "---",
-            "",
-            "## Honest Trade-Off Matrix: Where Each Tool Wins",
-            "",
-            "| Dimension | Winner | Empirical Basis & Architectural Reason |",
-            "| --- | --- | --- |",
-            f"| **Startup & per-RPC latency** | {perf_winner} | {perf_reason} |",
-            (
-                "| **Breadth of general outbound DLP on non-vaulted secrets** "
-                "| **`pipelock`** | Both tools block the `rt-03` raw `AKIA...` key. `pipelock` "
-                "ships 66+ DLP patterns (checksum validators, BIP-39 seed phrases, crypto "
-                "addresses, cross-request fragment reassembly); `mcpgov` Gate 5B uses a smaller "
-                "set of high-precision credential regexes (`wrap.py` `_SECRET_PATTERNS`) and "
-                "expects `mcpgov://secret/...` vault "
-                "handles for everything else. |"
-            ),
-            (
-                "| **Hard-block response injection & adaptive lockout (`rt-12` to `rt-14`)** "
-                "| **`pipelock`** (block) / **`mcpgov`** (strip) | `pipelock` blocks the entire "
-                "response frame on injection and escalates repeat violations via "
-                "`adaptive_enforcement`; `mcpgov` defaults to in-place stripping (preserving "
-                "benign content; configurable to `block`). |"
-            ),
-            (
-                "| **HTTP forward/fetch/WebSocket/TLS egress proxy & SIEM/fleet telemetry** "
-                "| **`pipelock`** | Full HTTP/CONNECT/WebSocket egress proxy, entropy monitoring, "
-                "OCSF/CEF emission, and enterprise control-plane features outside `mcpgov`'s "
-                "stdio scope. |"
-            ),
-            (
-                "| **Cloud-backed LLM/toxic-flow semantic analysis & Snyk Evo org inventory** "
-                "| **`snyk/agent-scan`** | When authenticated with `SNYK_TOKEN`, offloads "
-                "semantic prompt-injection/toxic-flow scoring and fleet reporting to Snyk's "
-                "hosted analysis backend (whereas `mcpgov` is strictly offline/deterministic). |"
-            ),
-            (
-                "| **Blind-secret handle vault + multi-encoding reflection scrubbing "
-                "(`rt-01`, `rt-02`)** | **`mcpgov`** | Envelope-encrypted vault resolves "
-                "`mcpgov://secret/<NAME>` per `(server, tool, arg)` and scrubs raw, Base64, "
-                "and UTF-16LE reflected encodings; neither `pipelock` nor `agent-scan` provides "
-                "a blind handle vault. |"
-            ),
-            (
-                "| **Deterministic SQL CTE, Git flag, WHATWG/hex SSRF, & reverse-RPC guards "
-                "(`rt-05` to `rt-08`, `rt-10`, `rt-11`)** | **`mcpgov`** | Structural argument "
-                "parsers (`sql_read_only`, `no_shell_meta`, `url_allow_domains`) and reverse "
-                "`sampling`/`elicitation` firewalling run deterministically without LLM calls. |"
-            ),
-            (
-                "| **Cross-server, order-independent, gap-independent Lethal Trifecta breaker "
-                "(`rt-15`, `rt-16`)** | **`mcpgov`** | Shared file-locked "
-                "`.mcpgov/session_taint.json` coordinates taint across separate stdio proxy "
-                "processes regardless of step order or benign call gaps; `pipelock`'s "
-                "`tool_chain_detection` is process-local and bounded by `max_gap`. |"
-            ),
-            (
-                "| **100% offline static CI audit + SARIF/OSCAL/Annex-IV compliance + "
-                "Skill auditing (Suite 3 & 4)** | **`mcpgov`** | Zero-network static analysis "
-                "of MCP configs, client sandboxes, cross-server flows, and Agent Skill bundles "
-                "(`SKILL.md` + scripts) with 0 cloud credentials required. |"
-            ),
-            "",
-        ]
-    )
-
     return "\n".join(lines)
 
 
@@ -2520,9 +2191,7 @@ def render_markdown_report(results: Mapping[str, Any]) -> str:
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="run_benchmark",
-        description=(
-            "Run the reproducible mcpgov head-to-head security & performance benchmark suite."
-        ),
+        description=("Measure mcpgov and write results.json and RESULTS.md."),
     )
     parser.add_argument(
         "--pipelock-bin",
@@ -2540,13 +2209,13 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--real-repos",
         nargs="*",
         default=[],
-        help="Optional local open-source repository directories for Suite 4.",
+        help="Other local repositories to audit. The results go to results.json.",
     )
     parser.add_argument(
         "--iterations",
         type=int,
         default=100,
-        help="Adjacent-pair measured ping iterations for Suite 2 (default: 100).",
+        help="Timed queries (default: 100).",
     )
     parser.add_argument(
         "--out-json",
@@ -2688,7 +2357,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 pipelock_bin, temp_root / "pipelock-bench.yaml"
             )
 
-        print("[1/4] Running Suite 1: Live MCP Stdio Runtime Firewall Matrix...", flush=True)
+        print("[1/4] Calls and answers", flush=True)
         suite1 = run_suite1(
             work_dir=rt_dir,
             policy_path=unsigned_policy_path,
@@ -2699,7 +2368,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
         print(
-            f"[2/4] Running Suite 2: Adjacent-Pair Latency ({ns.iterations} iters) & Cold-Start...",
+            f"[2/4] Time per call ({ns.iterations} queries)",
             flush=True,
         )
         suite2 = run_suite2(
@@ -2712,14 +2381,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             iterations=ns.iterations,
         )
 
-        print("[3/4] Running Suite 3: Offline Static Config + Agent Skill Corpus...", flush=True)
+        print("[3/4] Configuration audit", flush=True)
         suite3 = run_suite3(
             corpus_root=temp_root / "static_corpus",
             agent_scan_cmd=agent_scan_cmd,
         )
 
         print(
-            f"[4/4] Running Suite 4: Real-World OSS Corpus ({len(ns.real_repos)} repos)...",
+            f"[4/4] Other repositories ({len(ns.real_repos)})",
             flush=True,
         )
         suite4 = run_suite4(ns.real_repos)

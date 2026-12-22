@@ -144,10 +144,10 @@ class ObligationType(StrEnum):
 
 
 class AssessmentStatus(StrEnum):
-    """OSCAL-aligned control assessment outcome."""
+    """What the checks can say about a control. None of these words means that it is met."""
 
-    SATISFIED = "satisfied"
-    NOT_SATISFIED = "not_satisfied"
+    OPEN = "open"
+    NO_FINDINGS = "no_findings"
     NEEDS_REVIEW = "needs_review"
     NOT_APPLICABLE = "not_applicable"
 

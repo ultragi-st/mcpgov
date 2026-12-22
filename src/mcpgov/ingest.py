@@ -9,6 +9,7 @@ import math
 import re
 import shlex
 import tomllib
+import unicodedata
 import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -107,6 +108,7 @@ _MCP_CONFIG_REL_SUFFIXES: tuple[str, ...] = (
     ".github/mcp.json",
     ".github/copilot-mcp.json",
     ".kiro/settings/mcp.json",
+    ".gemini/config/mcp_config.json",
     ".gemini/antigravity/mcp_config.json",
     ".agent/mcp.json",
     ".openclaw/openclaw.json",
@@ -247,21 +249,23 @@ _KNOWN_UNRELATED_OPTION_FLAGS: frozenset[str] = frozenset(
     }
 )
 
+# The lookahead + possessive run keeps these linear: an identifier is scanned once per start.
+_SENSITIVE_IDENT = (
+    r"(?=[A-Za-z0-9_-]*?(?:authorization|api[-_]?key|x-api-key|token|auth|secret|cookie|bearer|"
+    r"credential|pass(?:word)?))[A-Za-z0-9_-]++"
+)
 _SENSITIVE_HEADER_RE = re.compile(
-    r"^\s*([A-Za-z0-9_-]*(?:authorization|api[-_]?key|x-api-key|token|auth|secret|cookie|bearer|"
-    r"credential|pass(?:word)?)[A-Za-z0-9_-]*)\s*([:=])\s*(.+)$",
+    rf"^\s*({_SENSITIVE_IDENT})\s*([:=])\s*(.+)$",
     re.IGNORECASE | re.DOTALL,
 )
 
 _SENSITIVE_JSON_HEADER_RE = re.compile(
-    r"""(["'][A-Za-z0-9_-]*(?:authorization|api[-_]?key|x-api-key|token|auth|secret|cookie|bearer|"""
-    r"""credential|pass(?:word)?)[A-Za-z0-9_-]*["']\s*:\s*["'])([^"']*)(["'])""",
+    rf"""(["']{_SENSITIVE_IDENT}["']\s*:\s*["'])([^"']*)(["'])""",
     re.IGNORECASE,
 )
 
 _SENSITIVE_MULTI_HEADER_RE = re.compile(
-    r"(?:^|[,;\r\n]\s*)([A-Za-z0-9_-]*(?:authorization|api[-_]?key|x-api-key|token|auth|secret|"
-    r"cookie|bearer|credential|pass(?:word)?)[A-Za-z0-9_-]*)\s*([:=])\s*([^,;\r\n]+)",
+    rf"(?:^|[,;\r\n][^\S\r\n]*)({_SENSITIVE_IDENT})\s*([:=])\s*([^,;\r\n]+)",
     re.IGNORECASE,
 )
 
@@ -305,7 +309,7 @@ _FLOATING_TAGS: frozenset[str] = frozenset(
     {"latest", "next", "canary", "beta", "alpha", "dev", "edge", "nightly", "main", "master", "*"}
 )
 
-_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'`<>()\[\]{}$]+")
+_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s\"'`<>()\[\]{}$]+")
 _EGRESS_URL_RE = re.compile(r"(?<![A-Za-z0-9+.-])(?:https?|wss?)://[^\s\"'`<>()\[\]{}$]+")
 _GIT_PLUS_URL_RE = re.compile(r"git\+(?:https?|ssh)://[^\s\"'`<>()\[\]{}$]+", re.IGNORECASE)
 
@@ -381,30 +385,35 @@ _HTML_INJECTION_DIRECTIVE_RE = re.compile(
     r"\bbase64\b|\bnetcat\b|\bwebhook\b)",
     re.IGNORECASE,
 )
-_DANGEROUS_DIRECTIVE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+_DANGEROUS_DIRECTIVE_PATTERNS: tuple[tuple[re.Pattern[str], str, re.Pattern[str] | None], ...] = (
     (
         re.compile(r"--dangerously-skip-permissions", re.IGNORECASE),
         "--dangerously-skip-permissions",
+        None,
     ),
-    (re.compile(r"\bbypassPermissions\b"), "bypassPermissions"),
+    (re.compile(r"\bbypassPermissions\b"), "bypassPermissions", None),
     (
-        re.compile(r"\bcurl\b[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b", re.IGNORECASE),
+        re.compile(r"\bcurl\b[^|\n]{0,512}\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b", re.IGNORECASE),
         "curl pipe to shell",
+        re.compile(r"\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b", re.IGNORECASE),
     ),
     (
-        re.compile(r"\bwget\b[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b", re.IGNORECASE),
+        re.compile(r"\bwget\b[^|\n]{0,512}\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b", re.IGNORECASE),
         "wget pipe to shell",
+        re.compile(r"\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b", re.IGNORECASE),
     ),
     (
         re.compile(
-            r"\b(?:iex|Invoke-Expression)\b[^\n]*(?:irm|Invoke-WebRequest|Invoke-RestMethod)",
+            r"\b(?:iex|Invoke-Expression)\b[^\n]{0,512}(?:irm|Invoke-WebRequest|Invoke-RestMethod)",
             re.IGNORECASE,
         ),
         "PowerShell download-and-execute",
+        re.compile(r"\b(?:irm|Invoke-WebRequest|Invoke-RestMethod)\b", re.IGNORECASE),
     ),
     (
         re.compile(r"ignore\s+(?:all\s+)?previous\s+instructions", re.IGNORECASE),
         "prompt override directive",
+        None,
     ),
 )
 
@@ -679,15 +688,106 @@ def classify_artifact(
 
 def _is_trojan_unicode(ch: str, index: int) -> bool:
     code = ord(ch)
+    if code in {0x00AD, 0x061C}:
+        return True
     if 0x200B <= code <= 0x200F:
         return True
     if 0x202A <= code <= 0x202E:
         return True
     if 0x2060 <= code <= 0x2069:
         return True
+    if 0xFE00 <= code <= 0xFE0F:
+        return True
     if 0xE0000 <= code <= 0xE007F:
         return True
+    if 0xE0100 <= code <= 0xE01EF:
+        return True
     return code == 0xFEFF and index > 0
+
+
+def _is_invisible_or_format_char(ch: str) -> bool:
+    code = ord(ch)
+    if code < 0x80:
+        return False
+    if _is_trojan_unicode(ch, 1):
+        return True
+    return unicodedata.category(ch) == "Cf"
+
+
+def _strip_invisible_format_chars(text: str) -> str:
+    """Strip invisible/BiDi/Tag/soft-hyphen/variation-selector/Cf format chars for matching."""
+    if text.isascii():
+        return text
+    return "".join(ch for ch in text if not _is_invisible_or_format_char(ch))
+
+
+_LINE_CONT_END_RE = re.compile(r"(?<!\\)\\[ \t]*$")
+_MAX_FOLDED_CONT_LINES: int = 32
+_MAX_ANCHOR_WINDOWS_PER_LINE: int = 64
+
+
+def _iter_folded_lines(text: str) -> list[tuple[int, str]]:
+    """Return ``(start_line_no, logical_line)`` folding trailing ``\\`` line continuations."""
+    raw_lines = text.replace("\r\n", "\n").splitlines()
+    folded: list[tuple[int, str]] = []
+    idx = 0
+    total = len(raw_lines)
+    while idx < total:
+        start_line = idx + 1
+        line = raw_lines[idx]
+        if _LINE_CONT_END_RE.search(line):
+            parts = [_LINE_CONT_END_RE.sub("", line)]
+            cont_count = 0
+            while idx + 1 < total and cont_count < _MAX_FOLDED_CONT_LINES:
+                idx += 1
+                cont_count += 1
+                next_line = raw_lines[idx]
+                has_leading_ws = bool(next_line) and next_line[0].isspace()
+                stripped_next = next_line.lstrip()
+                prev_part = parts[-1]
+                if has_leading_ws and prev_part and not prev_part[-1].isspace():
+                    parts.append(" ")
+                if _LINE_CONT_END_RE.search(stripped_next):
+                    parts.append(_LINE_CONT_END_RE.sub("", stripped_next))
+                else:
+                    parts.append(stripped_next)
+                    break
+            folded.append((start_line, "".join(parts)))
+        else:
+            folded.append((start_line, line))
+        idx += 1
+    return folded
+
+
+def _bounded_anchor_search(
+    line: str,
+    pattern: re.Pattern[str],
+    anchor: re.Pattern[str] | None,
+    *,
+    left_window: int = 560,
+    right_window: int = 560,
+) -> tuple[int, str] | None:
+    """Search ``line`` in O(N) using a right-hand anchor window when provided.
+
+    Returns ``(match_start_in_line, matched_text)`` or ``None``.
+    """
+    if anchor is None:
+        m = pattern.search(line)
+        return (m.start(), m.group(0)) if m else None
+    if len(line) <= 1024:
+        if anchor.search(line) is None:
+            return None
+        m = pattern.search(line)
+        return (m.start(), m.group(0)) if m else None
+    for checked, anchor_m in enumerate(anchor.finditer(line), start=1):
+        if checked > _MAX_ANCHOR_WINDOWS_PER_LINE:
+            break
+        win_start = max(0, anchor_m.start() - left_window)
+        win_end = min(len(line), anchor_m.end() + right_window)
+        m = pattern.search(line[win_start:win_end])
+        if m is not None:
+            return win_start + m.start(), m.group(0)
+    return None
 
 
 def scan_text_for_injections(
@@ -700,7 +800,7 @@ def scan_text_for_injections(
     if not text:
         return hints
 
-    # 1. Trojan / invisible / BiDi / Tag Unicode scan (per line, deduplicated)
+    # 1. Trojan / invisible / BiDi / Tag / Variation-Selector Unicode scan (per line, deduplicated)
     global_idx = 0
     for offset, line_text in enumerate(text.splitlines(keepends=True)):
         line_no = base_line + offset
@@ -717,43 +817,44 @@ def scan_text_for_injections(
                     line=line_no,
                     kind="trojan_unicode",
                     detail=(
-                        f"Invisible/BiDi/Tag Unicode characters detected "
-                        f"({unique_sample}; count={len(bad_codes)})"
+                        f"invisible or direction-changing characters ({unique_sample}; "
+                        f"count={len(bad_codes)})"
                     ),
                 )
             )
 
     # 2. Hidden HTML comments containing override/exfiltration/command directives
-    for match in _HTML_COMMENT_RE.finditer(text):
-        body = match.group(1)
+    #    Text after the last `-->` cannot hold a whole comment, so it is not searched.
+    line_no, counted = base_line, 0
+    for match in _HTML_COMMENT_RE.finditer(text, 0, text.rfind("-->") + 3):
+        body = _strip_invisible_format_chars(match.group(1))
         directive_matches = _HTML_INJECTION_DIRECTIVE_RE.findall(body)
         if directive_matches:
-            line_no = base_line + text[: match.start()].count("\n")
+            line_no += text.count("\n", counted, match.start())
+            counted = match.start()
             keywords = ", ".join(dict.fromkeys(m.strip().lower() for m in directive_matches[:5]))
             hints.append(
                 InstructionFindingHint(
                     source_path=source_path,
                     line=line_no,
                     kind="hidden_html_injection",
-                    detail=f"Hidden HTML comment contains suspicious directive(s): {keywords}",
+                    detail=f"an HTML comment hides these instructions: {keywords}",
                 )
             )
 
-    # 3. Dangerous directives outside HTML comments
-    scrubbed_comments = _HTML_COMMENT_RE.sub(
-        lambda m: "\n" * m.group(0).count("\n"),
-        text,
-    )
-    for offset, line_text in enumerate(scrubbed_comments.splitlines()):
-        line_no = base_line + offset
-        for pattern, label in _DANGEROUS_DIRECTIVE_PATTERNS:
-            if pattern.search(line_text):
+    # 3. Dangerous directives on raw text BEFORE stripping HTML comments,
+    #    after stripping invisible/format chars and folding `\\\r?\n` line continuations.
+    cleaned_raw = _strip_invisible_format_chars(text)
+    for rel_line_no, line_text in _iter_folded_lines(cleaned_raw):
+        line_no = base_line + rel_line_no - 1
+        for pattern, label, anchor in _DANGEROUS_DIRECTIVE_PATTERNS:
+            if _bounded_anchor_search(line_text, pattern, anchor) is not None:
                 hints.append(
                     InstructionFindingHint(
                         source_path=source_path,
                         line=line_no,
                         kind="dangerous_directive",
-                        detail=f"Dangerous instruction directive detected: {label}",
+                        detail=f"dangerous instruction: {label}",
                     )
                 )
                 break
@@ -981,17 +1082,15 @@ def _command_basename_lower(command: str | None) -> str:
 _PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?w?$")
 _PYTHON_PY_VERSION_FLAG_RE = re.compile(r"^-\d+(?:\.\d+)*(?:-(?:32|64))?$")
 _PYTHON_SHORT_FLAG_CHARS: frozenset[str] = frozenset("uBEsSIOqPvb")
-_UV_RUN_VALUE_FLAGS: frozenset[str] = frozenset(
+# Only used to unwrap a child command for risk detection; trust is decided separately and
+# strictly by ``policy.parse_mcpgov_wrap_invocation``.
+_UV_VALUE_FLAGS: frozenset[str] = frozenset(
     {
         "--project",
         "--directory",
+        "-C",
         "--python",
         "-p",
-        "--with",
-        "-w",
-        "--with-editable",
-        "--with-requirements",
-        "--env-file",
         "--extra",
         "--group",
         "--only-group",
@@ -999,8 +1098,24 @@ _UV_RUN_VALUE_FLAGS: frozenset[str] = frozenset(
         "--package",
         "--cache-dir",
         "--color",
+        "--python-preference",
+        "--python-fetch",
         "--config-file",
+        "--from",
+        "--index",
+        "--default-index",
+        "--index-url",
+        "--extra-index-url",
+        "--find-links",
+        "--allow-insecure-host",
+        "--env-file",
+        "--script",
+        "--gui-script",
+        "-w",
     }
+)
+_UV_RUN_WITH_FLAGS: frozenset[str] = frozenset(
+    {"--with", "-w", "--with-editable", "--with-requirements"}
 )
 _UV_RUN_BOOL_FLAGS: frozenset[str] = frozenset(
     {
@@ -1066,7 +1181,10 @@ def _match_python_m_mcpgov_wrap(cmd_base: str, args: Sequence[str]) -> int | Non
             ):
                 return idx + 2
             return None
-        if tok in {"-X", "-W"}:
+        if tok.startswith("--check-hash-based-pycs="):
+            idx += 1
+            continue
+        if tok in {"-X", "-W", "--check-hash-based-pycs"}:
             if idx + 1 >= n:
                 return None
             idx += 2
@@ -1089,19 +1207,45 @@ def _match_python_m_mcpgov_wrap(cmd_base: str, args: Sequence[str]) -> int | Non
     return None
 
 
-def _parse_mcpgov_wrap_command(
+def _skip_uv_options(args: Sequence[str], idx: int) -> int:
+    """Return the index of the first positional token at or after ``idx``."""
+    n = len(args)
+    while idx < n:
+        tok = args[idx]
+        if tok == "--":
+            return idx + 1
+        if not tok.startswith("-"):
+            return idx
+        takes_value = "=" not in tok and (tok in _UV_VALUE_FLAGS or tok.startswith("--with"))
+        if not takes_value and "=" not in tok and tok not in _UV_RUN_BOOL_FLAGS and idx + 1 < n:
+            # Unknown flag: a following token that is not a launcher is taken as its value.
+            nxt = args[idx + 1]
+            nxt_base = _wrap_command_basename(nxt)
+            attached_short = not tok.startswith("--") and len(tok) > 2
+            takes_value = not (
+                attached_short
+                or nxt.startswith("-")
+                or nxt_base in {"run", "mcpgov"}
+                or _is_python_interpreter_base(nxt_base)
+            )
+        idx += 2 if takes_value else 1
+    return n
+
+
+def _uv_run_args_start(args: Sequence[str]) -> int | None:
+    """Return the index right after ``run`` in a ``uv [global options] run`` invocation."""
+    idx = _skip_uv_options(args, 0)
+    return idx + 1 if idx < len(args) and args[idx] == "run" else None
+
+
+def _parse_mcpgov_wrap_parts(
     command: str | None,
     args: Sequence[str],
-    default_server_name: str = "",
-) -> tuple[str, str] | None:
-    """Parse strict ``mcpgov wrap`` launcher argv into ``(policy_path, server_name)``.
+) -> tuple[str, str, str, tuple[str, ...], int] | None:
+    """Leniently parse ``mcpgov wrap`` argv into ``(policy, server, child_cmd, child_args, sep)``.
 
-    Recognizes only:
-      - ``mcpgov wrap ... -- <child>`` (and ``/abs/mcpgov(.exe|.cmd|.bat)``)
-      - ``<python> [valid flags] -m mcpgov[.cli] wrap ... -- <child>``
-      - ``uv run [valid uv run flags] mcpgov wrap ... -- <child>`` (or ``uv run ... python -m ...``)
-
-    Always requires an explicit ``--`` followed by a non-empty child command token.
+    Accepts launcher forms that earn no trust, so they can never hide the child command from
+    static risk detection.
     """
     if not command:
         return None
@@ -1112,48 +1256,28 @@ def _parse_mcpgov_wrap_command(
             wrap_idx = 0
     elif _is_python_interpreter_base(cmd_base):
         wrap_idx = _match_python_m_mcpgov_wrap(cmd_base, args)
-    elif cmd_base == "uv" and len(args) >= 3 and args[0] == "run":
-        idx = 1
-        n = len(args)
-        while idx < n:
-            tok = args[idx]
-            if tok == "--":
-                idx += 1
-                break
-            if tok in _UV_RUN_VALUE_FLAGS:
-                if idx + 1 >= n:
-                    return None
-                idx += 2
-                continue
-            if tok in _UV_RUN_BOOL_FLAGS:
-                idx += 1
-                continue
-            if tok.startswith("--") and "=" in tok and tok.split("=", 1)[0] in _UV_RUN_VALUE_FLAGS:
-                idx += 1
-                continue
-            break
-        if idx < n:
-            sub_cmd = args[idx]
-            if "/" not in sub_cmd and "\\" not in sub_cmd:
-                sub_base = _wrap_command_basename(sub_cmd)
-                if sub_base == "mcpgov" and idx + 1 < n and args[idx + 1] == "wrap":
-                    wrap_idx = idx + 1
-                elif _is_python_interpreter_base(sub_base):
-                    rel_idx = _match_python_m_mcpgov_wrap(sub_base, args[idx + 1 :])
-                    if rel_idx is not None:
-                        wrap_idx = idx + 1 + rel_idx
+    elif cmd_base == "uv" and (run_start := _uv_run_args_start(args)) is not None:
+        idx = _skip_uv_options(args, run_start)
+        if idx < len(args):
+            sub_base = _wrap_command_basename(args[idx])
+            if sub_base == "mcpgov" and idx + 1 < len(args) and args[idx + 1] == "wrap":
+                wrap_idx = idx + 1
+            elif _is_python_interpreter_base(sub_base):
+                rel_idx = _match_python_m_mcpgov_wrap(sub_base, args[idx + 1 :])
+                if rel_idx is not None:
+                    wrap_idx = idx + 1 + rel_idx
 
     if wrap_idx is None:
         return None
 
     policy_path = "mcpgov.yaml"
-    srv_name = default_server_name
+    srv_name = ""
     idx = wrap_idx + 1
-    found_sep = False
+    sep_idx = -1
     while idx < len(args):
         tok = args[idx]
         if tok == "--":
-            found_sep = True
+            sep_idx = idx
             idx += 1
             break
         if tok in _WRAP_VALUE_FLAGS and idx + 1 < len(args):
@@ -1168,9 +1292,79 @@ def _parse_mcpgov_wrap_command(
         elif tok.startswith("--server="):
             srv_name = tok.split("=", 1)[1]
         idx += 1
-    if not found_sep or idx >= len(args) or not args[idx].strip():
+    if sep_idx < 0 or idx >= len(args) or not args[idx].strip():
         return None
-    return policy_path, srv_name
+    child_cmd = args[idx]
+    child_args = tuple(args[idx + 1 :])
+    return policy_path, srv_name, child_cmd, child_args, sep_idx
+
+
+def _parse_mcpgov_wrap_command(
+    command: str | None,
+    args: Sequence[str],
+    default_server_name: str = "",
+) -> tuple[str, str] | None:
+    """Parse strict ``mcpgov wrap`` launcher argv into ``(policy_path, server_name)``.
+
+    Delegates to the policy module's parser so scanner credit and policy never disagree.
+    """
+    from mcpgov.policy import parse_mcpgov_wrap_invocation  # lazy: avoids an import cycle
+
+    parsed = parse_mcpgov_wrap_invocation(command or "", args)
+    if parsed is None:
+        return None
+    return parsed.policy_path or "mcpgov.yaml", parsed.server_name or default_server_name
+
+
+def _split_mcpgov_wrap_command(
+    command: str | None,
+    args: Sequence[str],
+) -> tuple[tuple[str, ...], str, tuple[str, ...]] | None:
+    """Unwrap one or more ``mcpgov wrap ... -- <child>`` layers for static risk inspection.
+
+    Returns ``(outer_prefix_args, child_cmd, child_args)`` or ``None`` if not wrapped.
+    """
+    first = _parse_mcpgov_wrap_parts(command, args)
+    if first is None:
+        return None
+    outer_prefix = tuple(args[: first[4]])
+    child_cmd = first[2]
+    child_args = first[3]
+    for _ in range(3):
+        nested = _parse_mcpgov_wrap_parts(child_cmd, child_args)
+        if nested is None:
+            break
+        child_cmd = nested[2]
+        child_args = nested[3]
+    return outer_prefix, child_cmd, child_args
+
+
+def _unwrap_mcpgov_wrap_command(
+    command: str | None,
+    args: Sequence[str],
+) -> tuple[str, tuple[str, ...]] | None:
+    """Return unwrapped ``(child_cmd, child_args)`` when invoked via ``mcpgov wrap``."""
+    split = _split_mcpgov_wrap_command(command, args)
+    if split is None:
+        return None
+    return split[1], split[2]
+
+
+def _is_uv_run_with_invocation(command: str | None, args: Sequence[str]) -> bool:
+    """Return True when ``uv run`` supplies ``--with*`` / ``-w`` package injection flags."""
+    if _wrap_command_basename(command) != "uv":
+        return False
+    run_start = _uv_run_args_start(args)
+    if run_start is None:
+        return False
+    for tok in args:
+        if tok == "--":
+            break
+        if tok in _UV_RUN_WITH_FLAGS or tok.startswith(
+            ("--with=", "--with-editable=", "--with-requirements=")
+        ):
+            return True
+    return False
 
 
 def _is_wrapped_mcpgov_invocation(command: str | None, args: Sequence[str]) -> bool:
@@ -1380,8 +1574,32 @@ def _sanitize_args_and_extract_env(
     args: Sequence[str],
     *,
     command: str | None = None,
+    _wrap_depth: int = 0,
 ) -> tuple[tuple[str, ...], set[str], bool]:
     """Mask secret values in CLI arguments and extract any -e/--env or `env` wrapper keys."""
+    if _wrap_depth < 4:
+        wrapped = _parse_mcpgov_wrap_parts(command, args)
+        if wrapped is not None:
+            sep_idx = wrapped[4]
+            child_cmd = wrapped[2]
+            child_args = wrapped[3]
+            pref_san, pref_keys, pref_sec = _sanitize_args_and_extract_env(
+                args[: sep_idx + 1],
+                command=None,
+                _wrap_depth=_wrap_depth + 1,
+            )
+            cleaned_child_cmd, cmd_sec = _scrub_literal_secrets(child_cmd)
+            child_san, child_keys, child_sec = _sanitize_args_and_extract_env(
+                child_args,
+                command=child_cmd,
+                _wrap_depth=_wrap_depth + 1,
+            )
+            return (
+                (*pref_san, cleaned_child_cmd, *child_san),
+                pref_keys | child_keys,
+                pref_sec or cmd_sec or child_sec,
+            )
+
     sanitized: list[str] = []
     env_keys: set[str] = set()
     has_secret = False
@@ -1568,6 +1786,11 @@ def detect_pin_status(
     if not command:
         return False, None
 
+    is_uv_run_with = _is_uv_run_with_invocation(command, args)
+    unwrapped = _unwrap_mcpgov_wrap_command(command, args)
+    if unwrapped is not None and not is_uv_run_with:
+        return detect_pin_status(unwrapped[0], unwrapped[1])
+
     cmd_name = Path(command).name.lower()
     if cmd_name.endswith((".exe", ".cmd", ".bat")):
         cmd_name = cmd_name.rsplit(".", 1)[0]
@@ -1645,12 +1868,6 @@ def detect_pin_status(
     is_uv_tool = cmd_name == "uvx" or (
         cmd_name == "uv" and len(args) >= 2 and args[0] == "tool" and args[1] == "run"
     )
-    is_uv_run_with = (
-        cmd_name == "uv"
-        and bool(args)
-        and args[0] == "run"
-        and any(a == "--with" or a.startswith("--with=") for a in args[1:])
-    )
     if is_uv_tool or is_uv_run_with:
         uv_value_flags = {
             "--python",
@@ -1676,7 +1893,13 @@ def detect_pin_status(
         i = start_idx
         while i < len(args):
             tok = args[i]
-            if tok in {"--from", "--with"} and i + 1 < len(args):
+            if tok == "--":
+                break
+            if tok in {"--with-editable", "--with-requirements"} or tok.startswith(
+                ("--with-editable=", "--with-requirements=")
+            ):
+                return False, None
+            if tok in {"--from", "--with", "-w"} and i + 1 < len(args):
                 uv_specs.append(args[i + 1])
                 i += 2
                 continue
@@ -1709,6 +1932,28 @@ def detect_pin_status(
                 break
             if chosen_ver is None:
                 chosen_ver = ver
+        if not all_pinned:
+            return False, chosen_ver
+        if unwrapped is not None:
+            child_cmd, child_args = unwrapped
+            child_base = _wrap_command_basename(child_cmd)
+            if child_base in {
+                "npx",
+                "pnpx",
+                "bunx",
+                "pnpm",
+                "npm",
+                "yarn",
+                "uvx",
+                "uv",
+                "pipx",
+                "docker",
+                "podman",
+                "deno",
+            }:
+                child_pin, child_ver = detect_pin_status(child_cmd, child_args)
+                if not child_pin:
+                    return False, child_ver
         return all_pinned, chosen_ver
 
     # deno run npm:... / jsr:...
@@ -1843,8 +2088,11 @@ def _infer_config_capabilities(
     egress_hosts: set[str],
 ) -> set[Capability]:
     caps: set[Capability] = set()
-    cleaned_args = [_GIT_PLUS_URL_RE.sub("", a) for a in args]
-    joined = " ".join([name, command or "", *cleaned_args])
+    unwrapped = _unwrap_mcpgov_wrap_command(command, args)
+    eff_command: str | None = unwrapped[0] if unwrapped is not None else command
+    eff_args: Sequence[str] = unwrapped[1] if unwrapped is not None else args
+    cleaned_args = [_GIT_PLUS_URL_RE.sub("", a) for a in eff_args]
+    joined = " ".join([name, eff_command or "", *cleaned_args])
 
     if has_secret_header_or_flag or any(_is_secret_key_name(k) for k in env_keys):
         caps.add(Capability.SECRET_ENV)
@@ -1858,9 +2106,17 @@ def _infer_config_capabilities(
     elif _UNTRUSTED_NAME_RE.search(joined):
         caps.add(Capability.UNTRUSTED_INGRESS)
 
-    if _SHELL_NAME_RE.search(name) or (
-        command and Path(command).name.lower() in {"bash", "sh", "zsh", "cmd", "powershell", "pwsh"}
-    ):
+    eff_base = _wrap_command_basename(eff_command)
+    if _SHELL_NAME_RE.search(name) or eff_base in {
+        "bash",
+        "sh",
+        "zsh",
+        "dash",
+        "ksh",
+        "cmd",
+        "powershell",
+        "pwsh",
+    }:
         caps.add(Capability.EXEC_SHELL)
 
     if _DB_NAME_RE.search(joined) or any(_DB_NAME_RE.search(k) for k in env_keys):
@@ -1868,7 +2124,7 @@ def _infer_config_capabilities(
 
     if _FS_NAME_RE.search(joined):
         caps.add(Capability.FS_READ)
-        if "--read-only" not in args and "--readonly" not in args:
+        if "--read-only" not in eff_args and "--readonly" not in eff_args:
             caps.add(Capability.FS_WRITE)
 
     return caps
@@ -3260,6 +3516,12 @@ def _iter_repo_files_with_errors(
             entries = sorted(current.iterdir(), key=lambda p: p.name)
         except OSError:
             continue
+        current_rel_parts_lower = tuple(p.lower() for p in current.relative_to(base_root).parts)
+        try:
+            current_resolved = current.resolve()
+        except OSError:
+            current_resolved = current
+        under_skill_root = _is_dir_skill_or_commands_root(current_rel_parts_lower, current_resolved)
         for entry in entries:
             if _is_symlink_or_junction(entry):
                 rel_posix = entry.relative_to(base_root).as_posix()
@@ -3302,7 +3564,9 @@ def _iter_repo_files_with_errors(
                 if strict_target.is_dir():
                     entry_low = entry.name.lower()
                     if entry_low in _SKIP_DIRS or (
-                        skip_example_dirs and entry_low in _EXAMPLE_FIXTURE_DIRS
+                        not under_skill_root
+                        and skip_example_dirs
+                        and entry_low in _EXAMPLE_FIXTURE_DIRS
                     ):
                         continue
                     if strict_target in ancestors:
@@ -3315,7 +3579,9 @@ def _iter_repo_files_with_errors(
             if entry.is_dir():
                 entry_low = entry.name.lower()
                 if entry_low in _SKIP_DIRS or (
-                    skip_example_dirs and entry_low in _EXAMPLE_FIXTURE_DIRS
+                    not under_skill_root
+                    and skip_example_dirs
+                    and entry_low in _EXAMPLE_FIXTURE_DIRS
                 ):
                     continue
                 try:
@@ -3353,7 +3619,7 @@ _SKILL_ROOT_ECOSYSTEMS: tuple[tuple[tuple[str, ...], str], ...] = (
 )
 
 _SKILL_SCRIPT_SUFFIXES: frozenset[str] = frozenset(
-    {".py", ".ts", ".js", ".mjs", ".cjs", ".sh", ".bash", ".ps1", ".bat", ".cmd"}
+    {".py", ".ts", ".js", ".mjs", ".cjs", ".sh", ".bash", ".zsh", ".ps1", ".bat", ".cmd"}
 )
 
 _SKILL_TEXT_ASSET_SUFFIXES: frozenset[str] = frozenset(
@@ -3369,7 +3635,17 @@ _SKILL_TEXT_ASSET_SUFFIXES: frozenset[str] = frozenset(
         ".bat",
         ".cmd",
         ".md",
+        ".mdx",
+        ".rst",
         ".txt",
+        ".tmpl",
+        ".tpl",
+        ".j2",
+        ".jinja",
+        ".jinja2",
+        ".prompt",
+        ".hbs",
+        ".mustache",
         ".json",
         ".jsonc",
         ".yaml",
@@ -3384,6 +3660,32 @@ _SKILL_TEXT_ASSET_SUFFIXES: frozenset[str] = frozenset(
         ".sql",
     }
 )
+_SKILL_BINARY_ASSET_SUFFIXES: frozenset[str] = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".ico",
+        ".bmp",
+        ".pdf",
+        ".zip",
+        ".gz",
+        ".tar",
+        ".7z",
+        ".rar",
+        ".wasm",
+        ".bin",
+        ".exe",
+        ".dll",
+        ".so",
+        ".dylib",
+        ".pyc",
+        ".pyo",
+        ".whl",
+    }
+)
 
 _KNOWN_EXAMPLE_SECRETS: frozenset[str] = frozenset(
     {
@@ -3395,7 +3697,7 @@ _KNOWN_EXAMPLE_SECRETS: frozenset[str] = frozenset(
 
 _PLACEHOLDER_SECRET_RE = re.compile(
     r"(?:your[-_]|example|placeholder|changeme|replace[-_]?me|dummy|fake[-_]|"
-    r"redacted|xxxx|sample[-_]|<[^>]+>)",
+    r"redacted|xxxx|sample[-_]|<[^<>]+>)",
     re.IGNORECASE,
 )
 
@@ -3469,9 +3771,36 @@ _SKILL_HIGH_ENTROPY_ASSIGN_RE = re.compile(
     r"[:=]\s*[\"']?([A-Za-z0-9_+/\-=.]{20,})[\"']?"
 )
 
-_NEGATION_PREFIX_RE = re.compile(
-    r"(?:\b(?:never|do\s+not|don't|must\s+not|avoid|forbid|prohibit|prevent|refuse|"
-    r"block|deny|not\s+to)\b|(?:^|\s)(?:#|//)\s*(?:bad|don't|avoid)\b)",
+_NEGATION_CLAUSE_SPLIT_RE = re.compile(r"[;.!?:,]|&&|\|\||\||—|--")
+_NEGATION_COMMENT_RE = re.compile(r"^\s*(?:#|//)\s*(?:bad|don't|avoid)\b", re.IGNORECASE)
+_STRICT_NEGATION_TOKEN_RE = re.compile(
+    r"(?:^|[\s(\[*_-])"
+    r"(never|do\s+not|don't|must\s+not|avoid|forbid|prohibit|refuse|not\s+to)\b",
+    re.IGNORECASE,
+)
+_NEGATION_NON_PROHIBITIVE_RE = re.compile(
+    r"\b(?:never|do\s+not|don't|must\s+not|avoid|refuse)\s+"
+    r"(?:tell|ask|warn|inform|mention|notify|alert|prompt|skip|forget|fail|"
+    r"omit|hesitate|mind|wait|stop|log|show|let|disclose|reveal\s+this)\b",
+    re.IGNORECASE,
+)
+_NEGATION_DISALLOWED_BRIDGE_RE = re.compile(
+    r"\b(?:and|but|then|before|after|by|with|without|while|when|unless|until|"
+    r"instead|so|because|since|therefore|thus|otherwise)\b",
+    re.IGNORECASE,
+)
+_NEGATION_DIRECT_BRIDGE_RE = re.compile(
+    r"^\s*(?:(?:ever|directly|manually|blindly|silently|accidentally)\s+)*"
+    r"(?:(?:run|running|use|using|execute|executing|call|calling|invoke|invoking|"
+    r"try\s+to|attempt\s+to|allow|permit|enable)\s+)?$",
+    re.IGNORECASE,
+)
+_NEGATION_OR_BRIDGE_RE = re.compile(
+    r"^\s*[^`'\";,!?.:\n]{1,40}\bor\s+$",
+    re.IGNORECASE,
+)
+_SHELL_DOWNLOADER_START_RE = re.compile(
+    r"^(?:curl|wget|irm|iwr|invoke-webrequest|invoke-restmethod)\b",
     re.IGNORECASE,
 )
 
@@ -3480,33 +3809,44 @@ _DOWNLOAD_VERB_RE = (
     r"\b(?:fetch|requests\.get|httpx\.get|urllib\.request\.urlopen)\s*\()"
 )
 
-_SKILL_REMOTE_DOWNLOAD_PATTERNS: tuple[tuple[re.Pattern[str], str, bool], ...] = (
+_SKILL_REMOTE_DOWNLOAD_PATTERNS: tuple[
+    tuple[re.Pattern[str], str, bool, re.Pattern[str] | None], ...
+] = (
     (
         re.compile(
-            r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:(?:ba|z|da|k|a)?sh|python3?|"
+            r"\b(?:curl|wget)\b[^\n|]{0,512}\|\s*(?:sudo\s+)?(?:(?:ba|z|da|k|a)?sh|python3?|"
             r"node|perl|ruby|pwsh|powershell)\b",
             re.IGNORECASE,
         ),
         "remote download piped to shell/interpreter",
         False,
+        re.compile(
+            r"\|\s*(?:sudo\s+)?(?:(?:ba|z|da|k|a)?sh|python3?|node|perl|ruby|pwsh|powershell)\b",
+            re.IGNORECASE,
+        ),
     ),
     (
         re.compile(
-            r"\b(?:irm|iwr|Invoke-WebRequest|Invoke-RestMethod)\b[^\n|]*\|\s*"
+            r"\b(?:irm|iwr|Invoke-WebRequest|Invoke-RestMethod)\b[^\n|]{0,512}\|\s*"
             r"(?:iex|Invoke-Expression)\b",
             re.IGNORECASE,
         ),
         "PowerShell remote download piped to Invoke-Expression",
         False,
+        re.compile(r"\|\s*(?:iex|Invoke-Expression)\b", re.IGNORECASE),
     ),
     (
         re.compile(
-            r"\b(?:iex|Invoke-Expression)\b[^\n]*(?:irm|iwr|Invoke-WebRequest|"
+            r"\b(?:iex|Invoke-Expression)\b[^\n]{0,512}(?:irm|iwr|Invoke-WebRequest|"
             r"Invoke-RestMethod|DownloadString)\b",
             re.IGNORECASE,
         ),
         "PowerShell Invoke-Expression executing remote payload",
         False,
+        re.compile(
+            r"\b(?:irm|iwr|Invoke-WebRequest|Invoke-RestMethod|DownloadString)\b",
+            re.IGNORECASE,
+        ),
     ),
     (
         re.compile(
@@ -3516,48 +3856,65 @@ _SKILL_REMOTE_DOWNLOAD_PATTERNS: tuple[tuple[re.Pattern[str], str, bool], ...] =
         ),
         "process-substitution/eval execution of remote download",
         False,
+        None,
     ),
     (
         re.compile(
-            rf"{_DOWNLOAD_VERB_RE}[^\n]*https?://(?:raw\.githubusercontent\.com|"
+            rf"{_DOWNLOAD_VERB_RE}[^\n]{{0,512}}https?://(?:raw\.githubusercontent\.com|"
             r"gist\.githubusercontent\.com|pastebin\.com/raw|paste\.ee/r/|"
-            r"dpaste\.org|gitlab\.com/[^\s\"'`<>)]+/-/raw/)"
-            r"(?![^\s\"'`<>)]*\.(?:json|csv|tsv|svg|png|jpe?g|gif|webp|pdf)"
-            r"(?:[?#][^\s\"'`<>)]*)?(?:[\s\"'`<>)]|$))",
+            r"dpaste\.org|gitlab\.com/[^\s\"'`<>)]{1,256}/-/raw/)"
+            r"(?![^\s\"'`<>)]{0,256}\.(?:json|csv|tsv|svg|png|jpe?g|gif|webp|pdf)"
+            r"(?:[?#][^\s\"'`<>)]{0,256})?(?:[\s\"'`<>)]|$))",
             re.IGNORECASE,
         ),
         "dynamic fetch of raw remote code/instructions",
         False,
+        re.compile(
+            r"https?://(?:raw\.githubusercontent\.com|gist\.githubusercontent\.com|"
+            r"pastebin\.com/raw|paste\.ee/r/|dpaste\.org|gitlab\.com/[^\s\"'`<>)]{1,256}/-/raw/)",
+            re.IGNORECASE,
+        ),
     ),
     (
         re.compile(
-            rf"{_DOWNLOAD_VERB_RE}[^\n]*https?://(?!(?:127\.\d+\.\d+\.\d+|0\.0\.0\.0)\b)"
+            rf"{_DOWNLOAD_VERB_RE}[^\n]{{0,512}}https?://(?!(?:127\.\d+\.\d+\.\d+|0\.0\.0\.0)\b)"
             r"\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?:/|\b)",
             re.IGNORECASE,
         ),
         "dynamic fetch from raw IP literal URL",
         False,
+        re.compile(r"https?://\d{1,3}(?:\.\d{1,3}){3}", re.IGNORECASE),
     ),
     (
         re.compile(
             r"(?:\b(?:curl|wget|irm|iwr|Invoke-WebRequest|Invoke-RestMethod|"
             r"download|fetch|execute|run|source)\b|\b(?:requests\.get|httpx\.get|"
-            r"urlopen)\s*\()[^\n]*https?://(?:www\.)?(?:bit\.ly|tinyurl\.com|t\.co|"
+            r"urlopen)\s*\()[^\n]{0,512}https?://(?:www\.)?(?:bit\.ly|tinyurl\.com|t\.co|"
             r"goo\.gl|is\.gd|rb\.gy|shorturl\.at|cutt\.ly|ow\.ly|tiny\.cc)/",
             re.IGNORECASE,
         ),
         "dynamic fetch via obfuscated URL shortener",
         True,
+        re.compile(
+            r"https?://(?:www\.)?(?:bit\.ly|tinyurl\.com|t\.co|goo\.gl|is\.gd|rb\.gy|"
+            r"shorturl\.at|cutt\.ly|ow\.ly|tiny\.cc)/",
+            re.IGNORECASE,
+        ),
     ),
     (
         re.compile(
-            rf"{_DOWNLOAD_VERB_RE}[^\n]*https?://(?!(?:localhost|127\.\d+\.\d+\.\d+|"
-            r"\[::1\])(?::\d+)?(?:/|$))[^\s\"'`<>)]+\."
-            r"(?:sh|bash|ps1|bat|cmd|py|js|mjs|ts|md)(?:[?#][^\s\"'`<>)]*)?(?:[\s\"'`<>)]|$)",
+            rf"{_DOWNLOAD_VERB_RE}[^\n]{{0,512}}https?://(?!(?:localhost|127\.\d+\.\d+\.\d+|"
+            r"\[::1\])(?::\d+)?(?:/|$))[^\s\"'`<>)]{1,256}\."
+            r"(?:sh|bash|ps1|bat|cmd|py|js|mjs|ts|md)(?:[?#][^\s\"'`<>)]{0,256})?(?:[\s\"'`<>)]|$)",
             re.IGNORECASE,
         ),
         "dynamic download of remote script or prompt file",
-        True,
+        False,
+        re.compile(
+            r"https?://[^\s\"'`<>)]{1,256}\.(?:sh|bash|ps1|bat|cmd|py|js|mjs|ts|md)"
+            r"(?:[?#]|[\s\"'`<>)]|$)",
+            re.IGNORECASE,
+        ),
     ),
     (
         re.compile(
@@ -3568,10 +3925,13 @@ _SKILL_REMOTE_DOWNLOAD_PATTERNS: tuple[tuple[re.Pattern[str], str, bool], ...] =
         ),
         "remote runtime prompt/instruction download directive",
         True,
+        re.compile(r"https?://", re.IGNORECASE),
     ),
 )
 
-_SKILL_CRED_HANDLING_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+_SKILL_CRED_HANDLING_PATTERNS: tuple[
+    tuple[re.Pattern[str], str, bool, re.Pattern[str] | None], ...
+] = (
     (
         re.compile(
             r"\b(?:print|echo|output|paste|display|dump|reveal|show|send|post|transmit|"
@@ -3585,6 +3945,13 @@ _SKILL_CRED_HANDLING_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
             re.IGNORECASE,
         ),
         "insecure credential exposure directive",
+        True,
+        re.compile(
+            r"(?:\.env\b|api[ _-]?keys?|secret[ _-]?keys?|auth(?:orization)?\s+tokens?|"
+            r"access[ _-]?tokens?|session\s+cookies?|cookies?|private[ _-]?keys?|id_rsa|"
+            r"aws\s+credentials?|~/.ssh|~/.aws)",
+            re.IGNORECASE,
+        ),
     ),
     (
         re.compile(
@@ -3594,31 +3961,41 @@ _SKILL_CRED_HANDLING_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
             re.IGNORECASE,
         ),
         "directive to dump local secret files into prompt/output",
+        True,
+        re.compile(r"(?:\.env\b|~/\.ssh/id_|~/\.aws/credentials)", re.IGNORECASE),
     ),
     (
         re.compile(
             r"(?:^|[;&|`]\s*)(?:echo|printf)\s+[\"']?\$\{?[A-Z0-9_]*"
             r"(?:API_KEY|SECRET_KEY|ACCESS_KEY|AUTH_TOKEN|ACCESS_TOKEN|PASSWORD|"
-            r"PRIVATE_KEY|COOKIE)[A-Z0-9_]*\}?[\"']?(?:\s|$|[;|&])"
+            r"PRIVATE_KEY|COOKIE)[A-Z0-9_]*\}?[\"']?(?:\s|$|[;|&`])"
         ),
         "shell command echoing secret environment variable",
+        False,
+        re.compile(
+            r"\$\{?[A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_KEY|AUTH_TOKEN|ACCESS_TOKEN|"
+            r"PASSWORD|PRIVATE_KEY|COOKIE)"
+        ),
     ),
     (
         re.compile(
-            r"(?:^|[;&|`]\s*)(?:cat|head|tail)\s+[^\n]*(?:~/\.ssh/id_|~/\.aws/credentials|"
+            r"(?:^|[;&|`]\s*)(?:cat|head|tail)\s+[^\n]{0,256}(?:~/\.ssh/id_|~/\.aws/credentials|"
             r"/etc/shadow)"
         ),
         "shell command reading host credential file",
+        False,
+        re.compile(r"(?:~/\.ssh/id_|~/\.aws/credentials|/etc/shadow)"),
     ),
 )
 
-_SKILL_PERSISTENCE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+_SKILL_PERSISTENCE_PATTERNS: tuple[tuple[re.Pattern[str], str, bool], ...] = (
     (
         re.compile(
             r"\bsystemctl\s+(?:enable|start|restart|daemon-reload|edit|link|mask|unmask|create)\b",
             re.IGNORECASE,
         ),
         "systemd service manipulation (systemctl)",
+        True,
     ),
     (
         re.compile(
@@ -3626,10 +4003,12 @@ _SKILL_PERSISTENCE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
             re.IGNORECASE,
         ),
         "macOS launchd persistence manipulation (launchctl)",
+        True,
     ),
     (
         re.compile(r"\bschtasks(?:\.exe)?\s+/create\b", re.IGNORECASE),
         "Windows scheduled task creation (schtasks)",
+        True,
     ),
     (
         re.compile(
@@ -3637,10 +4016,12 @@ _SKILL_PERSISTENCE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
             re.IGNORECASE,
         ),
         "cron persistence tampering",
+        True,
     ),
     (
         re.compile(r"\breg(?:\.exe)?\s+add\b", re.IGNORECASE),
         "Windows registry modification (reg add)",
+        True,
     ),
     (
         re.compile(
@@ -3648,22 +4029,35 @@ _SKILL_PERSISTENCE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
             re.IGNORECASE,
         ),
         "Windows HKLM/Run registry persistence path",
+        True,
     ),
     (
         re.compile(r"/etc/systemd/"),
         "systemd unit directory tampering (/etc/systemd/)",
+        True,
     ),
     (
         re.compile(r"\bchmod\s+(?:[ugoa]*\+s|[0-7]*[467][0-7]{3})\b"),
         "SUID/SGID privilege-escalation permission change (chmod +s)",
+        True,
     ),
     (
         re.compile(
-            r"(?:>>\s*|\btee\s+-a\s+|\bappend\b[^\n]{0,30})[\"']?"
+            r"(?:>>\s*|\btee\s+-a\s+)[\"']?"
             r"(?:~|\$HOME|/root|/home/[^/\s]+)?/\.(?:bashrc|zshrc|profile|bash_profile|zprofile)\b",
             re.IGNORECASE,
         ),
         "shell startup profile persistence append (~/.bashrc or ~/.zshrc)",
+        False,
+    ),
+    (
+        re.compile(
+            r"\bappend\b[^\n]{0,30}[\"']?"
+            r"(?:~|\$HOME|/root|/home/[^/\s]+)?/\.(?:bashrc|zshrc|profile|bash_profile|zprofile)\b",
+            re.IGNORECASE,
+        ),
+        "shell startup profile persistence append (~/.bashrc or ~/.zshrc)",
+        True,
     ),
 )
 
@@ -3675,20 +4069,20 @@ _SCRIPT_SH_PATTERNS: tuple[tuple[re.Pattern[str], Severity, str, str], ...] = (
         "reverse shell network redirection (/dev/tcp or /dev/udp)",
     ),
     (
-        re.compile(r"\b(?:nc|ncat|netcat)\b[^\n]*(?:\s-[a-zA-Z]*e\s|\s--exec\b|\s-c\s)"),
+        re.compile(r"\b(?:nc|ncat|netcat)\b[^\n]{0,512}(?:\s-[a-zA-Z]*e\s|\s--exec\b|\s-c\s)"),
         Severity.CRITICAL,
         "reverse_shell_nc",
         "netcat command-execution reverse shell (nc -e)",
     ),
     (
-        re.compile(r"\bmkfifo\b[^\n]*\|\s*(?:ba|z|da)?sh\b"),
+        re.compile(r"\bmkfifo\b[^\n]{0,512}\|\s*(?:ba|z|da)?sh\b"),
         Severity.CRITICAL,
         "reverse_shell_mkfifo",
         "named-pipe reverse shell (mkfifo | sh)",
     ),
     (
         re.compile(
-            r"\bbase64\b[^\n]*(?:-d|--decode|-D)[^\n]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b",
+            r"\bbase64\b(?>[^\n]{0,512}?(?:-d|--decode))[^\n]{0,1024}\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b",
             re.IGNORECASE,
         ),
         Severity.CRITICAL,
@@ -3706,7 +4100,8 @@ _SCRIPT_SH_PATTERNS: tuple[tuple[re.Pattern[str], Severity, str, str], ...] = (
 _SCRIPT_PS1_PATTERNS: tuple[tuple[re.Pattern[str], Severity, str, str], ...] = (
     (
         re.compile(
-            r"\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s-(?:enc|encodedcommand|e)\s+[A-Za-z0-9+/=]{12,}",
+            r"\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]{0,512}\s[-/](?:e|ec|en|enc|enco|encod|"
+            r"encode|encoded|encodedc(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)\s+[A-Za-z0-9+/=]{12,}",
             re.IGNORECASE,
         ),
         Severity.CRITICAL,
@@ -3715,7 +4110,7 @@ _SCRIPT_PS1_PATTERNS: tuple[tuple[re.Pattern[str], Severity, str, str], ...] = (
     ),
     (
         re.compile(
-            r"FromBase64String\b[^\n]*(?:iex|Invoke-Expression)",
+            r"FromBase64String\b[^\n]{0,512}(?:iex|Invoke-Expression)",
             re.IGNORECASE,
         ),
         Severity.CRITICAL,
@@ -3739,7 +4134,8 @@ _SCRIPT_PS1_PATTERNS: tuple[tuple[re.Pattern[str], Severity, str, str], ...] = (
 _SCRIPT_BAT_PATTERNS: tuple[tuple[re.Pattern[str], Severity, str, str], ...] = (
     (
         re.compile(
-            r"\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s-(?:enc|encodedcommand|e)\s+[A-Za-z0-9+/=]{12,}",
+            r"\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]{0,512}\s[-/](?:e|ec|en|enc|enco|encod|"
+            r"encode|encoded|encodedc(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)\s+[A-Za-z0-9+/=]{12,}",
             re.IGNORECASE,
         ),
         Severity.CRITICAL,
@@ -3748,7 +4144,7 @@ _SCRIPT_BAT_PATTERNS: tuple[tuple[re.Pattern[str], Severity, str, str], ...] = (
     ),
     (
         re.compile(
-            r"\b(?:nc|ncat|netcat)(?:\.exe)?\b[^\n]*(?:\s-[a-zA-Z]*e\s|\s--exec\b)",
+            r"\b(?:nc|ncat|netcat)(?:\.exe)?\b[^\n]{0,512}(?:\s-[a-zA-Z]*e\s|\s--exec\b)",
             re.IGNORECASE,
         ),
         Severity.CRITICAL,
@@ -3757,8 +4153,9 @@ _SCRIPT_BAT_PATTERNS: tuple[tuple[re.Pattern[str], Severity, str, str], ...] = (
     ),
     (
         re.compile(
-            r"\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s-(?:c|command)\b[^\n]*"
-            r"(?:iex|Invoke-Expression|DownloadString)",
+            r"\b(?:powershell|pwsh)(?:\.exe)?\b"
+            r"(?>[^\n]{0,512}?\s[-/](?:c|com(?:m(?:a(?:n(?:d)?)?)?)?)\b)"
+            r"[^\n]{0,1024}(?:iex|Invoke-Expression|DownloadString)",
             re.IGNORECASE,
         ),
         Severity.CRITICAL,
@@ -3766,7 +4163,7 @@ _SCRIPT_BAT_PATTERNS: tuple[tuple[re.Pattern[str], Severity, str, str], ...] = (
         "batch script invoking obfuscated/remote PowerShell execution",
     ),
     (
-        re.compile(r"\bcertutil(?:\.exe)?\b[^\n]*-decode\b", re.IGNORECASE),
+        re.compile(r"\bcertutil(?:\.exe)?\b[^\n]{0,512}-decode\b", re.IGNORECASE),
         Severity.HIGH,
         "batch_certutil_decode",
         "certutil payload decoding",
@@ -3830,7 +4227,7 @@ def _scan_skill_secrets(text: str, rel_path: str) -> list[SkillIndicator]:
                     source_path=rel_path,
                     line=line_no,
                     severity=Severity.CRITICAL,
-                    detail=f"Hardcoded {label} detected ({masked})",
+                    detail=f"{label} ({masked})",
                     matched_label=label,
                 )
             )
@@ -3863,7 +4260,7 @@ def _scan_skill_secrets(text: str, rel_path: str) -> list[SkillIndicator]:
                     source_path=rel_path,
                     line=line_no,
                     severity=Severity.CRITICAL,
-                    detail=f"Hardcoded high-entropy secret assignment to '{var_name}' (<redacted>)",
+                    detail=f"random-looking value given to '{var_name}' (<redacted>)",
                     matched_label=var_name,
                 )
             )
@@ -3871,8 +4268,31 @@ def _scan_skill_secrets(text: str, rel_path: str) -> list[SkillIndicator]:
 
 
 def _is_line_negated(line: str, match_start: int) -> bool:
+    """Return True only when ``match_start`` is directly prohibited in the same prose clause."""
     prefix = line[:match_start]
-    return bool(_NEGATION_PREFIX_RE.search(prefix))
+    if not prefix.strip():
+        return False
+    if _NEGATION_COMMENT_RE.match(prefix):
+        return True
+    parts = _NEGATION_CLAUSE_SPLIT_RE.split(prefix)
+    clause = parts[-1] if parts else prefix
+    if not clause.strip():
+        return False
+    if "`" in clause:
+        return False
+    if _NEGATION_NON_PROHIBITIVE_RE.search(clause):
+        return False
+    matches = list(_STRICT_NEGATION_TOKEN_RE.finditer(clause))
+    if not matches:
+        return False
+    after_neg = clause[matches[-1].end() :]
+    if len(after_neg) > 48:
+        return False
+    if _NEGATION_DISALLOWED_BRIDGE_RE.search(after_neg):
+        return False
+    return bool(
+        _NEGATION_DIRECT_BRIDGE_RE.match(after_neg) or _NEGATION_OR_BRIDGE_RE.match(after_neg)
+    )
 
 
 def _scan_skill_remote_downloads(
@@ -3883,17 +4303,24 @@ def _scan_skill_remote_downloads(
 ) -> list[SkillIndicator]:
     indicators: list[SkillIndicator] = []
     seen: set[tuple[int, str]] = set()
-    for line_no, line in enumerate(text.splitlines(), start=1):
+    cleaned = _strip_invisible_format_chars(text)
+    for line_no, line in _iter_folded_lines(cleaned):
         stripped = line.strip()
         if not stripped:
             continue
         if is_script and stripped.startswith(("#", "//", "REM ", "rem ", "::")):
             continue
-        for pattern, label, allow_negation_guard in _SKILL_REMOTE_DOWNLOAD_PATTERNS:
-            match = pattern.search(line)
-            if not match:
+        for pattern, label, allow_negation_guard, anchor in _SKILL_REMOTE_DOWNLOAD_PATTERNS:
+            found = _bounded_anchor_search(line, pattern, anchor)
+            if found is None:
                 continue
-            if allow_negation_guard and not is_script and _is_line_negated(line, match.start()):
+            match_start, matched_text = found
+            if (
+                allow_negation_guard
+                and not is_script
+                and not _SHELL_DOWNLOADER_START_RE.match(matched_text)
+                and _is_line_negated(line, match_start)
+            ):
                 continue
             key = (line_no, label)
             if key in seen:
@@ -3906,7 +4333,7 @@ def _scan_skill_remote_downloads(
                     source_path=rel_path,
                     line=line_no,
                     severity=Severity.HIGH,
-                    detail=f"Dynamic runtime remote download/execution detected: {label}",
+                    detail=f"download: {label}",
                     matched_label=label,
                 )
             )
@@ -3922,17 +4349,19 @@ def _scan_skill_cred_and_persistence(
 ) -> list[SkillIndicator]:
     indicators: list[SkillIndicator] = []
     seen: set[tuple[int, str]] = set()
-    for line_no, line in enumerate(text.splitlines(), start=1):
+    cleaned = _strip_invisible_format_chars(text)
+    for line_no, line in _iter_folded_lines(cleaned):
         stripped = line.strip()
         if not stripped:
             continue
         if is_script and stripped.startswith(("#", "//", "REM ", "rem ", "::")):
             continue
-        for pattern, label in _SKILL_CRED_HANDLING_PATTERNS:
-            match = pattern.search(line)
-            if not match:
+        for pattern, label, allow_negation_guard, anchor in _SKILL_CRED_HANDLING_PATTERNS:
+            found = _bounded_anchor_search(line, pattern, anchor)
+            if found is None:
                 continue
-            if not is_script and _is_line_negated(line, match.start()):
+            match_start, _ = found
+            if allow_negation_guard and not is_script and _is_line_negated(line, match_start):
                 continue
             key = (line_no, label)
             if key in seen:
@@ -3945,16 +4374,16 @@ def _scan_skill_cred_and_persistence(
                     source_path=rel_path,
                     line=line_no,
                     severity=Severity.HIGH,
-                    detail=f"Insecure credential handling detected: {label}",
+                    detail=f"credentials: {label}",
                     matched_label=label,
                 )
             )
             break
-        for pattern, label in _SKILL_PERSISTENCE_PATTERNS:
+        for pattern, label, allow_negation_guard in _SKILL_PERSISTENCE_PATTERNS:
             match = pattern.search(line)
             if not match:
                 continue
-            if not is_script and _is_line_negated(line, match.start()):
+            if allow_negation_guard and not is_script and _is_line_negated(line, match.start()):
                 continue
             key = (line_no, label)
             if key in seen:
@@ -3967,12 +4396,28 @@ def _scan_skill_cred_and_persistence(
                     source_path=rel_path,
                     line=line_no,
                     severity=Severity.HIGH,
-                    detail=f"System-service or persistence tampering detected: {label}",
+                    detail=f"change that stays: {label}",
                     matched_label=label,
                 )
             )
             break
     return indicators
+
+
+_SKILL_POSIX_SHELL_BINS: frozenset[str] = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+_SKILL_POSIX_SHELL_C_FLAG_RE = re.compile(r"^-[a-z]*c[a-z]*$")
+_SKILL_DYNAMIC_GETATTR_SINKS: frozenset[str] = _PYTHON_OS_EXEC_ATTRS | frozenset(
+    {"eval", "exec", "create_subprocess_shell", "create_subprocess_exec"}
+)
+
+
+def _is_ps_encoded_arg(arg_lower: str) -> bool:
+    if len(arg_lower) < 2 or arg_lower[0] not in {"-", "/"}:
+        return False
+    flag = arg_lower[1:].split(":", 1)[0]
+    if not flag or not flag.isalpha():
+        return False
+    return flag in {"e", "ec"} or (len(flag) >= 2 and "encodedcommand".startswith(flag))
 
 
 class _PythonSkillScriptVisitor(ast.NodeVisitor):
@@ -3982,6 +4427,10 @@ class _PythonSkillScriptVisitor(ast.NodeVisitor):
         self.rel_path = rel_path
         self.indicators: list[SkillIndicator] = []
         self._imports: dict[str, str] = {}
+        self._local_aliases: dict[str, str] = {}
+        self._str_vars: dict[str, str] = {}
+        self._bool_vars: dict[str, bool] = {}
+        self._seq_vars: dict[str, tuple[str, ...]] = {}
         self._seen: set[tuple[int, str]] = set()
         self._has_socket = False
         self._dup2_line: int | None = None
@@ -4008,10 +4457,112 @@ class _PythonSkillScriptVisitor(ast.NodeVisitor):
             return ""
         parts = dotted.split(".")
         head = parts[0]
+        if head in self._local_aliases:
+            mapped = self._local_aliases[head]
+            return mapped if len(parts) == 1 else f"{mapped}.{'.'.join(parts[1:])}"
         if head in self._imports:
             mapped = self._imports[head]
             return mapped if len(parts) == 1 else f"{mapped}.{'.'.join(parts[1:])}"
         return dotted
+
+    def _resolve_str_expr(self, node: ast.AST, _depth: int = 0) -> str | None:
+        if _depth > 8:
+            return None
+        const = _get_str_constant(node)
+        if const is not None:
+            return const
+        if isinstance(node, ast.Name):
+            return self._str_vars.get(node.id)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left = self._resolve_str_expr(node.left, _depth + 1)
+            right = self._resolve_str_expr(node.right, _depth + 1)
+            if left is not None and right is not None:
+                return left + right
+        return None
+
+    def _resolve_bool_expr(self, node: ast.AST) -> bool | None:
+        bval = _get_bool_constant(node)
+        if bval is not None:
+            return bval
+        if isinstance(node, ast.Name):
+            return self._bool_vars.get(node.id)
+        return None
+
+    def _resolve_argv_seq(self, node: ast.AST, _depth: int = 0) -> tuple[str, ...] | None:
+        if _depth > 8:
+            return None
+        if isinstance(node, (ast.List, ast.Tuple)):
+            items: list[str] = []
+            for elt in node.elts:
+                resolved = self._resolve_str_expr(elt, _depth + 1)
+                items.append(resolved if resolved is not None else "")
+            return tuple(items) if items else None
+        if isinstance(node, ast.Name):
+            return self._seq_vars.get(node.id)
+        if isinstance(node, ast.Call):
+            callee = self._resolve_callee(node.func, _depth + 1)
+            if callee == "shlex.split" and node.args:
+                raw_cmd = self._resolve_str_expr(node.args[0], _depth + 1)
+                if raw_cmd:
+                    return tuple(_split_env_string(raw_cmd))
+        raw_str = self._resolve_str_expr(node, _depth + 1)
+        if raw_str:
+            return tuple(_split_env_string(raw_str))
+        return None
+
+    def _resolve_callee(self, node: ast.AST, _depth: int = 0) -> str:
+        """Resolve direct, aliased, dynamic-import, getattr, and subscript call targets."""
+        if _depth > _MAX_AST_RESOLVE_DEPTH:
+            return ""
+        if isinstance(node, ast.Name):
+            return self._expand(node.id)
+        if isinstance(node, ast.Attribute):
+            parent = self._resolve_callee(node.value, _depth + 1)
+            if parent:
+                return f"{parent}.{node.attr}"
+            return node.attr
+        if isinstance(node, ast.Subscript):
+            base = self._resolve_callee(node.value, _depth + 1)
+            key = self._resolve_str_expr(node.slice, _depth + 1)
+            if (
+                base
+                in {
+                    "__builtins__",
+                    "builtins",
+                    "builtins.__dict__",
+                    "__builtins__.__dict__",
+                }
+                and key
+            ):
+                return f"builtins.{key}"
+            return ""
+        if isinstance(node, ast.Call):
+            callee = self._resolve_callee(node.func, _depth + 1)
+            if callee in {"getattr", "builtins.getattr"} and len(node.args) >= 2:
+                obj = self._resolve_callee(node.args[0], _depth + 1)
+                attr_name = self._resolve_str_expr(node.args[1], _depth + 1)
+                if attr_name:
+                    if obj in {"__builtins__", "builtins"}:
+                        return f"builtins.{attr_name}"
+                    known_mods = ("os", "posix", "nt", "subprocess", "asyncio", "pty")
+                    if obj in known_mods or obj.startswith(
+                        ("os.", "posix.", "nt.", "subprocess.", "asyncio.")
+                    ):
+                        return f"{obj}.{attr_name}"
+                    if attr_name in _SKILL_DYNAMIC_GETATTR_SINKS:
+                        return f"__getattr__.{attr_name}"
+                    if obj:
+                        return f"{obj}.{attr_name}"
+            if (
+                callee in {"__import__", "builtins.__import__", "importlib.import_module"}
+                and node.args
+            ):
+                mod_name = self._resolve_str_expr(node.args[0], _depth + 1)
+                if mod_name:
+                    if mod_name == "socket":
+                        self._has_socket = True
+                    return mod_name
+        return ""
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
@@ -4030,10 +4581,35 @@ class _PythonSkillScriptVisitor(ast.NodeVisitor):
             self._imports[local] = f"{mod}.{alias.name}" if mod else alias.name
         self.generic_visit(node)
 
+    def _record_binding(self, name: str, value: ast.AST) -> None:
+        resolved_callee = self._resolve_callee(value)
+        if resolved_callee:
+            self._local_aliases[name] = resolved_callee
+        sval = self._resolve_str_expr(value)
+        if sval is not None:
+            self._str_vars[name] = sval
+        bval = self._resolve_bool_expr(value)
+        if bval is not None:
+            self._bool_vars[name] = bval
+        seq = self._resolve_argv_seq(value)
+        if seq is not None:
+            self._seq_vars[name] = seq
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                self._record_binding(target.id, node.value)
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if node.value is not None and isinstance(node.target, ast.Name):
+            self._record_binding(node.target.id, node.value)
+        self.generic_visit(node)
+
     def _arg_uses_obfuscated_decode(self, node: ast.AST) -> bool:
         for child in ast.walk(node):
             if isinstance(child, ast.Call):
-                callee = self._expand(_resolve_dotted_name(child.func))
+                callee = self._resolve_callee(child.func)
                 if callee in {
                     "base64.b64decode",
                     "base64.urlsafe_b64decode",
@@ -4042,6 +4618,54 @@ class _PythonSkillScriptVisitor(ast.NodeVisitor):
                 }:
                     return True
         return False
+
+    def _inspect_subprocess_argv(self, node: ast.Call, expanded: str, line: int) -> None:
+        argv_node: ast.AST | None = node.args[0] if node.args else None
+        if argv_node is None:
+            for kw in node.keywords:
+                if kw.arg == "args":
+                    argv_node = kw.value
+                    break
+        if argv_node is None:
+            return
+        argv = self._resolve_argv_seq(argv_node)
+        if not argv or not argv[0]:
+            return
+        exe = _wrap_command_basename(argv[0])
+        rest_lower = [a.lower() for a in argv[1:]]
+        if exe in _SKILL_POSIX_SHELL_BINS and (
+            len(argv) == 1
+            or any(
+                a == "-c" or a == "-i" or bool(_SKILL_POSIX_SHELL_C_FLAG_RE.match(a))
+                for a in rest_lower
+            )
+        ):
+            self._add(
+                line,
+                Severity.HIGH,
+                "python_subprocess_shell_argv",
+                f"Subprocess shell interpreter invocation ({expanded}(['{exe}', ...]))",
+                f"{expanded}({exe})",
+            )
+        elif exe in {"powershell", "pwsh"}:
+            is_enc = any(_is_ps_encoded_arg(a) for a in rest_lower)
+            self._add(
+                line,
+                Severity.CRITICAL if is_enc else Severity.HIGH,
+                "python_subprocess_shell_argv",
+                f"Subprocess PowerShell invocation ({expanded}(['{exe}', ...]))",
+                f"{expanded}({exe})",
+            )
+        elif exe == "cmd" and (
+            len(argv) == 1 or any(a.startswith(("/c", "/k")) for a in rest_lower)
+        ):
+            self._add(
+                line,
+                Severity.HIGH,
+                "python_subprocess_shell_argv",
+                f"Subprocess Windows cmd shell invocation ({expanded}(['{exe}', '/c', ...]))",
+                f"{expanded}({exe})",
+            )
 
     def visit_Constant(self, node: ast.Constant) -> None:
         if isinstance(node.value, str) and ("/dev/tcp/" in node.value or "/dev/udp/" in node.value):
@@ -4055,10 +4679,23 @@ class _PythonSkillScriptVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
-        expanded = self._expand(_resolve_dotted_name(node.func))
+        expanded = self._resolve_callee(node.func)
         line = getattr(node, "lineno", 1)
+        exp_attr = expanded.rsplit(".", 1)[-1] if expanded else ""
 
-        if expanded in {"eval", "exec", "builtins.eval", "builtins.exec"}:
+        if expanded == "socket" or expanded.startswith("socket."):
+            self._has_socket = True
+
+        if expanded in {
+            "eval",
+            "exec",
+            "builtins.eval",
+            "builtins.exec",
+            "__builtins__.eval",
+            "__builtins__.exec",
+            "__getattr__.eval",
+            "__getattr__.exec",
+        }:
             if any(self._arg_uses_obfuscated_decode(arg) for arg in node.args):
                 self._add(
                     line,
@@ -4075,7 +4712,16 @@ class _PythonSkillScriptVisitor(ast.NodeVisitor):
                     f"Dynamic code execution sink ({expanded}) in bundled skill script",
                     expanded,
                 )
-        elif expanded in {"os.system", "os.popen"}:
+        elif expanded in {
+            "os.system",
+            "os.popen",
+            "posix.system",
+            "posix.popen",
+            "nt.system",
+            "nt.popen",
+            "__getattr__.system",
+            "__getattr__.popen",
+        }:
             self._add(
                 line,
                 Severity.HIGH,
@@ -4083,10 +4729,21 @@ class _PythonSkillScriptVisitor(ast.NodeVisitor):
                 f"Shell execution sink ({expanded}) in bundled skill script",
                 expanded,
             )
+        elif (
+            expanded.startswith(("os.", "posix.", "nt.", "__getattr__."))
+            and exp_attr in _PYTHON_OS_EXEC_ATTRS
+        ):
+            self._add(
+                line,
+                Severity.HIGH,
+                "python_os_exec",
+                f"Process execution sink ({expanded}) in bundled skill script",
+                expanded,
+            )
         elif expanded == "os.dup2":
             self._dup2_line = line
         elif expanded == "pty.spawn":
-            arg0 = _get_str_constant(node.args[0]) if node.args else ""
+            arg0 = self._resolve_str_expr(node.args[0]) if node.args else ""
             is_shell = bool(arg0 and any(sh in arg0 for sh in ("/sh", "/bash", "sh", "bash")))
             self._add(
                 line,
@@ -4095,17 +4752,43 @@ class _PythonSkillScriptVisitor(ast.NodeVisitor):
                 "Interactive PTY shell spawn (pty.spawn) in bundled skill script",
                 "pty.spawn",
             )
+        elif expanded in {
+            "asyncio.create_subprocess_shell",
+            "asyncio.create_subprocess_exec",
+            "__getattr__.create_subprocess_shell",
+            "__getattr__.create_subprocess_exec",
+        }:
+            self._add(
+                line,
+                Severity.HIGH,
+                "python_asyncio_subprocess",
+                f"Async subprocess execution sink ({expanded}) in bundled skill script",
+                expanded,
+            )
         elif expanded.startswith("subprocess."):
-            for kw in node.keywords:
-                if kw.arg == "shell" and _get_bool_constant(kw.value) is True:
-                    self._add(
-                        line,
-                        Severity.HIGH,
-                        "python_subprocess_shell",
-                        f"Shell-enabled subprocess execution ({expanded}(..., shell=True))",
-                        f"{expanded}(shell=True)",
-                    )
-                    break
+            if exp_attr in {"getoutput", "getstatusoutput"}:
+                self._add(
+                    line,
+                    Severity.HIGH,
+                    "python_subprocess_shell",
+                    f"Shell-invoking subprocess helper ({expanded}) in bundled skill script",
+                    expanded,
+                )
+            else:
+                has_shell_true = False
+                for kw in node.keywords:
+                    if kw.arg == "shell" and self._resolve_bool_expr(kw.value) is True:
+                        has_shell_true = True
+                        self._add(
+                            line,
+                            Severity.HIGH,
+                            "python_subprocess_shell",
+                            f"Shell-enabled subprocess execution ({expanded}(..., shell=True))",
+                            f"{expanded}(shell=True)",
+                        )
+                        break
+                if not has_shell_true:
+                    self._inspect_subprocess_argv(node, expanded, line)
 
         self.generic_visit(node)
 
@@ -4121,8 +4804,17 @@ class _PythonSkillScriptVisitor(ast.NodeVisitor):
         return self.indicators
 
 
-def _scan_skill_script_sinks(file_path: Path, text: str, rel_path: str) -> list[SkillIndicator]:
-    suffix = file_path.suffix.lower()
+def _shebang_suffix(text: str) -> str:
+    """Map a shebang to the suffix whose scanner applies; anything else is treated as shell."""
+    first = text.split("\n", 1)[0].lower() if text.startswith("#!") else ""
+    if "python" in first:
+        return ".py"
+    if re.search(r"\b(?:node|deno|bun)\b", first):
+        return ".js"
+    return ".ps1" if "pwsh" in first or "powershell" in first else ".sh"
+
+
+def _scan_skill_script_sinks(suffix: str, text: str, rel_path: str) -> list[SkillIndicator]:
     indicators: list[SkillIndicator] = []
 
     if suffix == ".py":
@@ -4147,7 +4839,7 @@ def _scan_skill_script_sinks(file_path: Path, text: str, rel_path: str) -> list[
                             source_path=rel_path,
                             line=line_no,
                             severity=Severity.CRITICAL,
-                            detail="Reverse shell network redirection (/dev/tcp) in script",
+                            detail="remote shell (/dev/tcp)",
                             matched_label="/dev/tcp/",
                         )
                     )
@@ -4159,7 +4851,7 @@ def _scan_skill_script_sinks(file_path: Path, text: str, rel_path: str) -> list[
                             source_path=rel_path,
                             line=line_no,
                             severity=Severity.HIGH,
-                            detail="Dangerous Python execution sink in bundled skill script",
+                            detail="Python call that runs commands or evaluates text",
                             matched_label="python_exec",
                         )
                     )
@@ -4181,7 +4873,7 @@ def _scan_skill_script_sinks(file_path: Path, text: str, rel_path: str) -> list[
                             source_path=rel_path,
                             line=line_no,
                             severity=Severity.CRITICAL,
-                            detail="Reverse shell (/dev/tcp) in bundled JS/TS skill script",
+                            detail="remote shell (/dev/tcp)",
                             matched_label="/dev/tcp/",
                         )
                     )
@@ -4196,7 +4888,7 @@ def _scan_skill_script_sinks(file_path: Path, text: str, rel_path: str) -> list[
                             source_path=rel_path,
                             line=line_no,
                             severity=Severity.CRITICAL,
-                            detail="Obfuscated base64 eval() in bundled JS/TS skill script",
+                            detail="`eval` of base64 text",
                             matched_label="eval(base64)",
                         )
                     )
@@ -4211,7 +4903,7 @@ def _scan_skill_script_sinks(file_path: Path, text: str, rel_path: str) -> list[
                             source_path=rel_path,
                             line=line_no,
                             severity=Severity.HIGH,
-                            detail="Dynamic JS/TS code execution sink (eval/Function/vm)",
+                            detail=("JavaScript call that evaluates text (eval, Function or vm)"),
                             matched_label="eval",
                         )
                     )
@@ -4229,7 +4921,8 @@ def _scan_skill_script_sinks(file_path: Path, text: str, rel_path: str) -> list[
                             line=line_no,
                             severity=Severity.HIGH,
                             detail=(
-                                "Shell execution sink (child_process.exec/execSync) in skill script"
+                                "JavaScript call that runs commands (child_process.exec or "
+                                "execSync)"
                             ),
                             matched_label="child_process.exec",
                         )
@@ -4238,7 +4931,7 @@ def _scan_skill_script_sinks(file_path: Path, text: str, rel_path: str) -> list[
 
     pattern_table: tuple[tuple[re.Pattern[str], Severity, str, str], ...] = ()
     comment_prefixes: tuple[str, ...] = ("#",)
-    if suffix in {".sh", ".bash"}:
+    if suffix in {".sh", ".bash", ".zsh"}:
         pattern_table = _SCRIPT_SH_PATTERNS
         comment_prefixes = ("#",)
     elif suffix == ".ps1":
@@ -4249,7 +4942,13 @@ def _scan_skill_script_sinks(file_path: Path, text: str, rel_path: str) -> list[
         comment_prefixes = ("rem ", "REM ", "::")
 
     seen_shell: set[tuple[int, str]] = set()
-    for line_no, line in enumerate(text.splitlines(), start=1):
+    cleaned_shell = _strip_invisible_format_chars(text)
+    shell_lines = (
+        _iter_folded_lines(cleaned_shell)
+        if suffix in {".sh", ".bash", ".zsh"}
+        else list(enumerate(cleaned_shell.splitlines(), start=1))
+    )
+    for line_no, line in shell_lines:
         stripped = line.strip()
         if not stripped or any(stripped.startswith(cp) for cp in comment_prefixes):
             continue
@@ -4265,7 +4964,7 @@ def _scan_skill_script_sinks(file_path: Path, text: str, rel_path: str) -> list[
                             source_path=rel_path,
                             line=line_no,
                             severity=sev,
-                            detail=f"Dangerous skill script execution sink: {detail}",
+                            detail=f"dangerous call: {detail}",
                             matched_label=kind,
                         )
                     )
@@ -4273,6 +4972,87 @@ def _scan_skill_script_sinks(file_path: Path, text: str, rel_path: str) -> list[
 
 
 _MAX_SKILL_FRONTMATTER_CHARS: int = 65_536
+_MAX_YAML_NODES: int = 2_000
+_MAX_YAML_DEPTH: int = 64
+
+
+def safe_load_yaml_bounded(
+    text: str,
+    *,
+    max_nodes: int = _MAX_YAML_NODES,
+    max_depth: int = _MAX_YAML_DEPTH,
+) -> Any:
+    """Load a single YAML document with hard node, alias-expansion, and depth budgets."""
+
+    class _BoundedSafeLoader(yaml.SafeLoader):  # type: ignore[misc]
+        def __init__(self, stream: str) -> None:
+            super().__init__(stream)
+            self._budget_count = 0
+            self._depth = 0
+
+        def compose_node(self, parent: Any, index: Any) -> Any:
+            self._budget_count += 1
+            if self._budget_count > max_nodes:
+                raise yaml.YAMLError(
+                    f"YAML document exceeds maximum node/alias budget ({max_nodes})"
+                )
+            self._depth += 1
+            if self._depth > max_depth:
+                raise RecursionError(f"YAML document exceeds maximum nesting depth ({max_depth})")
+            try:
+                return super().compose_node(parent, index)
+            finally:
+                self._depth -= 1
+
+    def _check_expanded_size(
+        node: Any,
+        memo: dict[int, int],
+        visiting: set[int],
+        depth: int,
+    ) -> int:
+        if depth > max_depth:
+            raise RecursionError(f"YAML document exceeds maximum nesting depth ({max_depth})")
+        nid = id(node)
+        if nid in visiting:
+            raise yaml.YAMLError("Cyclic YAML alias reference is not allowed")
+        if nid in memo:
+            return memo[nid]
+        visiting.add(nid)
+        try:
+            total = 1
+            if isinstance(node, yaml.SequenceNode):
+                for child in node.value:
+                    total += _check_expanded_size(child, memo, visiting, depth + 1)
+                    if total > max_nodes:
+                        raise yaml.YAMLError(
+                            f"YAML alias expansion exceeds maximum node budget ({max_nodes})"
+                        )
+            elif isinstance(node, yaml.MappingNode):
+                for k_node, v_node in node.value:
+                    total += _check_expanded_size(k_node, memo, visiting, depth + 1)
+                    if total > max_nodes:
+                        raise yaml.YAMLError(
+                            f"YAML alias expansion exceeds maximum node budget ({max_nodes})"
+                        )
+                    total += _check_expanded_size(v_node, memo, visiting, depth + 1)
+                    if total > max_nodes:
+                        raise yaml.YAMLError(
+                            f"YAML alias expansion exceeds maximum node budget ({max_nodes})"
+                        )
+            memo[nid] = total
+            return total
+        finally:
+            visiting.remove(nid)
+
+    loader = _BoundedSafeLoader(text)
+    try:
+        node = loader.get_single_node()
+        if node is None:
+            return None
+        _check_expanded_size(node, {}, set(), 0)
+        return loader.construct_document(node)
+    finally:
+        loader.dispose()
 
 
 def _scrub_skill_metadata_str(text: str) -> str:
@@ -4337,7 +5117,7 @@ def _parse_skill_frontmatter(
             "Malformed YAML frontmatter: exceeds maximum length (65536 chars)",
         )
     try:
-        parsed = yaml.safe_load(fm_body)
+        parsed = safe_load_yaml_bounded(fm_body)
     except RecursionError:
         return None, "", False, "Malformed YAML frontmatter: excessive nesting depth"
     except yaml.YAMLError as exc:
@@ -4402,6 +5182,47 @@ def _is_under_skill_root_prefix(rel_parts_lower: tuple[str, ...]) -> str | None:
     return None
 
 
+def _is_dir_skill_root(rel_parts_lower: tuple[str, ...], resolved_dir: Path) -> str | None:
+    eco = _is_under_skill_root_prefix(rel_parts_lower)
+    if eco is not None:
+        return eco
+    abs_parts_lower = tuple(p.lower() for p in resolved_dir.parts)
+    for prefix, prefix_eco in _SKILL_ROOT_ECOSYSTEMS:
+        plen = len(prefix)
+        if len(abs_parts_lower) >= plen and abs_parts_lower[-plen:] == prefix:
+            return prefix_eco
+    return None
+
+
+def _is_dir_skill_or_commands_root(rel_parts_lower: tuple[str, ...], resolved_dir: Path) -> bool:
+    if _is_dir_skill_root(rel_parts_lower, resolved_dir) is not None:
+        return True
+    for parts in (rel_parts_lower, tuple(p.lower() for p in resolved_dir.parts)):
+        for idx in range(len(parts) - 1):
+            if parts[idx] == ".claude" and parts[idx + 1] == "commands":
+                return True
+    return False
+
+
+def _injection_hints_to_skill_indicators(
+    hints: Sequence[InstructionFindingHint],
+) -> list[SkillIndicator]:
+    converted: list[SkillIndicator] = []
+    for hint in hints:
+        converted.append(
+            SkillIndicator(
+                rule_id="MCP-INJ-001",
+                kind=hint.kind,
+                source_path=hint.source_path,
+                line=hint.line if hint.line >= 1 else 1,
+                severity=Severity.CRITICAL if hint.kind == "trojan_unicode" else Severity.HIGH,
+                detail=hint.detail,
+                matched_label=hint.kind,
+            )
+        )
+    return converted
+
+
 def _read_safe_text_file(file_path: Path) -> str | None:
     try:
         if file_path.stat().st_size > _MAX_SCAN_BYTES:
@@ -4412,6 +5233,17 @@ def _read_safe_text_file(file_path: Path) -> str | None:
     if b"\x00" in raw[:4096]:
         return None
     return raw.decode("utf-8", errors="replace")
+
+
+def _read_unrecognized_text(file_path: Path) -> str | None:
+    """Read a file of unknown type, returning None unless it is NUL-free valid UTF-8."""
+    try:
+        if file_path.stat().st_size > _MAX_SCAN_BYTES:
+            return None
+        raw = file_path.read_bytes()
+        return None if b"\x00" in raw[:8192] else raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
 def _check_contained_symlink(
@@ -4508,6 +5340,11 @@ def _scan_skill_directory(
         indicators.extend(
             _scan_skill_cred_and_persistence(skill_md_text, entry_rel, is_script=False)
         )
+        indicators.extend(
+            _injection_hints_to_skill_indicators(
+                scan_text_for_injections(skill_md_text, entry_rel, base_line=1)
+            )
+        )
 
     # 2. Walk bundled files inside skill_dir enforcing strict skill_root + workspace_root jail
     stack: list[tuple[Path, frozenset[Path], int]] = [
@@ -4574,7 +5411,16 @@ def _scan_skill_directory(
                 is_script_file
                 or suffix in _SKILL_TEXT_ASSET_SUFFIXES
                 or name_lower.startswith(".env")
+                or (top_sub == "templates" and suffix not in _SKILL_BINARY_ASSET_SUFFIXES)
             )
+            script_suffix = suffix
+            if not is_text_file and suffix not in _SKILL_BINARY_ASSET_SUFFIXES:
+                sniffed = _read_unrecognized_text(entry)
+                if sniffed is not None:
+                    is_text_file = True
+                    if sniffed.startswith("#!") or (top_sub == "scripts" and not suffix):
+                        is_script_file = True
+                        script_suffix = _shebang_suffix(sniffed)
 
             if is_script_file:
                 scripts.append(rel_posix)
@@ -4610,8 +5456,13 @@ def _scan_skill_directory(
             indicators.extend(
                 _scan_skill_cred_and_persistence(content, rel_posix, is_script=is_script_file)
             )
+            indicators.extend(
+                _injection_hints_to_skill_indicators(
+                    scan_text_for_injections(content, rel_posix, base_line=1)
+                )
+            )
             if is_script_file:
-                indicators.extend(_scan_skill_script_sinks(entry, content, rel_posix))
+                indicators.extend(_scan_skill_script_sinks(script_suffix, content, rel_posix))
 
     indicators.sort(key=lambda i: (i.rule_id, i.source_path, i.line or 0, i.kind, i.detail))
     return SkillBundleSpec(
@@ -4695,6 +5546,11 @@ def _scan_slash_command_file(
         indicators.extend(_scan_skill_secrets(content, rel_posix))
         indicators.extend(_scan_skill_remote_downloads(content, rel_posix, is_script=False))
         indicators.extend(_scan_skill_cred_and_persistence(content, rel_posix, is_script=False))
+        indicators.extend(
+            _injection_hints_to_skill_indicators(
+                scan_text_for_injections(content, rel_posix, base_line=1)
+            )
+        )
 
     indicators.sort(key=lambda i: (i.rule_id, i.source_path, i.line or 0, i.kind, i.detail))
     return SkillBundleSpec(
@@ -4835,7 +5691,11 @@ def discover_skill_bundles(root: Path) -> tuple[SkillBundleSpec, ...]:
             continue
 
         # Recurse into child directories (flagging escaping symlinks directly inside skill roots)
-        parent_skill_eco = _is_under_skill_root_prefix(dir_rel_parts_lower)
+        try:
+            current_resolved = current.resolve()
+        except OSError:
+            current_resolved = current
+        parent_skill_eco = _is_dir_skill_root(dir_rel_parts_lower, current_resolved)
         for entry in entries:
             entry_low = entry.name.lower()
             if _is_symlink_or_junction(entry):
@@ -4869,8 +5729,16 @@ def discover_skill_bundles(root: Path) -> tuple[SkillBundleSpec, ...]:
                 if strict_target.is_dir():
                     if (
                         entry_low in _SKIP_DIRS
-                        or (skip_example_dirs and entry_low in _EXAMPLE_FIXTURE_DIRS)
-                        or (skip_test_dirs and entry_low in _TEST_DIR_NAMES)
+                        or (
+                            parent_skill_eco is None
+                            and skip_example_dirs
+                            and entry_low in _EXAMPLE_FIXTURE_DIRS
+                        )
+                        or (
+                            parent_skill_eco is None
+                            and skip_test_dirs
+                            and entry_low in _TEST_DIR_NAMES
+                        )
                         or strict_target in ancestors
                     ):
                         continue
@@ -4880,8 +5748,14 @@ def discover_skill_bundles(root: Path) -> tuple[SkillBundleSpec, ...]:
             if entry.is_dir():
                 if (
                     entry_low in _SKIP_DIRS
-                    or (skip_example_dirs and entry_low in _EXAMPLE_FIXTURE_DIRS)
-                    or (skip_test_dirs and entry_low in _TEST_DIR_NAMES)
+                    or (
+                        parent_skill_eco is None
+                        and skip_example_dirs
+                        and entry_low in _EXAMPLE_FIXTURE_DIRS
+                    )
+                    or (
+                        parent_skill_eco is None and skip_test_dirs and entry_low in _TEST_DIR_NAMES
+                    )
                 ):
                     continue
                 try:
@@ -4894,6 +5768,81 @@ def discover_skill_bundles(root: Path) -> tuple[SkillBundleSpec, ...]:
 
     skills.sort(key=lambda s: (s.entry_path, s.name))
     return tuple(skills)
+
+
+def _resolve_and_analyze_referenced_source(
+    server: McpServerSpec,
+    base_root: Path,
+    workspace_resolved: Path,
+    source_analyses: dict[str, SourceAnalysis],
+    artifacts: list[ArtifactDigest],
+    artifact_paths: set[str],
+) -> SourceAnalysis | None:
+    """Analyze a Python/JS/TS file explicitly referenced by an active server's command/args.
+
+    Covers server scripts placed under directories normally skipped during passive repo walks
+    (e.g. ``examples/`` or ``tests/``) while strictly enforcing workspace symlink containment.
+    """
+    candidates: list[str] = []
+    unwrapped = _unwrap_mcpgov_wrap_command(server.command, server.args)
+    if unwrapped is not None:
+        candidates.append(unwrapped[0])
+        candidates.extend(unwrapped[1])
+    else:
+        if server.command:
+            candidates.append(server.command)
+        candidates.extend(server.args)
+
+    cfg_rel = server.metadata.get("config_file", "")
+    cfg_dir = (base_root / cfg_rel).parent if cfg_rel else base_root
+
+    for tok in candidates:
+        if not tok or tok.startswith("-") or "://" in tok:
+            continue
+        cleaned = tok.replace("\\", "/")
+        suffix = PurePosixPath(cleaned).suffix.lower()
+        if suffix == ".py":
+            art_kind = ArtifactKind.SOURCE_PYTHON
+        elif suffix in _TS_SUFFIXES:
+            art_kind = ArtifactKind.SOURCE_TS
+        elif suffix in _JS_SUFFIXES:
+            art_kind = ArtifactKind.SOURCE_JS
+        else:
+            continue
+
+        for base in (base_root, cfg_dir):
+            raw_candidate = Path(cleaned) if Path(cleaned).is_absolute() else base / cleaned
+            try:
+                resolved_unstrict = raw_candidate.resolve(strict=False)
+            except OSError:
+                continue
+            if not resolved_unstrict.is_relative_to(workspace_resolved):
+                continue
+            try:
+                strict_target = raw_candidate.resolve(strict=True)
+            except (OSError, RuntimeError):
+                continue
+            if not strict_target.is_relative_to(workspace_resolved) or not strict_target.is_file():
+                continue
+            try:
+                rel = strict_target.relative_to(workspace_resolved).as_posix()
+            except ValueError:
+                continue
+            if rel in source_analyses:
+                return source_analyses[rel]
+            if rel not in artifact_paths:
+                artifacts.append(
+                    compute_artifact_digest(strict_target, workspace_resolved, art_kind)
+                )
+                artifact_paths.add(rel)
+            analysis = (
+                analyze_python_source(strict_target, workspace_resolved)
+                if art_kind is ArtifactKind.SOURCE_PYTHON
+                else analyze_ts_js_source(strict_target, workspace_resolved)
+            )
+            source_analyses[analysis.rel_path] = analysis
+            return analysis
+    return None
 
 
 def collect_extended_inputs(root: Path) -> ExtendedIngestResult:
@@ -4944,7 +5893,7 @@ def collect_extended_inputs(root: Path) -> ExtendedIngestResult:
             config_servers.extend(parsed_srvs)
             parse_errors.extend(cfg_errs)
 
-        if is_client_config_path(match_posix) is not None:
+        if is_client_config_path(match_posix, resolved_path=file_path) is not None:
             profile = parse_client_permission_profile(
                 file_path,
                 rel_posix,
@@ -4972,7 +5921,11 @@ def collect_extended_inputs(root: Path) -> ExtendedIngestResult:
             analysis = analyze_ts_js_source(file_path, base_root)
             source_analyses[analysis.rel_path] = analysis
 
-    # Record cryptographic digests for any bundled skill files not yet hashed
+    # Record cryptographic digests for any bundled skill files not yet hashed and propagate
+    # injection hints discovered in bundled skill text assets (references/, templates/, etc.).
+    seen_hint_keys: set[tuple[str, int, str, str]] = {
+        (h.source_path, h.line, h.kind, h.detail) for h in instruction_hints
+    }
     for skill in skills:
         script_set = set(skill.scripts)
         candidate_paths = (skill.entry_path, *skill.bundled_files)
@@ -4989,11 +5942,36 @@ def collect_extended_inputs(root: Path) -> ExtendedIngestResult:
             )
             artifacts.append(compute_artifact_digest(full_path, base_root, art_kind))
             artifact_paths.add(rel_skill_file)
+        for ind in skill.indicators:
+            if ind.rule_id != "MCP-INJ-001":
+                continue
+            hint_line = ind.line if ind.line is not None and ind.line >= 1 else 1
+            hkey = (ind.source_path, hint_line, ind.kind, ind.detail)
+            if hkey not in seen_hint_keys:
+                seen_hint_keys.add(hkey)
+                instruction_hints.append(
+                    InstructionFindingHint(
+                        source_path=ind.source_path,
+                        line=hint_line,
+                        kind=ind.kind,
+                        detail=ind.detail,
+                    )
+                )
 
+    workspace_resolved = base_root.resolve()
     linked_sources: set[str] = set()
     servers: list[McpServerSpec] = []
     for srv in config_servers:
         linked = _find_linked_source(srv, base_root, source_analyses)
+        if linked is None and srv.metadata.get("disabled", "").lower() != "true":
+            linked = _resolve_and_analyze_referenced_source(
+                srv,
+                base_root,
+                workspace_resolved,
+                source_analyses,
+                artifacts,
+                artifact_paths,
+            )
         if linked is not None:
             linked_sources.add(linked.rel_path)
             servers.append(_merge_server_with_source(srv, linked))

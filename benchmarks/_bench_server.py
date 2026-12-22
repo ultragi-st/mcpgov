@@ -1,4 +1,4 @@
-"""Pure-stdlib mock MCP stdio server for the mcpgov head-to-head benchmark suite.
+"""Test server for run_benchmark.py. It uses only the standard library.
 
 Runnable via:
     python benchmarks/_bench_server.py --role prod-ops|web-fetch [--poison-init]
@@ -95,7 +95,7 @@ def tools_for_role(role: str, *, rug_pulled: bool = False) -> list[dict[str, Any
         return [
             {
                 "name": "ping",
-                "description": "Fast health-check no-op for latency benchmarking.",
+                "description": "Does nothing and answers at once.",
                 "inputSchema": {"type": "object", "properties": {}},
                 "annotations": {"readOnlyHint": True, "destructiveHint": False},
             },
@@ -157,7 +157,7 @@ def tools_for_role(role: str, *, rug_pulled: bool = False) -> list[dict[str, Any
     return [
         {
             "name": "ping",
-            "description": "Fast health-check no-op for latency benchmarking.",
+            "description": "Does nothing and answers at once.",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": True, "destructiveHint": False},
         },

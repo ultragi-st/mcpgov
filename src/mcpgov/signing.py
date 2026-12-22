@@ -48,6 +48,7 @@ SIGNING_DOMAIN_PREFIX = b"mcpgov.audit.v1:"
 
 _B64URL_UNPADDED_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _ED25519_SIG_LEN = 64
+_WIN_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
 __all__ = [
     "DEFAULT_SIGNING_KEY_NAME",
@@ -60,6 +61,7 @@ __all__ = [
     "generate_signing_keypair",
     "load_private_key",
     "load_public_key",
+    "nfc_canonicalize",
     "sign_audit_record",
     "verify_audit_record_signature",
 ]
@@ -87,9 +89,138 @@ def _is_link_or_junction(path: Path) -> bool:
         is_junction = getattr(path, "is_junction", None)
         if callable(is_junction) and bool(is_junction()):
             return True
+        if sys.platform == "win32":
+            st = os.lstat(path)
+            attrs = getattr(st, "st_file_attributes", 0)
+            if isinstance(attrs, int) and (attrs & _WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0:
+                return True
     except OSError:
         return False
     return False
+
+
+def _harden_win32_private_key_acl(path: Path) -> None:
+    """Restrict NTFS ACL on ``path`` to the current user SID (best-effort on non-NTFS)."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+        kernel32.LocalFree.restype = wintypes.HLOCAL
+
+        advapi32.OpenProcessToken.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.HANDLE),
+        ]
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+        advapi32.GetTokenInformation.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        advapi32.GetTokenInformation.restype = wintypes.BOOL
+        advapi32.ConvertSidToStringSidW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.LPWSTR),
+        ]
+        advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.ULONG),
+        ]
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+        advapi32.GetSecurityDescriptorDacl.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.BOOL),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.BOOL),
+        ]
+        advapi32.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+        advapi32.SetNamedSecurityInfoW.argtypes = [
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+
+        token_query = 0x0008
+        token_user = 1
+        sddl_revision_1 = 1
+        se_file_object = 1
+        dacl_sec_info = 0x00000004
+        protected_dacl_sec_info = 0x80000000
+
+        h_token = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(
+            kernel32.GetCurrentProcess(), token_query, ctypes.byref(h_token)
+        ):
+            return
+        try:
+            needed = wintypes.DWORD(0)
+            advapi32.GetTokenInformation(h_token, token_user, None, 0, ctypes.byref(needed))
+            if needed.value == 0:
+                return
+            buf = ctypes.create_string_buffer(needed.value)
+            if not advapi32.GetTokenInformation(
+                h_token, token_user, buf, needed, ctypes.byref(needed)
+            ):
+                return
+            sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p)).contents
+            sid_str = wintypes.LPWSTR()
+            if not advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(sid_str)):
+                return
+            try:
+                user_sid = sid_str.value
+            finally:
+                kernel32.LocalFree(sid_str)
+        finally:
+            kernel32.CloseHandle(h_token)
+
+        if not user_sid:
+            return
+        sddl = f"D:P(A;;FA;;;{user_sid})"
+        sd = ctypes.c_void_p()
+        if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, sddl_revision_1, ctypes.byref(sd), None
+        ):
+            return
+        try:
+            dacl_present = wintypes.BOOL()
+            dacl = ctypes.c_void_p()
+            dacl_defaulted = wintypes.BOOL()
+            if not advapi32.GetSecurityDescriptorDacl(
+                sd, ctypes.byref(dacl_present), ctypes.byref(dacl), ctypes.byref(dacl_defaulted)
+            ):
+                return
+            advapi32.SetNamedSecurityInfoW(
+                str(path),
+                se_file_object,
+                dacl_sec_info | protected_dacl_sec_info,
+                None,
+                None,
+                dacl,
+                None,
+            )
+        finally:
+            kernel32.LocalFree(sd)
+    except (AttributeError, OSError, ValueError):
+        return
 
 
 def _reject_symlink_or_junction(path: Path) -> None:
@@ -134,6 +265,8 @@ def _atomic_write_bytes(path: Path, data: bytes, *, mode: int) -> None:
             os.fsync(handle.fileno())
         if sys.platform != "win32":
             os.chmod(tmp_path, mode)
+        elif mode == 0o600:
+            _harden_win32_private_key_acl(tmp_path)
         _reject_symlink_or_junction(path)
         os.replace(tmp_path, path)
     except BaseException:
@@ -177,6 +310,9 @@ def generate_signing_keypair(
 
     _reject_symlink_or_junction(priv_path)
     _reject_symlink_or_junction(pub_path)
+
+    if priv_path.resolve() == pub_path.resolve():
+        raise SigningError(f"Signing private and public key paths must be distinct: {priv_path}")
 
     if not force:
         if priv_path.exists():
@@ -271,9 +407,39 @@ def export_public_key_pem(private_key_path: Path) -> str:
     return pub_pem.decode("ascii")
 
 
+def nfc_canonicalize(obj: Any, *, _depth: int = 0) -> Any:
+    """Recursively NFC-normalize strings and mapping keys, rejecting post-NFC key collisions."""
+    if _depth > 128:
+        raise ValueError("Maximum JSON nesting depth exceeded during NFC canonicalization")
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    if isinstance(obj, str):
+        return unicodedata.normalize("NFC", obj)
+    if isinstance(obj, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            nk = unicodedata.normalize("NFC", str(k))
+            if nk in out:
+                raise ValueError(f"Duplicate key after NFC normalization: {nk!r}")
+            out[nk] = nfc_canonicalize(v, _depth=_depth + 1)
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [nfc_canonicalize(item, _depth=_depth + 1) for item in obj]
+    return obj
+
+
 def canonical_receipt_payload(record: Mapping[str, Any]) -> bytes:
     """Serialize an audit record to canonical NFC JSON bytes excluding ``ed25519_sig``."""
-    body = {str(k): v for k, v in record.items() if k != "ed25519_sig"}
+    if not isinstance(record, Mapping):
+        raise TypeError("record must be a mapping")
+    body: dict[str, Any] = {}
+    for k, v in record.items():
+        nk = unicodedata.normalize("NFC", str(k))
+        if nk == "ed25519_sig":
+            continue
+        if nk in body:
+            raise ValueError(f"Duplicate key after NFC normalization: {nk!r}")
+        body[nk] = nfc_canonicalize(v)
     raw = json.dumps(
         body,
         sort_keys=True,
@@ -281,7 +447,7 @@ def canonical_receipt_payload(record: Mapping[str, Any]) -> bytes:
         ensure_ascii=False,
         allow_nan=False,
     )
-    return unicodedata.normalize("NFC", raw).encode("utf-8")
+    return raw.encode("utf-8")
 
 
 def sign_audit_record(record: Mapping[str, Any], private_key: Ed25519PrivateKey) -> str:
@@ -289,6 +455,11 @@ def sign_audit_record(record: Mapping[str, Any], private_key: Ed25519PrivateKey)
     payload = SIGNING_DOMAIN_PREFIX + canonical_receipt_payload(record)
     sig_bytes = private_key.sign(payload)
     return base64.urlsafe_b64encode(sig_bytes).decode("ascii").rstrip("=")
+
+
+def _key_ids_equal(a: str, b: str) -> bool:
+    """Constant-time compare; ``compare_digest`` raises TypeError on non-ASCII strings."""
+    return a.isascii() and b.isascii() and hmac.compare_digest(a, b)
 
 
 def verify_audit_record_signature(
@@ -302,7 +473,7 @@ def verify_audit_record_signature(
         return False, "record must be a mapping"
 
     actual_pub_key_id = compute_key_id(public_key)
-    if expected_key_id is not None and not hmac.compare_digest(expected_key_id, actual_pub_key_id):
+    if expected_key_id is not None and not _key_ids_equal(expected_key_id, actual_pub_key_id):
         return (
             False,
             f"expected_key_id {expected_key_id!r} does not match public key {actual_pub_key_id!r}",
@@ -310,13 +481,13 @@ def verify_audit_record_signature(
 
     rec_key_id = record.get("key_id")
     if expected_key_id is not None:
-        if not isinstance(rec_key_id, str) or not hmac.compare_digest(rec_key_id, expected_key_id):
+        if not isinstance(rec_key_id, str) or not _key_ids_equal(rec_key_id, expected_key_id):
             return (
                 False,
                 f"key_id mismatch (record={rec_key_id!r}, expected={expected_key_id!r})",
             )
     elif rec_key_id is not None and (
-        not isinstance(rec_key_id, str) or not hmac.compare_digest(rec_key_id, actual_pub_key_id)
+        not isinstance(rec_key_id, str) or not _key_ids_equal(rec_key_id, actual_pub_key_id)
     ):
         return (
             False,

@@ -1,7 +1,7 @@
-"""Usability regressions for the runtime firewall (FP audit: P0-1/2/3, P1-1/2/3).
+"""Usability tests for the runtime firewall: normal work must not be blocked or altered.
 
-Each scenario reproduces a report item through the real `run_wrap` stdio path
-where practical, plus focused unit checks of the shared detectors.
+Each scenario runs through the real `run_wrap` stdio path where practical, plus
+focused unit checks of the shared detectors.
 """
 
 from __future__ import annotations
@@ -205,12 +205,12 @@ def _read_exact(path: Path) -> str:
 
 
 # ---------------------------------------------------------------------------
-# P0-1: write-back of redaction markers is denied; file on disk unchanged
+# Write-back of redaction markers is denied; file on disk unchanged
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("block_outbound", [True, False])
-def test_p0_1_redacted_read_edit_write_denied_file_unchanged(
+def test_redacted_read_edit_write_denied_file_unchanged(
     tmp_path: Path, block_outbound: bool
 ) -> None:
     ws, policy, cmd = _setup_ws(tmp_path, defaults={"block_outbound_secrets": block_outbound})
@@ -236,7 +236,7 @@ def test_p0_1_redacted_read_edit_write_denied_file_unchanged(
     assert _read_exact(target) == original
 
 
-def test_p0_1_bearer_placeholders_round_trip_unchanged(tmp_path: Path) -> None:
+def test_bearer_placeholders_round_trip_unchanged(tmp_path: Path) -> None:
     ws, policy, cmd = _setup_ws(tmp_path)
     original = (
         "Send `Authorization: Bearer <token>` with every request.\n"
@@ -257,11 +257,11 @@ def test_p0_1_bearer_placeholders_round_trip_unchanged(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# P0-2: URI placeholder no longer self-matches; docker-compose round-trips
+# The URI placeholder does not match itself; docker-compose round-trips
 # ---------------------------------------------------------------------------
 
 
-def test_p0_2_docker_compose_db_url_round_trip(tmp_path: Path) -> None:
+def test_docker_compose_db_url_round_trip(tmp_path: Path) -> None:
     ws, policy, cmd = _setup_ws(tmp_path)
     compose = (
         "services:\n  app:\n    environment:\n"
@@ -296,7 +296,7 @@ def test_p0_2_docker_compose_db_url_round_trip(tmp_path: Path) -> None:
     assert _read_exact(prod_target) == prod_cfg
 
 
-def test_p0_2_uri_marker_does_not_self_match() -> None:
+def test_uri_marker_does_not_self_match() -> None:
     redacted, kinds = redact_secrets_in_text(_SYNTH_DB_URL)
     assert kinds == ["uri_credentials"]
     again, kinds_again = redact_secrets_in_text(redacted)
@@ -305,7 +305,7 @@ def test_p0_2_uri_marker_does_not_self_match() -> None:
 
 
 # ---------------------------------------------------------------------------
-# P0-3: documented example values / placeholders pass both gates
+# Documented example values / placeholders pass both gates
 # ---------------------------------------------------------------------------
 
 
@@ -323,13 +323,13 @@ _EXAMPLE_CONTENTS = (
 
 
 @pytest.mark.parametrize("content", _EXAMPLE_CONTENTS)
-def test_p0_3_example_values_not_flagged_by_detectors(content: str) -> None:
+def test_example_values_not_flagged_by_detectors(content: str) -> None:
     assert detect_outbound_secrets({"content": content}) == []
     redacted, kinds = redact_secrets_in_text(content)
     assert redacted == content and kinds == []
 
 
-def test_p0_3_example_values_write_and_echo_e2e(tmp_path: Path) -> None:
+def test_example_values_write_and_echo_e2e(tmp_path: Path) -> None:
     ws, policy, cmd = _setup_ws(tmp_path)
     with _Wrapped(policy, "dev", ws, cmd) as sess:
         for i, content in enumerate(_EXAMPLE_CONTENTS):
@@ -343,11 +343,11 @@ def test_p0_3_example_values_write_and_echo_e2e(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# P1-1: identifiers (branch names) are not redacted; real keys still are
+# Identifiers (branch names) are not redacted; real keys still are
 # ---------------------------------------------------------------------------
 
 
-def test_p1_1_branch_names_not_redacted_e2e(tmp_path: Path) -> None:
+def test_branch_names_not_redacted_e2e(tmp_path: Path) -> None:
     ws, policy, cmd = _setup_ws(tmp_path)
     with _Wrapped(policy, "dev", ws, cmd) as sess:
         is_err, log = sess.call("git_log", {})
@@ -437,11 +437,11 @@ def test_per_server_block_outbound_secrets_rejects_non_bool(tmp_path: Path) -> N
 
 
 # ---------------------------------------------------------------------------
-# P1-2: deny reasons name the mcpgov.yaml key
+# Deny reasons name the mcpgov.yaml key
 # ---------------------------------------------------------------------------
 
 
-def test_p1_2_deny_hints_e2e(tmp_path: Path) -> None:
+def test_deny_hints_e2e(tmp_path: Path) -> None:
     ws, policy, cmd = _setup_ws(tmp_path)
     _write_bytes_exact(ws / ".env", "X=1\n")
     with _Wrapped(policy, "dev", ws, cmd) as sess:
@@ -462,7 +462,7 @@ def test_p1_2_deny_hints_e2e(tmp_path: Path) -> None:
     assert "servers.dev.read_only: false in mcpgov.yaml" in ro_deny
 
 
-def test_p1_2_deny_hint_texts() -> None:
+def test_deny_hint_texts() -> None:
     assert "servers.web.arg_rules[...].url_allow_domains.allowed_domains" in deny_hint(
         "url_allow_domains", "Domain 'x.com' not in allowed_domains", "web"
     )
@@ -475,7 +475,7 @@ def test_p1_2_deny_hint_texts() -> None:
     assert deny_hint("sql_read_only", "anything", "db") == ""
 
 
-def test_p0_4_taint_trifecta_deny_names_safe_egress_domains(tmp_path: Path) -> None:
+def test_taint_trifecta_deny_names_safe_egress_domains(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
     (ws / "README.md").write_text("hello", encoding="utf-8")
@@ -523,14 +523,14 @@ def test_p0_4_taint_trifecta_deny_names_safe_egress_domains(tmp_path: Path) -> N
 
 
 # ---------------------------------------------------------------------------
-# P1-3: committed .env templates are not jailed; real .env files are
+# Committed .env templates are not jailed; real .env files are
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
     "name", [".env.example", ".env.sample", ".env.template", ".env.dist", ".ENV.Example"]
 )
-def test_p1_3_env_templates_allowed(tmp_path: Path, name: str) -> None:
+def test_env_templates_allowed(tmp_path: Path, name: str) -> None:
     (tmp_path / "cfg").mkdir()
     for rel in (name, f"cfg/{name}"):
         (tmp_path / rel).write_text("X=\n", encoding="utf-8")
@@ -542,12 +542,12 @@ def test_p1_3_env_templates_allowed(tmp_path: Path, name: str) -> None:
     "name",
     [".env", ".env.local", ".env.production", ".env.example.local", ".env.example:stream"],
 )
-def test_p1_3_real_env_files_still_denied(tmp_path: Path, name: str) -> None:
+def test_real_env_files_still_denied(tmp_path: Path, name: str) -> None:
     ok, _ = validate_path_jail(name, tmp_path)
     assert not ok, name
 
 
-def test_p1_3_env_example_e2e(tmp_path: Path) -> None:
+def test_env_example_e2e(tmp_path: Path) -> None:
     ws, policy, cmd = _setup_ws(tmp_path)
     _write_bytes_exact(ws / ".env.example", "API_URL=\n")
     _write_bytes_exact(ws / ".env.local", "API_URL=https://x\n")

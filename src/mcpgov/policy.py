@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import difflib
+import fnmatch
 import hashlib
 import json
 import math
@@ -13,7 +15,6 @@ import shutil
 import sys
 import tempfile
 import tomllib
-import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time
@@ -24,10 +25,16 @@ import yaml  # type: ignore[import-untyped]
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mcpgov.jsonc import loads_jsonc
+from mcpgov.signing import DEFAULT_SIGNING_KEY_NAME, default_signing_key_dir, nfc_canonicalize
 from mcpgov.vault import SECRET_HANDLE_RE
 from mcpgov.wrap import DEFAULT_DENY_GLOBS, load_policy_dict
 
 _GENESIS_SHA256 = "0" * 64
+_WIN_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_DEFAULT_MAX_YAML_NODES = 2_000
+_TIGHTEN_MAX_YAML_NODES = 1_000
+_MAX_YAML_DEPTH = 64
+_TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 # Secret dotenv variants. Committed templates (`.env.example`, `.env.sample`,
 # `.env.template`, `.env.dist`) are deliberately NOT listed: client deny rules have no
@@ -195,17 +202,53 @@ _OPENCLAW_SERVER_HINT_KEYS: frozenset[str] = frozenset(
 )
 
 _PYTHON_INTERPRETER_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?w?|pyw?)$")
+_PY_VERSION_FLAG_RE = re.compile(r"^-\d+(?:\.\d+)*(?:-(?:32|64))?$")
+_PYTHON_SHORT_FLAG_CHARS: frozenset[str] = frozenset("uBEsSIOqPvb")
 _WIN_EXEC_SUFFIXES: tuple[str, ...] = (".exe", ".cmd", ".bat")
 _UV_GLOBAL_VALUE_FLAGS: frozenset[str] = frozenset(
     {
         "--directory",
         "-C",
         "--project",
-        "--config-file",
         "--cache-dir",
         "--color",
         "--python-preference",
         "--python-fetch",
+    }
+)
+_UV_GLOBAL_BOOL_FLAGS: frozenset[str] = frozenset(
+    {
+        "--quiet",
+        "-q",
+        "--verbose",
+        "-v",
+        "--offline",
+        "--no-cache",
+        "--no-config",
+        "--no-progress",
+        "--managed-python",
+        "--no-managed-python",
+        "--no-python-downloads",
+    }
+)
+_UV_DISALLOWED_RUN_FLAGS: frozenset[str] = frozenset(
+    {
+        "--with",
+        "-w",
+        "--with-editable",
+        "--with-requirements",
+        "--with-constraints",
+        "--with-build-constraints",
+        "--from",
+        "--env-file",
+        "--script",
+        "--gui-script",
+        "--config-file",
+        "--index",
+        "--default-index",
+        "--index-url",
+        "--extra-index-url",
+        "--find-links",
         "--allow-insecure-host",
     }
 )
@@ -216,36 +259,37 @@ _UV_RUN_VALUE_FLAGS: frozenset[str] = frozenset(
         "-C",
         "--python",
         "-p",
-        "--with",
-        "-w",
-        "--with-editable",
-        "--with-requirements",
-        "--from",
-        "--env-file",
         "--group",
         "--only-group",
         "--no-group",
         "--extra",
         "--package",
-        "--script",
-        "--config-file",
         "--cache-dir",
-        "--index",
-        "--default-index",
-        "--index-url",
-        "--extra-index-url",
-        "--find-links",
         "--color",
-        "--link-mode",
         "--python-preference",
         "--python-fetch",
-        "--resolution",
-        "--prerelease",
-        "--fork-strategy",
-        "--exclude-newer",
-        "--allow-insecure-host",
-        "--keyring-provider",
-        "--max-runs",
+    }
+)
+_UV_RUN_BOOL_FLAGS: frozenset[str] = frozenset(
+    {
+        "--quiet",
+        "-q",
+        "--verbose",
+        "-v",
+        "--frozen",
+        "--locked",
+        "--offline",
+        "--no-sync",
+        "--no-project",
+        "--isolated",
+        "--no-dev",
+        "--all-extras",
+        "--no-config",
+        "--no-cache",
+        "--refresh",
+        "--managed-python",
+        "--no-managed-python",
+        "--no-python-downloads",
     }
 )
 _WRAP_VALUE_OPTIONS: frozenset[str] = frozenset(
@@ -283,7 +327,12 @@ def _normalize_cmd_name(cmd: str) -> str:
     return name
 
 
-def _find_python_mcpgov_wrap_idx(args: Sequence[str], start: int = 0) -> int | None:
+def _find_python_mcpgov_wrap_idx(
+    args: Sequence[str],
+    start: int = 0,
+    *,
+    allow_py_version_flag: bool = False,
+) -> int | None:
     idx = start
     while idx < len(args):
         tok = args[idx]
@@ -295,13 +344,38 @@ def _find_python_mcpgov_wrap_idx(args: Sequence[str], start: int = 0) -> int | N
             ):
                 return idx + 2
             return None
-        if tok in {"--", "-c", "-"} or not tok.startswith("-"):
+        if tok in {"--", "-c", "-"} or not tok.startswith("-") or tok.startswith("-c"):
             return None
         if tok in {"-W", "-X", "--check-hash-based-pycs"}:
+            if idx + 1 >= len(args):
+                return None
             idx += 2
             continue
-        idx += 1
+        if (len(tok) > 2 and tok[:2] in {"-W", "-X"}) or tok.startswith("--check-hash-based-pycs="):
+            idx += 1
+            continue
+        if idx == start and allow_py_version_flag and _PY_VERSION_FLAG_RE.fullmatch(tok):
+            idx += 1
+            continue
+        if (
+            len(tok) >= 2
+            and tok.startswith("-")
+            and not tok.startswith("--")
+            and all(ch in _PYTHON_SHORT_FLAG_CHARS for ch in tok[1:])
+        ):
+            idx += 1
+            continue
+        return None
     return None
+
+
+def _is_disallowed_uv_option(tok: str) -> bool:
+    opt = tok.split("=", 1)[0]
+    return (
+        opt in _UV_DISALLOWED_RUN_FLAGS
+        or opt.startswith("--with")
+        or (tok.startswith("-w") and not tok.startswith("--"))
+    )
 
 
 def _find_uv_mcpgov_wrap_idx(args: Sequence[str]) -> int | None:
@@ -313,10 +387,17 @@ def _find_uv_mcpgov_wrap_idx(args: Sequence[str]) -> int | None:
             break
         if not tok.startswith("-"):
             return None
+        if _is_disallowed_uv_option(tok):
+            return None
+        opt = tok.split("=", 1)[0]
         if "=" not in tok and tok in _UV_GLOBAL_VALUE_FLAGS:
+            if idx + 1 >= len(args):
+                return None
             idx += 2
-        else:
+        elif ("=" in tok and opt in _UV_GLOBAL_VALUE_FLAGS) or tok in _UV_GLOBAL_BOOL_FLAGS:
             idx += 1
+        else:
+            return None
     else:
         return None
 
@@ -325,21 +406,34 @@ def _find_uv_mcpgov_wrap_idx(args: Sequence[str]) -> int | None:
         if tok == "--":
             idx += 1
             break
-        if tok.startswith("-"):
-            if "=" not in tok and tok in _UV_RUN_VALUE_FLAGS:
-                idx += 2
-            else:
-                idx += 1
-            continue
-        break
+        if not tok.startswith("-"):
+            break
+        if _is_disallowed_uv_option(tok):
+            return None
+        opt = tok.split("=", 1)[0]
+        if "=" not in tok and tok in _UV_RUN_VALUE_FLAGS:
+            if idx + 1 >= len(args):
+                return None
+            idx += 2
+        elif ("=" in tok and opt in _UV_RUN_VALUE_FLAGS) or tok in _UV_RUN_BOOL_FLAGS:
+            idx += 1
+        else:
+            return None
 
     if idx >= len(args):
         return None
-    target_cmd = _normalize_cmd_name(args[idx])
+    raw_target = args[idx]
+    if "/" in raw_target or "\\" in raw_target:
+        return None
+    target_cmd = _normalize_cmd_name(raw_target)
     if target_cmd == "mcpgov" and idx + 1 < len(args) and args[idx + 1] == "wrap":
         return idx + 1
     if _PYTHON_INTERPRETER_RE.fullmatch(target_cmd):
-        return _find_python_mcpgov_wrap_idx(args, start=idx + 1)
+        return _find_python_mcpgov_wrap_idx(
+            args,
+            start=idx + 1,
+            allow_py_version_flag=target_cmd in {"py", "pyw"},
+        )
     return None
 
 
@@ -366,7 +460,9 @@ def parse_mcpgov_wrap_invocation(cmd: str, args: Sequence[str]) -> ParsedWrapInv
         if len(arg_list) >= 1 and arg_list[0] == "wrap":
             wrap_idx = 0
     elif _PYTHON_INTERPRETER_RE.fullmatch(cmd_base):
-        wrap_idx = _find_python_mcpgov_wrap_idx(arg_list)
+        wrap_idx = _find_python_mcpgov_wrap_idx(
+            arg_list, allow_py_version_flag=cmd_base in {"py", "pyw"}
+        )
     elif cmd_base == "uv":
         wrap_idx = _find_uv_mcpgov_wrap_idx(arg_list)
 
@@ -538,6 +634,13 @@ class ServerPolicy(BaseModel):
                 )
         return value
 
+    @field_validator("arg_rules")
+    @classmethod
+    def _validate_arg_rules(cls, value: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        from mcpgov.wrap import validated_arg_rules
+
+        return validated_arg_rules(value, "arg_rules")
+
     @field_validator("env_secrets")
     @classmethod
     def _validate_env_secrets(cls, value: dict[str, str]) -> dict[str, str]:
@@ -583,18 +686,100 @@ class HardenChange(BaseModel):
     summary: str
 
 
+class _BoundedSafeLoader(yaml.SafeLoader):  # type: ignore[misc]
+    """PyYAML SafeLoader with hard composed-node, expanded-alias, and depth budgets."""
+
+    def __init__(
+        self,
+        stream: Any,
+        *,
+        max_nodes: int = _DEFAULT_MAX_YAML_NODES,
+        max_depth: int = _MAX_YAML_DEPTH,
+    ) -> None:
+        super().__init__(stream)
+        self._max_nodes = max_nodes
+        self._max_depth = max_depth
+        self._node_count = 0
+        self._expanded_count = 0
+        self._depth = 0
+        self._node_weights: dict[int, int] = {}
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        self._node_count += 1
+        if self._node_count > self._max_nodes:
+            raise ValueError(f"YAML policy exceeds maximum node/alias budget ({self._max_nodes})")
+        if self.check_event(yaml.AliasEvent):
+            node = super().compose_node(parent, index)
+            weight = self._node_weights.get(id(node))
+            if weight is None:
+                raise ValueError("Cyclic YAML alias is not allowed in policy")
+            self._expanded_count += weight
+            if self._expanded_count > self._max_nodes:
+                raise ValueError(
+                    f"YAML policy exceeds maximum expanded alias budget ({self._max_nodes})"
+                )
+            return node
+
+        self._depth += 1
+        if self._depth > self._max_depth:
+            raise ValueError(f"YAML policy exceeds maximum nesting depth ({self._max_depth})")
+        try:
+            self._expanded_count += 1
+            if self._expanded_count > self._max_nodes:
+                raise ValueError(
+                    f"YAML policy exceeds maximum node/alias budget ({self._max_nodes})"
+                )
+            node = super().compose_node(parent, index)
+        finally:
+            self._depth -= 1
+
+        if isinstance(node, yaml.SequenceNode):
+            weight = 1 + sum(self._node_weights.get(id(child), 1) for child in node.value)
+        elif isinstance(node, yaml.MappingNode):
+            weight = 1 + sum(
+                self._node_weights.get(id(k), 1) + self._node_weights.get(id(v), 1)
+                for k, v in node.value
+            )
+        else:
+            weight = 1
+        self._node_weights[id(node)] = weight
+        return node
+
+
+def _safe_load_yaml_bounded(text: str, *, max_nodes: int = _DEFAULT_MAX_YAML_NODES) -> Any:
+    """Safely parse YAML while enforcing a strict node/alias budget against billion-laughs DoS."""
+    loader = _BoundedSafeLoader(text, max_nodes=max_nodes)
+    try:
+        return loader.get_single_data()
+    finally:
+        loader.dispose()
+
+
+def _json_object_no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
 def load_policy(path: Path) -> PolicyConfig:
     """Load and strictly validate `mcpgov.yaml` into a `PolicyConfig` model."""
+    raw_text = path.read_text(encoding="utf-8")
+    _safe_load_yaml_bounded(raw_text, max_nodes=_DEFAULT_MAX_YAML_NODES)
     raw = load_policy_dict(path)
     return PolicyConfig.model_validate(raw)
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
+def _atomic_write_text(path: Path, content: str, *, root: Path | None = None) -> None:
+    _reject_symlink_or_junction_path(path, root=root)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(content)
+        _reject_symlink_or_junction_path(path, root=root)
         os.replace(tmp_name, path)
     except Exception:
         with contextlib.suppress(OSError):
@@ -656,33 +841,80 @@ def _extract_server_info(spec: Any) -> dict[str, Any]:
 
 
 def _is_symlink_or_junction(path: Path) -> bool:
-    is_junc = getattr(path, "is_junction", None)
-    return path.is_symlink() or (callable(is_junc) and bool(is_junc()))
+    try:
+        if path.is_symlink():
+            return True
+        is_junc = getattr(path, "is_junction", None)
+        if callable(is_junc) and bool(is_junc()):
+            return True
+        if sys.platform == "win32":
+            st = os.lstat(path)
+            attrs = getattr(st, "st_file_attributes", 0)
+            if isinstance(attrs, int) and (attrs & _WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0:
+                return True
+    except OSError:
+        return False
+    return False
 
 
-def _reject_symlink_or_junction_path(raw_path: Path) -> Path:
-    """Reject symlinks/junctions anywhere along ``raw_path`` and return an absolute Path."""
+def _reject_symlink_or_junction_path(
+    raw_path: Path,
+    root: Path | None = None,
+) -> Path:
+    """Reject symlinks/junctions along ``raw_path`` and enforce containment in ``root``."""
     expanded = Path(raw_path).expanduser()
+    if root is not None:
+        root_exp = Path(root).expanduser()
+        root_abs = root_exp if root_exp.is_absolute() else (Path.cwd() / root_exp)
+        resolved_root = root_abs.resolve()
+        base = expanded if expanded.is_absolute() else (resolved_root / expanded)
+        try:
+            rel = base.relative_to(resolved_root)
+        except ValueError:
+            try:
+                rel = base.relative_to(root_abs)
+            except ValueError as exc:
+                raise OSError(f"Refusing path outside root {resolved_root}: {raw_path}") from exc
+            walk_start = root_abs
+        else:
+            walk_start = resolved_root
+
+        cur = walk_start
+        for part in rel.parts:
+            if part == "..":
+                raise OSError(f"Refusing parent traversal in path: {raw_path}")
+            cur = cur / part
+            if _is_symlink_or_junction(cur):
+                raise OSError(f"Refusing symlink or junction in MCP config path: {cur}")
+        if _is_symlink_or_junction(base):
+            raise OSError(f"Refusing symlink or junction in MCP config path: {base}")
+        resolved_base = base.resolve()
+        if not resolved_base.is_relative_to(resolved_root):
+            raise OSError(
+                f"Refusing path escaping root {resolved_root}: {raw_path} -> {resolved_base}"
+            )
+        return base
+
     base = expanded if expanded.is_absolute() else (Path.cwd() / expanded)
     os_root_symlinks: frozenset[str] = (
         frozenset({"/var", "/tmp", "/etc"}) if sys.platform == "darwin" else frozenset()
     )
-    cur: Path | None = None
+    cur_anc: Path | None = None
     for part in base.parts:
-        cur = Path(part) if cur is None else (cur / part)
-        if str(cur) in os_root_symlinks:
+        cur_anc = Path(part) if cur_anc is None else (cur_anc / part)
+        if str(cur_anc) in os_root_symlinks:
             continue
-        if _is_symlink_or_junction(cur):
-            raise OSError(f"Refusing symlink or junction in MCP config path: {cur}")
+        if _is_symlink_or_junction(cur_anc):
+            raise OSError(f"Refusing symlink or junction in MCP config path: {cur_anc}")
     if _is_symlink_or_junction(expanded):
         raise OSError(f"Refusing symlink or junction in MCP config path: {expanded}")
     return base
 
 
-def _is_nested_openclaw_servers(mcp_obj: Any) -> bool:
+def _is_nested_openclaw_container(mcp_obj: Any, key: str) -> bool:
     if not isinstance(mcp_obj, Mapping):
         return False
-    nested = mcp_obj.get("servers")
+    nested = mcp_obj.get(key)
     if not isinstance(nested, Mapping):
         return False
     if any(
@@ -691,6 +923,10 @@ def _is_nested_openclaw_servers(mcp_obj: Any) -> bool:
     ):
         return False
     return not nested or any(isinstance(v, Mapping) for v in nested.values())
+
+
+def _is_nested_openclaw_servers(mcp_obj: Any) -> bool:
+    return _is_nested_openclaw_container(mcp_obj, "servers")
 
 
 def detect_workspace_clients(base_dir: Path) -> tuple[str, ...]:
@@ -718,6 +954,7 @@ def detect_workspace_clients(base_dir: Path) -> tuple[str, ...]:
         detected.append("gemini")
     if (
         (base_dir / ".gemini" / "antigravity").exists()
+        or (base_dir / ".gemini" / "config" / "mcp_config.json").is_file()
         or (base_dir / ".agent" / "mcp.json").is_file()
         or (base_dir / ".agent" / "skills").exists()
         or (base_dir / ".agents" / "skills").exists()
@@ -826,17 +1063,49 @@ def _discover_servers_from_file(
     )
     if is_openclaw or container_keys is None:
         mcp_obj = data.get("mcp")
-        if _is_nested_openclaw_servers(mcp_obj):
-            assert isinstance(mcp_obj, Mapping)
-            nested_srvs = mcp_obj.get("servers")
-            if isinstance(nested_srvs, Mapping):
-                _extract_discovered_servers_from_section(
-                    nested_srvs, discovered, source_loc=source_loc
-                )
+        if isinstance(mcp_obj, Mapping):
+            found_nested = False
+            if _is_nested_openclaw_container(mcp_obj, "servers"):
+                nested_srvs = mcp_obj.get("servers")
+                if isinstance(nested_srvs, Mapping):
+                    _extract_discovered_servers_from_section(
+                        nested_srvs, discovered, source_loc=source_loc
+                    )
+                    found_nested = True
+            if _is_nested_openclaw_container(mcp_obj, "mcpServers"):
+                nested_mcp_srvs = mcp_obj.get("mcpServers")
+                if isinstance(nested_mcp_srvs, Mapping):
+                    _extract_discovered_servers_from_section(
+                        nested_mcp_srvs, discovered, source_loc=source_loc
+                    )
+                    found_nested = True
+            if not found_nested and is_openclaw and _looks_like_mcp_servers_map(mcp_obj):
+                _extract_discovered_servers_from_section(mcp_obj, discovered, source_loc=source_loc)
+        if is_openclaw:
             root_mcp_srvs = data.get("mcpServers")
             if isinstance(root_mcp_srvs, Mapping):
                 _extract_discovered_servers_from_section(
                     root_mcp_srvs, discovered, source_loc=source_loc
+                )
+            root_srvs = data.get("servers")
+            if isinstance(root_srvs, Mapping) and _looks_like_mcp_servers_map(root_srvs):
+                _extract_discovered_servers_from_section(
+                    root_srvs, discovered, source_loc=source_loc
+                )
+            return
+        if isinstance(mcp_obj, Mapping) and (
+            _is_nested_openclaw_container(mcp_obj, "servers")
+            or _is_nested_openclaw_container(mcp_obj, "mcpServers")
+        ):
+            root_mcp_srvs = data.get("mcpServers")
+            if isinstance(root_mcp_srvs, Mapping):
+                _extract_discovered_servers_from_section(
+                    root_mcp_srvs, discovered, source_loc=source_loc
+                )
+            root_srvs = data.get("servers")
+            if isinstance(root_srvs, Mapping) and _looks_like_mcp_servers_map(root_srvs):
+                _extract_discovered_servers_from_section(
+                    root_srvs, discovered, source_loc=source_loc
                 )
             return
 
@@ -861,7 +1130,7 @@ def discover_extra_config_servers(extra_mcp_configs: Sequence[Path]) -> list[dic
         cfg_path = _reject_symlink_or_junction_path(raw_cfg)
         if not cfg_path.is_file():
             raise FileNotFoundError(f"Extra MCP config not found: {cfg_path}")
-        _discover_servers_from_file(cfg_path, discovered, check_openclaw_nested=True)
+        _discover_servers_from_file(cfg_path, discovered)
     return [discovered[k] for k in sorted(discovered)]
 
 
@@ -877,15 +1146,18 @@ def _discover_config_servers(target: Path) -> list[dict[str, Any]]:
         (target / ".roo" / "mcp.json", ("mcpServers", "servers"), False),
         (target / ".gemini" / "settings.json", ("mcpServers",), False),
         (target / ".gemini" / "antigravity" / "mcp_config.json", ("mcpServers", "servers"), False),
+        (target / ".gemini" / "config" / "mcp_config.json", ("mcpServers", "servers"), False),
         (target / ".agent" / "mcp.json", ("mcpServers", "servers"), False),
         (target / "opencode.json", ("mcp", "mcpServers"), False),
         (target / "opencode.jsonc", ("mcp", "mcpServers"), False),
-        (target / "openclaw.json", ("mcpServers",), True),
-        (target / ".openclaw" / "openclaw.json", ("mcpServers",), True),
-        (target / ".openclaw" / "mcp.json", ("mcpServers",), True),
+        (target / "openclaw.json", ("mcpServers", "servers"), True),
+        (target / ".openclaw" / "openclaw.json", ("mcpServers", "servers"), True),
+        (target / ".openclaw" / "mcp.json", ("mcpServers", "servers"), True),
     )
     for cfg_path, keys, is_openclaw in json_configs:
-        if _is_symlink_or_junction(cfg_path):
+        try:
+            _reject_symlink_or_junction_path(cfg_path, root=target)
+        except OSError:
             continue
         _discover_servers_from_file(
             cfg_path,
@@ -895,8 +1167,11 @@ def _discover_config_servers(target: Path) -> list[dict[str, Any]]:
         )
 
     for toml_path in (target / ".codex" / "config.toml", target / "codex.toml"):
-        if not _is_symlink_or_junction(toml_path):
-            _discover_servers_from_file(toml_path, discovered, ("mcp_servers", "mcpServers"))
+        try:
+            _reject_symlink_or_junction_path(toml_path, root=target)
+        except OSError:
+            continue
+        _discover_servers_from_file(toml_path, discovered, ("mcp_servers", "mcpServers"))
 
     return [discovered[k] for k in sorted(discovered)]
 
@@ -1157,7 +1432,8 @@ def init_policy(target: Path, server_specs: Sequence[Any] = ()) -> str:
     return "\n".join([*header_lines, *top_lines, *server_lines]) + "\n"
 
 
-def _load_json_dict(path: Path) -> tuple[str, dict[str, Any]]:
+def _load_json_dict(path: Path, *, root: Path | None = None) -> tuple[str, dict[str, Any]]:
+    _reject_symlink_or_junction_path(path, root=root)
     if not path.exists():
         return "", {}
     old_text = path.read_text(encoding="utf-8")
@@ -1175,7 +1451,7 @@ def _canonical_json_text(data: Mapping[str, Any]) -> str:
 
 def _harden_claude(target: Path, write: bool) -> HardenChange:
     path = target / ".claude" / "settings.json"
-    old_text, data = _load_json_dict(path)
+    old_text, data = _load_json_dict(path, root=target)
     updated = json.loads(json.dumps(data))
 
     perms = updated.get("permissions")
@@ -1212,33 +1488,31 @@ def _harden_claude(target: Path, write: bool) -> HardenChange:
     sandbox["enabled"] = True
     updated["sandbox"] = sandbox
 
-    new_text = _canonical_json_text(updated)
-    diff = _make_unified_diff(".claude/settings.json", old_text, new_text)
-    changed = bool(diff)
-    applied = False
-    if changed and write:
-        _atomic_write_text(path, new_text)
-        applied = True
-    return HardenChange(
-        path=path,
-        client="claude",
-        changed=changed,
-        diff=diff,
-        applied=applied,
+    return _finalize_json_harden(
+        path,
+        ".claude/settings.json",
+        "claude",
+        old_text,
+        data,
+        updated,
+        write=write,
         summary="Hardened .claude/settings.json permissions, sandbox, and MCP auto-enable flags",
+        root=target,
     )
 
 
 def _harden_opencode(target: Path, write: bool) -> HardenChange:
     json_path = target / "opencode.json"
     jsonc_path = target / "opencode.jsonc"
-    if not json_path.exists() and jsonc_path.is_file():
+    if _is_symlink_or_junction(json_path):
+        _reject_symlink_or_junction_path(json_path, root=target)
+    if not json_path.exists() and (jsonc_path.is_file() or _is_symlink_or_junction(jsonc_path)):
         path = jsonc_path
         rel_label = "opencode.jsonc"
     else:
         path = json_path
         rel_label = "opencode.json"
-    old_text, data = _load_json_dict(path)
+    old_text, data = _load_json_dict(path, root=target)
     updated = json.loads(json.dumps(data))
 
     perm = updated.get("permission")
@@ -1297,7 +1571,12 @@ def _harden_opencode(target: Path, write: bool) -> HardenChange:
         updated,
         write=write,
         summary=f"Hardened {rel_label} permissions, secret denies, and external_directory",
+        root=target,
     )
+
+
+def _format_toml_string(val: str) -> str:
+    return json.dumps(val, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
 def _format_toml_value(val: Any) -> str:
@@ -1316,7 +1595,7 @@ def _format_toml_value(val: Any) -> str:
     if isinstance(val, (date, time)):
         return val.isoformat()
     if isinstance(val, str):
-        return json.dumps(val, ensure_ascii=False)
+        return _format_toml_string(val)
     if isinstance(val, Mapping):
         inner = ", ".join(
             f"{_format_toml_key(str(k))} = {_format_toml_value(v)}" for k, v in val.items()
@@ -1328,9 +1607,9 @@ def _format_toml_value(val: Any) -> str:
 
 
 def _format_toml_key(key: str) -> str:
-    if key and all(c.isalnum() or c in ("_", "-") for c in key):
+    if _TOML_BARE_KEY_RE.fullmatch(key):
         return key
-    return json.dumps(key, ensure_ascii=False)
+    return _format_toml_string(key)
 
 
 def _is_array_of_tables(val: Any) -> bool:
@@ -1370,7 +1649,9 @@ def _dump_toml(data: Mapping[str, Any]) -> str:
                 _emit_table(item, (*prefix, k), is_array_item=True)
 
     _emit_table(data, ())
-    return "\n".join(lines).rstrip() + "\n"
+    rendered = "\n".join(lines).rstrip() + "\n"
+    tomllib.loads(rendered)
+    return rendered
 
 
 _CODEX_UNSAFE_APPROVAL_POLICIES: frozenset[str | None] = frozenset(
@@ -1395,12 +1676,15 @@ def _harden_codex_permissions_table(perms: dict[str, Any]) -> None:
 def _harden_codex(target: Path, write: bool) -> HardenChange:
     default_path = target / ".codex" / "config.toml"
     alt_path = target / "codex.toml"
-    if not default_path.exists() and alt_path.is_file():
+    if _is_symlink_or_junction(default_path):
+        _reject_symlink_or_junction_path(default_path, root=target)
+    if not default_path.exists() and (alt_path.is_file() or _is_symlink_or_junction(alt_path)):
         path = alt_path
         rel_label = "codex.toml"
     else:
         path = default_path
         rel_label = ".codex/config.toml"
+    _reject_symlink_or_junction_path(path, root=target)
     old_text = path.read_text(encoding="utf-8") if path.exists() else ""
     data: dict[str, Any] = tomllib.loads(old_text) if old_text.strip() else {}
 
@@ -1445,7 +1729,7 @@ def _harden_codex(target: Path, write: bool) -> HardenChange:
     changed = bool(diff)
     applied = False
     if changed and write:
-        _atomic_write_text(path, new_text)
+        _atomic_write_text(path, new_text, root=target)
         applied = True
     return HardenChange(
         path=path,
@@ -1459,7 +1743,7 @@ def _harden_codex(target: Path, write: bool) -> HardenChange:
 
 def _harden_vscode(target: Path, write: bool) -> HardenChange:
     path = target / ".vscode" / "settings.json"
-    old_text, data = _load_json_dict(path)
+    old_text, data = _load_json_dict(path, root=target)
     updated = json.loads(json.dumps(data))
 
     updated["chat.tools.global.autoApprove"] = False
@@ -1472,20 +1756,16 @@ def _harden_vscode(target: Path, write: bool) -> HardenChange:
         edits_map[glob_pat] = False
     updated["chat.tools.edits.autoApprove"] = edits_map
 
-    new_text = _canonical_json_text(updated)
-    diff = _make_unified_diff(".vscode/settings.json", old_text, new_text)
-    changed = bool(diff)
-    applied = False
-    if changed and write:
-        _atomic_write_text(path, new_text)
-        applied = True
-    return HardenChange(
-        path=path,
-        client="vscode",
-        changed=changed,
-        diff=diff,
-        applied=applied,
+    return _finalize_json_harden(
+        path,
+        ".vscode/settings.json",
+        "vscode",
+        old_text,
+        data,
+        updated,
+        write=write,
         summary="Hardened .vscode/settings.json agent sandbox and autoApprove restrictions",
+        root=target,
     )
 
 
@@ -1499,6 +1779,7 @@ def _finalize_json_harden(
     *,
     write: bool,
     summary: str,
+    root: Path | None = None,
 ) -> HardenChange:
     if path.exists() and updated == original_data:
         return HardenChange(
@@ -1514,7 +1795,7 @@ def _finalize_json_harden(
     changed = bool(diff)
     applied = False
     if changed and write:
-        _atomic_write_text(path, new_text)
+        _atomic_write_text(path, new_text, root=root)
         applied = True
     return HardenChange(
         path=path,
@@ -1532,17 +1813,19 @@ def _harden_cursor(target: Path, write: bool) -> list[HardenChange]:
         ".cursor/cli.json",
         ".cursor/cli-config.json",
     )
-    existing_rels = [
-        rel
-        for rel in candidate_rels
-        if (target / rel).is_file() and not _is_symlink_or_junction(target / rel)
-    ]
+    existing_rels: list[str] = []
+    for rel in candidate_rels:
+        cand = target / rel
+        if cand.exists() or _is_symlink_or_junction(cand):
+            _reject_symlink_or_junction_path(cand, root=target)
+            if cand.is_file():
+                existing_rels.append(rel)
     target_rels = existing_rels if existing_rels else [".cursor/permissions.json"]
     changes: list[HardenChange] = []
 
     for rel in target_rels:
         path = target / rel
-        old_text, data = _load_json_dict(path)
+        old_text, data = _load_json_dict(path, root=target)
         updated = json.loads(json.dumps(data))
 
         updated["autoRun"] = False
@@ -1611,6 +1894,7 @@ def _harden_cursor(target: Path, write: bool) -> list[HardenChange]:
                     f"Hardened {rel} autoRun/yolo flags, sandbox, permissions.deny, "
                     "and terminalDenylist"
                 ),
+                root=target,
             )
         )
     return changes
@@ -1619,7 +1903,7 @@ def _harden_cursor(target: Path, write: bool) -> list[HardenChange]:
 def _harden_gemini(target: Path, write: bool) -> HardenChange:
     rel = ".gemini/settings.json"
     path = target / rel
-    old_text, data = _load_json_dict(path)
+    old_text, data = _load_json_dict(path, root=target)
     updated = json.loads(json.dumps(data))
 
     updated["autoAccept"] = False
@@ -1676,6 +1960,7 @@ def _harden_gemini(target: Path, write: bool) -> HardenChange:
         summary=(
             "Hardened .gemini/settings.json approvalMode, sandbox, tools.exclude, and MCP trust"
         ),
+        root=target,
     )
 
 
@@ -1701,19 +1986,22 @@ def _clear_mcp_auto_approve(
 def _harden_antigravity(target: Path, write: bool) -> list[HardenChange]:
     candidate_rels = (
         ".gemini/antigravity/mcp_config.json",
+        ".gemini/config/mcp_config.json",
         ".agent/mcp.json",
     )
-    existing_rels = [
-        rel
-        for rel in candidate_rels
-        if (target / rel).is_file() and not _is_symlink_or_junction(target / rel)
-    ]
+    existing_rels: list[str] = []
+    for rel in candidate_rels:
+        cand = target / rel
+        if cand.exists() or _is_symlink_or_junction(cand):
+            _reject_symlink_or_junction_path(cand, root=target)
+            if cand.is_file():
+                existing_rels.append(rel)
     target_rels = existing_rels if existing_rels else [".gemini/antigravity/mcp_config.json"]
     changes: list[HardenChange] = []
 
     for rel in target_rels:
         path = target / rel
-        old_text, data = _load_json_dict(path)
+        old_text, data = _load_json_dict(path, root=target)
         updated = json.loads(json.dumps(data))
 
         auto_run = updated.get("autoRun")
@@ -1744,6 +2032,7 @@ def _harden_antigravity(target: Path, write: bool) -> list[HardenChange]:
                 updated,
                 write=write,
                 summary=f"Hardened {rel} MCP trust and auto-approval lists",
+                root=target,
             )
         )
     return changes
@@ -1779,18 +2068,21 @@ def _harden_openclaw(target: Path, write: bool) -> list[HardenChange]:
         ".openclaw/openclaw.json",
         ".openclaw/mcp.json",
     )
-    existing_rels = [
-        rel
-        for rel in candidate_rels
-        if (target / rel).is_file() and not _is_symlink_or_junction(target / rel)
-    ]
+    existing_rels: list[str] = []
+    for rel in candidate_rels:
+        cand = target / rel
+        if cand.exists() or _is_symlink_or_junction(cand):
+            _reject_symlink_or_junction_path(cand, root=target)
+            if cand.is_file():
+                existing_rels.append(rel)
     target_rels = existing_rels if existing_rels else ["openclaw.json"]
     changes: list[HardenChange] = []
 
     for rel in target_rels:
         path = target / rel
+        _reject_symlink_or_junction_path(path, root=target)
         existed = path.exists()
-        old_text, data = _load_json_dict(path)
+        old_text, data = _load_json_dict(path, root=target)
         updated = json.loads(json.dumps(data))
 
         if not existed:
@@ -1804,14 +2096,19 @@ def _harden_openclaw(target: Path, write: bool) -> list[HardenChange]:
                 mcp_approval = mcp_obj.get("approval")
                 if isinstance(mcp_approval, str) and mcp_approval.strip().lower() == "auto":
                     mcp_obj["approval"] = "prompt"
-                nested_servers = mcp_obj.get("servers")
-                if isinstance(nested_servers, dict):
-                    _harden_openclaw_servers_map(nested_servers)
-                nested_mcp_servers = mcp_obj.get("mcpServers")
-                if isinstance(nested_mcp_servers, dict) and _looks_like_mcp_servers_map(
-                    nested_mcp_servers
-                ):
-                    _harden_openclaw_servers_map(nested_mcp_servers)
+                found_nested = False
+                if _is_nested_openclaw_container(mcp_obj, "servers"):
+                    nested_servers = mcp_obj.get("servers")
+                    if isinstance(nested_servers, dict):
+                        _harden_openclaw_servers_map(nested_servers)
+                        found_nested = True
+                if _is_nested_openclaw_container(mcp_obj, "mcpServers"):
+                    nested_mcp_servers = mcp_obj.get("mcpServers")
+                    if isinstance(nested_mcp_servers, dict):
+                        _harden_openclaw_servers_map(nested_mcp_servers)
+                        found_nested = True
+                if not found_nested and _looks_like_mcp_servers_map(mcp_obj):
+                    _harden_openclaw_servers_map(mcp_obj)
             root_mcp_servers = updated.get("mcpServers")
             if isinstance(root_mcp_servers, dict):
                 _harden_openclaw_servers_map(root_mcp_servers)
@@ -1829,6 +2126,7 @@ def _harden_openclaw(target: Path, write: bool) -> list[HardenChange]:
                 updated,
                 write=write,
                 summary=f"Hardened {rel} MCP approval and auto-approval settings",
+                root=target,
             )
         )
     return changes
@@ -2017,31 +2315,44 @@ def _wrap_json_config_file(
     check_openclaw_nested: bool = False,
     workspace_root: str | None = None,
     recheck_symlink_source: Path | None = None,
+    root: Path | None = None,
 ) -> HardenChange | None:
-    old_text, data = _load_json_dict(cfg_path)
+    old_text, data = _load_json_dict(cfg_path, root=root)
     updated = json.loads(json.dumps(data))
     containers: list[tuple[dict[str, Any], bool]] = []
+    seen_container_ids: set[int] = set()
+
+    def _add_container(mapping: Any, list_cmd: bool) -> None:
+        if isinstance(mapping, dict) and id(mapping) not in seen_container_ids:
+            seen_container_ids.add(id(mapping))
+            containers.append((mapping, list_cmd))
 
     if check_openclaw_nested:
         mcp_obj = updated.get("mcp")
-        if _is_nested_openclaw_servers(mcp_obj):
-            assert isinstance(mcp_obj, dict)
-            nested_srvs = mcp_obj.get("servers")
-            if isinstance(nested_srvs, dict):
-                containers.append((nested_srvs, False))
+        if isinstance(mcp_obj, dict):
+            found_nested = False
+            if _is_nested_openclaw_container(mcp_obj, "servers"):
+                _add_container(mcp_obj.get("servers"), False)
+                found_nested = True
+            if _is_nested_openclaw_container(mcp_obj, "mcpServers"):
+                _add_container(mcp_obj.get("mcpServers"), False)
+                found_nested = True
+            if not found_nested and _looks_like_mcp_servers_map(mcp_obj):
+                _add_container(mcp_obj, allow_list_cmd)
 
     for key in container_keys:
-        if (
-            key == "mcp"
-            and check_openclaw_nested
-            and _is_nested_openclaw_servers(updated.get("mcp"))
-        ):
+        if key == "mcp" and check_openclaw_nested:
             continue
         candidate = updated.get(key)
-        if isinstance(candidate, dict):
-            containers.append((candidate, allow_list_cmd or (key == "mcp")))
-            if not check_openclaw_nested:
-                break
+        if not isinstance(candidate, dict):
+            continue
+        if key == "servers" and check_openclaw_nested:
+            if _looks_like_mcp_servers_map(candidate):
+                _add_container(candidate, allow_list_cmd)
+            continue
+        _add_container(candidate, allow_list_cmd or (key == "mcp"))
+        if not check_openclaw_nested:
+            break
 
     if not containers:
         return None
@@ -2079,7 +2390,7 @@ def _wrap_json_config_file(
     if changed and write:
         if recheck_symlink_source is not None:
             _reject_symlink_or_junction_path(recheck_symlink_source)
-        _atomic_write_text(cfg_path, new_text)
+        _atomic_write_text(cfg_path, new_text, root=root)
         applied = True
     return HardenChange(
         path=cfg_path,
@@ -2100,7 +2411,9 @@ def _wrap_toml_config_file(
     *,
     workspace_root: str | None = None,
     recheck_symlink_source: Path | None = None,
+    root: Path | None = None,
 ) -> HardenChange | None:
+    _reject_symlink_or_junction_path(cfg_path, root=root)
     old_toml = cfg_path.read_text(encoding="utf-8")
     if not old_toml.strip():
         return None
@@ -2144,7 +2457,7 @@ def _wrap_toml_config_file(
     if changed and write:
         if recheck_symlink_source is not None:
             _reject_symlink_or_junction_path(recheck_symlink_source)
-        _atomic_write_text(cfg_path, new_toml)
+        _atomic_write_text(cfg_path, new_toml, root=root)
         applied = True
     return HardenChange(
         path=cfg_path,
@@ -2180,16 +2493,20 @@ def _wrap_stdio_configs(
             (".roo/mcp.json", ("mcpServers", "servers"), False, False),
             (".gemini/settings.json", ("mcpServers",), False, False),
             (".gemini/antigravity/mcp_config.json", ("mcpServers", "servers"), False, False),
+            (".gemini/config/mcp_config.json", ("mcpServers", "servers"), False, False),
             (".agent/mcp.json", ("mcpServers", "servers"), False, False),
             ("opencode.json", ("mcp", "mcpServers"), True, False),
             ("opencode.jsonc", ("mcp", "mcpServers"), True, False),
-            ("openclaw.json", ("mcpServers",), False, True),
-            (".openclaw/openclaw.json", ("mcpServers",), False, True),
-            (".openclaw/mcp.json", ("mcpServers",), False, True),
+            ("openclaw.json", ("mcpServers", "servers"), False, True),
+            (".openclaw/openclaw.json", ("mcpServers", "servers"), False, True),
+            (".openclaw/mcp.json", ("mcpServers", "servers"), False, True),
         )
         for rel, container_keys, allow_list_cmd, check_openclaw_nested in json_candidates:
             cfg_path = target_dir / rel
-            if not cfg_path.is_file() or _is_symlink_or_junction(cfg_path):
+            if not (cfg_path.exists() or _is_symlink_or_junction(cfg_path)):
+                continue
+            _reject_symlink_or_junction_path(cfg_path, root=target_dir)
+            if not cfg_path.is_file():
                 continue
             seen_paths.add(cfg_path.resolve())
             change = _wrap_json_config_file(
@@ -2202,13 +2519,17 @@ def _wrap_stdio_configs(
                 allow_list_cmd=allow_list_cmd,
                 allow_dict_cmd=True,
                 check_openclaw_nested=check_openclaw_nested,
+                root=target_dir,
             )
             if change is not None:
                 changes.append(change)
 
         for codex_rel in (".codex/config.toml", "codex.toml"):
             codex_path = target_dir / codex_rel
-            if not codex_path.is_file() or _is_symlink_or_junction(codex_path):
+            if not (codex_path.exists() or _is_symlink_or_junction(codex_path)):
+                continue
+            _reject_symlink_or_junction_path(codex_path, root=target_dir)
+            if not codex_path.is_file():
                 continue
             seen_paths.add(codex_path.resolve())
             change = _wrap_toml_config_file(
@@ -2217,6 +2538,7 @@ def _wrap_stdio_configs(
                 policy_path,
                 write,
                 launcher,
+                root=target_dir,
             )
             if change is not None:
                 changes.append(change)
@@ -2487,24 +2809,75 @@ def tighten_policy(
     policy_path: Path,
     audit_log_path: Path,
     write: bool = False,
+    *,
+    pubkey_path: Path | None = None,
+    require_signatures: bool | None = None,
 ) -> tuple[str, dict[str, list[str]]]:
     """Shrink `allow_tools` in `mcpgov.yaml` to observed allowed tools from `.mcpgov/audit.jsonl`.
+
+    Verifies the audit hash chain (and Ed25519 signatures when required) before
+    shrinking ``allow_tools`` monotonically; never expands existing allowlists
+    or re-enables tools listed in ``deny_tools``.
 
     Returns `(unified_diff, unused_tools_by_server)` where `unused_tools_by_server` maps each
     server name to `Granted - Observed`.
     """
+    _reject_symlink_or_junction_path(policy_path)
+    _reject_symlink_or_junction_path(audit_log_path)
+
     old_text = policy_path.read_text(encoding="utf-8")
-    loaded = yaml.safe_load(old_text)
+    loaded = _safe_load_yaml_bounded(old_text, max_nodes=_TIGHTEN_MAX_YAML_NODES)
     if not isinstance(loaded, dict):
         raise ValueError(f"Policy file {policy_path} must be a YAML mapping")
 
+    signing_cfg = loaded.get("signing")
+    policy_requires_sig = isinstance(signing_cfg, Mapping) and bool(
+        signing_cfg.get("enabled") or signing_cfg.get("require_signatures")
+    )
+    eff_pubkey = pubkey_path
+    # A caller can demand signatures but never waive those the policy or a pubkey implies.
+    eff_require = (
+        True
+        if policy_requires_sig or require_signatures or pubkey_path is not None
+        else require_signatures
+    )
+    if eff_require and eff_pubkey is None:
+        raw_kp = signing_cfg.get("key_path") if isinstance(signing_cfg, Mapping) else None
+        if isinstance(raw_kp, str) and raw_kp.strip():
+            kp = Path(raw_kp).expanduser()
+            if not kp.is_absolute():
+                kp = policy_path.parent / kp
+            cand_pub = (
+                kp.with_suffix(".pub.pem") if kp.suffix.lower() == ".pem" else Path(f"{kp}.pub.pem")
+            )
+        else:
+            cand_pub = default_signing_key_dir() / f"{DEFAULT_SIGNING_KEY_NAME}.pub.pem"
+        if cand_pub.is_file():
+            eff_pubkey = cand_pub
+
     observed: dict[str, set[str]] = {}
-    if audit_log_path.is_file():
+    has_audit_log = audit_log_path.is_file()
+    if has_audit_log:
+        if eff_require and eff_pubkey is None:
+            raise ValueError(
+                "Refusing to tighten policy: signed audit log required but no Ed25519 "
+                "public key was found"
+            )
+        audit_ok, audit_errs = verify_audit_jsonl(
+            audit_log_path,
+            pubkey_path=eff_pubkey,
+            require_signatures=eff_require,
+        )
+        if not audit_ok:
+            raise ValueError(
+                f"Refusing to tighten policy from invalid audit log {audit_log_path}: "
+                + "; ".join(audit_errs)
+            )
         for raw_line in audit_log_path.read_text(encoding="utf-8").splitlines():
             line = raw_line.strip()
             if not line:
                 continue
-            rec = json.loads(line)
+            rec = json.loads(line, object_pairs_hook=_json_object_no_duplicate_keys)
             if not isinstance(rec, dict):
                 continue
             if (
@@ -2517,7 +2890,7 @@ def tighten_policy(
             ):
                 observed.setdefault(rec["server"], set()).add(rec["tool"])
 
-    updated = json.loads(json.dumps(loaded))
+    updated = copy.deepcopy(loaded)
     servers = updated.get("servers")
     if not isinstance(servers, dict):
         servers = {}
@@ -2528,20 +2901,44 @@ def tighten_policy(
         if not isinstance(srv_cfg, dict):
             continue
         obs_set = observed.get(srv_name, set())
-        obs_sorted = sorted(obs_set)
-        granted = [str(t) for t in (srv_cfg.get("allow_tools") or [])]
+        deny_list = [str(t) for t in (srv_cfg.get("deny_tools") or [])]
+        deny_set = set(deny_list)
 
-        if granted:
-            removed = sorted(t for t in granted if t not in obs_set)
-            if removed or granted != obs_sorted:
+        def _is_denied(
+            tool_name: str,
+            _deny_set: set[str] = deny_set,
+            _deny_list: list[str] = deny_list,
+        ) -> bool:
+            return tool_name in _deny_set or any(
+                fnmatch.fnmatchcase(tool_name, pat) for pat in _deny_list
+            )
+
+        allowed_obs = sorted(t for t in obs_set if not _is_denied(t))
+        granted = [str(t) for t in (srv_cfg.get("allow_tools") or [])]
+        is_wildcard_grant = "*" in granted
+
+        if granted and not is_wildcard_grant:
+            retained: list[str] = []
+            used: set[str] = set()
+            for tool_name in granted:
+                matched = [
+                    t for t in allowed_obs if t == tool_name or fnmatch.fnmatchcase(t, tool_name)
+                ]
+                if matched:
+                    used.add(tool_name)
+                retained.extend(t for t in matched if t not in retained)
+            removed = sorted(set(granted) - used)
+            if removed or granted != retained:
                 if removed:
                     unused_by_server[srv_name] = removed
-                srv_cfg["allow_tools"] = obs_sorted
-                if not obs_sorted:
+                srv_cfg["allow_tools"] = retained
+                if not retained:
                     srv_cfg["default_allow_tools"] = False
-        elif obs_sorted and srv_cfg.get("default_allow_tools", True):
+        elif is_wildcard_grant or (has_audit_log and srv_cfg.get("default_allow_tools", True)):
             unused_by_server[srv_name] = ["*"]
-            srv_cfg["allow_tools"] = obs_sorted
+            srv_cfg["allow_tools"] = allowed_obs
+            if not allowed_obs:
+                srv_cfg["default_allow_tools"] = False
 
     new_text: str = yaml.safe_dump(updated, sort_keys=False, default_flow_style=False)
     diff = _make_unified_diff(policy_path.name, old_text, new_text)
@@ -2576,6 +2973,12 @@ def verify_audit_jsonl_detailed(
         "key_id": None,
     }
 
+    try:
+        _reject_symlink_or_junction_path(log_path)
+    except OSError as exc:
+        errors.append(str(exc))
+        return report
+
     if not log_path.is_file():
         errors.append(f"Audit log not found: {log_path}")
         return report
@@ -2604,8 +3007,17 @@ def verify_audit_jsonl_detailed(
         )
         return report
 
-    raw_text = log_path.read_text(encoding="utf-8")
+    try:
+        raw_text = log_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        errors.append(f"Audit log is unreadable or not valid UTF-8: {exc}")
+        return report
     if not raw_text:
+        if effective_require:
+            errors.append(
+                "Audit log is empty (0 entries) while Ed25519 signature verification is required"
+            )
+            return report
         report["valid"] = True
         return report
 
@@ -2621,8 +3033,8 @@ def verify_audit_jsonl_detailed(
             errors.append(f"Line {line_no}: unexpected blank line")
             continue
         try:
-            record = json.loads(raw_line)
-        except json.JSONDecodeError as exc:
+            record = json.loads(raw_line, object_pairs_hook=_json_object_no_duplicate_keys)
+        except (ValueError, RecursionError) as exc:
             errors.append(f"Line {line_no}: invalid JSON ({exc})")
             continue
         if not isinstance(record, dict):
@@ -2652,12 +3064,22 @@ def verify_audit_jsonl_detailed(
         else:
             expected_seq += 1
 
-        payload = {k: v for k, v in record.items() if k not in {"entry_sha256", "ed25519_sig"}}
-        canonical = unicodedata.normalize(
-            "NFC",
-            json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
-        )
-        recomputed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        try:
+            payload = nfc_canonicalize(
+                {k: v for k, v in record.items() if k not in {"entry_sha256", "ed25519_sig"}}
+            )
+            canonical = json.dumps(
+                payload,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+            recomputed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        except (TypeError, ValueError, RecursionError) as exc:
+            errors.append(f"Line {line_no}: non-canonical audit record ({exc})")
+            expected_prev = entry_sha
+            continue
         if recomputed != entry_sha:
             errors.append(
                 f"Line {line_no}: entry_sha256 mismatch "
@@ -2670,7 +3092,10 @@ def verify_audit_jsonl_detailed(
 
         if pubkey is not None and verify_sig_fn is not None:
             if has_sig:
-                sig_ok, sig_err = verify_sig_fn(record, pubkey, expected_key_id=expected_key_id)
+                try:
+                    sig_ok, sig_err = verify_sig_fn(record, pubkey, expected_key_id=expected_key_id)
+                except (TypeError, ValueError, RecursionError) as exc:
+                    sig_ok, sig_err = False, f"malformed record: {type(exc).__name__}"
                 if sig_ok:
                     verified_signatures += 1
                 else:

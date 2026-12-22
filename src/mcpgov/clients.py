@@ -84,6 +84,7 @@ _CLIENT_SUFFIX_MAP: tuple[tuple[str, ClientKind], ...] = (
     ("opencode.jsonc", ClientKind.OPENCODE),
     ("opencode.json", ClientKind.OPENCODE),
     (".gemini/settings.json", ClientKind.GEMINI_CLI),
+    (".gemini/config/mcp_config.json", ClientKind.ANTIGRAVITY),
     (".gemini/antigravity/mcp_config.json", ClientKind.ANTIGRAVITY),
     (".agent/mcp.json", ClientKind.ANTIGRAVITY),
     (".openclaw/openclaw.json", ClientKind.OPENCLAW),
@@ -99,7 +100,7 @@ _CLIENT_SUFFIX_MAP: tuple[tuple[str, ClientKind], ...] = (
 
 _TOOL_RULE_RE = re.compile(r"^([A-Za-z0-9_*.-]+)\s*\((.*)\)$")
 _WINDSURF_FILE_INTERP_RE = re.compile(r"\$\{file:[^}]+\}")
-_ANY_URL_CRED_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'`<>()\[\]{}$]+")
+_ANY_URL_CRED_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s\"'`<>()\[\]{}$]+")
 _SENSITIVE_QUERY_PARAM_RE = re.compile(
     r"(?:api[-_]?key|token|access[-_]?token|secret|password|passwd|auth|key|sig|signature|credential)",
     re.IGNORECASE,
@@ -130,18 +131,22 @@ _SECRET_FLAG_KEYWORDS = (
     r"token|secret|password|passwd|auth|bearer|credential|dsn)"
 )
 _INLINE_SECRET_FLAG_RE = re.compile(
-    rf"(--?[\w-]*{_SECRET_FLAG_KEYWORDS}[\w-]*)"
+    rf"(?<![\w-])((?=\w*+-[\w-]*?{_SECRET_FLAG_KEYWORDS})[\w-]++)"
     r"(\s*=\s*|\s+)(?:\"[^\"]*\"|'[^']*'|\S+)",
     re.IGNORECASE,
 )
+# The lookahead + possessive run keeps these linear: an identifier is scanned once per start.
+_SENSITIVE_IDENT = (
+    r"(?=[A-Za-z0-9_-]*?(?:authorization|api[-_]?key|x-api-key|token|auth|secret|cookie|bearer|"
+    r"credential|pass(?:word)?))[A-Za-z0-9_-]++"
+)
 _SENSITIVE_JSON_HEADER_RE = re.compile(
-    r"""(["'][A-Za-z0-9_-]*(?:authorization|api[-_]?key|x-api-key|token|auth|secret|cookie|bearer|"""
-    r"""credential|pass(?:word)?)[A-Za-z0-9_-]*["']\s*:\s*["'])([^"']*)(["'])""",
+    rf"""(["']{_SENSITIVE_IDENT}["']\s*:\s*["'])([^"']*)(["'])""",
     re.IGNORECASE,
 )
 _INLINE_HEADER_KV_RE = re.compile(
     r"(\b(?:Authorization|Proxy-Authorization|X-Api-Key|Api-Key|X-Auth-Token|Cookie|"
-    r"X-[A-Za-z0-9_-]*(?:token|auth|secret|key|pass|cred)[A-Za-z0-9_-]*)\s*:\s*)"
+    r"X-(?=[A-Za-z0-9_-]{0,64}?(?:token|auth|secret|key|pass|cred))[A-Za-z0-9_-]{1,128}+)\s*:\s*)"
     r"(?:(?:Bearer|Token|Basic|Api-Key)\s+)?([^\s,\"'\}]+)",
     re.IGNORECASE,
 )
@@ -197,11 +202,67 @@ def _single_file_match_posix(file_path: Path) -> str:
     return "/".join(parts[-3:])
 
 
-def is_client_config_path(rel_posix: str) -> ClientKind | None:
+def _path_parts_lower(file_path: Path) -> list[str]:
+    abs_path = Path(os.path.abspath(file_path))
+    anchor = abs_path.anchor
+    return [p.lower() for p in abs_path.parts if p and p not in {anchor, "/", "\\"}]
+
+
+def _is_antigravity_mcp_config_parts(parts_lower: list[str]) -> bool:
+    """Return True when path parts place mcp_config.json under Antigravity's config roots."""
+    if not parts_lower or parts_lower[-1] != "mcp_config.json":
+        return False
+    # Locate the deepest (".gemini", "config" | "antigravity") marker so nested Windsurf
+    # configs or user projects under ~/.gemini/antigravity/scratch/ are not misclassified.
+    last_idx: int | None = None
+    last_kind = ""
+    for idx in range(len(parts_lower) - 1):
+        if parts_lower[idx] == ".gemini" and parts_lower[idx + 1] in {"config", "antigravity"}:
+            last_idx = idx
+            last_kind = parts_lower[idx + 1]
+    if last_idx is None:
+        return False
+    tail = parts_lower[last_idx + 2 :]
+    if not tail or tail[-1] != "mcp_config.json":
+        return False
+    if last_kind == "config":
+        return True
+    # Under ~/.gemini/antigravity/, treat Antigravity's own configs and plugin/cache trees
+    # as Antigravity while leaving user project repos under scratch/ unaffected.
+    return tail[0] != "scratch"
+
+
+def _classify_mcp_config_json(
+    norm_rel_lower: str,
+    resolved_path: Path | None = None,
+) -> ClientKind:
+    """Disambiguate mcp_config.json between Antigravity and Windsurf."""
+    rel_parts = [p for p in norm_rel_lower.split("/") if p]
+    if norm_rel_lower == ".codeium/windsurf/mcp_config.json" or norm_rel_lower.endswith(
+        "/.codeium/windsurf/mcp_config.json"
+    ):
+        return ClientKind.WINDSURF
+    abs_parts = _path_parts_lower(resolved_path) if resolved_path is not None else []
+    if len(abs_parts) >= 3 and abs_parts[-3:] == [".codeium", "windsurf", "mcp_config.json"]:
+        return ClientKind.WINDSURF
+    if _is_antigravity_mcp_config_parts(rel_parts):
+        return ClientKind.ANTIGRAVITY
+    if abs_parts and _is_antigravity_mcp_config_parts(abs_parts):
+        return ClientKind.ANTIGRAVITY
+    return ClientKind.WINDSURF
+
+
+def is_client_config_path(
+    rel_posix: str,
+    *,
+    resolved_path: Path | None = None,
+) -> ClientKind | None:
     """Return the ClientKind if rel_posix is a known client settings/permissions path."""
     norm = _normalize_rel_posix(rel_posix).lower()
     if norm.endswith(".json") and "/.kiro/agents/" in f"/{norm}":
         return ClientKind.KIRO
+    if norm == "mcp_config.json" or norm.endswith("/mcp_config.json"):
+        return _classify_mcp_config_json(norm, resolved_path=resolved_path)
     for suffix, client in _CLIENT_SUFFIX_MAP:
         if norm == suffix or norm.endswith(f"/{suffix}"):
             return client
@@ -2056,7 +2117,7 @@ def parse_client_permission_profile(
 ) -> ClientPermissionProfile | None:
     """Parse a single recognized client config file into a ClientPermissionProfile."""
     lookup_posix = match_posix if match_posix is not None else rel_posix
-    client = is_client_config_path(lookup_posix)
+    client = is_client_config_path(lookup_posix, resolved_path=path)
     if client is None:
         return None
 
@@ -2229,7 +2290,7 @@ def discover_client_profiles(root: Path) -> tuple[ClientPermissionProfile, ...]:
     for file_path in files:
         rel_posix = file_path.relative_to(base_root).as_posix()
         match_posix = _single_file_match_posix(file_path) if is_single_file else rel_posix
-        if is_client_config_path(match_posix) is None:
+        if is_client_config_path(match_posix, resolved_path=file_path) is None:
             continue
         profile = parse_client_permission_profile(
             file_path,
@@ -2240,7 +2301,7 @@ def discover_client_profiles(root: Path) -> tuple[ClientPermissionProfile, ...]:
             profiles.append(profile)
 
     for rel_posix, reason in escapes:
-        client = is_client_config_path(rel_posix)
+        client = is_client_config_path(rel_posix, resolved_path=base_root / rel_posix)
         if client is not None:
             profiles.append(
                 ClientPermissionProfile(

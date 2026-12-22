@@ -46,12 +46,12 @@ def _make_mock_workspace(tmp_path: Path) -> Path:
     return ws
 
 
-def test_version_is_0_4_0(capsys: pytest.CaptureFixture[str]) -> None:
-    assert mcpgov.__version__ == "0.5.0"
+def test_version_flag_matches_package(capsys: pytest.CaptureFixture[str]) -> None:
+    assert mcpgov.__version__ == "0.6.0"
     with pytest.raises(SystemExit) as exc_info:
         main(["--version"])
     assert exc_info.value.code == 0
-    assert "mcpgov 0.5.0" in capsys.readouterr().out
+    assert "mcpgov 0.6.0" in capsys.readouterr().out
 
 
 def test_audit_v02_wired_extended_inputs_and_flag_aliases(
@@ -96,7 +96,7 @@ def test_audit_v02_wired_extended_inputs_and_flag_aliases(
     assert "Client profiles: 1" in out
 
     bundle = json.loads((out_dir / "bundle.json").read_text(encoding="utf-8"))
-    assert bundle["tool_version"] == "0.5.0"
+    assert bundle["tool_version"] == "0.6.0"
     assert bundle["generated_at"] == "2026-03-01T00:00:00Z"
     assert len(bundle["client_profiles"]) == 1
     rule_ids = {f["rule_id"] for f in bundle["findings"]}
@@ -681,10 +681,10 @@ def test_action_yml_has_no_shell_interpolation_and_pinned_shas() -> None:
             )
 
 
-def test_p0_5_verify_recomputes_analysis_and_catches_forged_bundles_and_unrecorded_files(
+def test_verify_recomputes_analysis_and_catches_forged_bundles_and_unrecorded_files(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """P0-5: verify --target catches forged findings/servers/assessments & unrecorded files."""
+    """verify --target catches forged findings/servers/assessments & unrecorded files."""
     ws = tmp_path / "ws"
     ws.mkdir()
     (ws / ".mcp.json").write_text(
@@ -723,14 +723,14 @@ def test_p0_5_verify_recomputes_analysis_and_catches_forged_bundles_and_unrecord
     assert main(["verify", str(bundle_path), "--target", str(ws)]) == 1
     assert "Recomputed MCP server missing" in capsys.readouterr().err
 
-    # 3. Forged bundle flipping NOT_SATISFIED -> SATISFIED -> MUST FAIL
+    # 3. Forged bundle that hides an open control -> MUST FAIL
     forged_assess = json.loads(orig_bundle_text)
     flipped = False
     for a in forged_assess["assessments"]:
-        if a["status"] == "not_satisfied":
-            a["status"] = "satisfied"
+        if a["status"] == "open":
+            a["status"] = "no_findings"
             flipped = True
-    assert flipped, "Expected at least one not_satisfied control"
+    assert flipped, "Expected at least one open control"
     bundle_path.write_text(json.dumps(forged_assess), encoding="utf-8")
     assert main(["verify", str(bundle_path), "--target", str(ws)]) == 1
     assert "Forged control assessment" in capsys.readouterr().err
@@ -769,10 +769,10 @@ def test_p0_5_verify_recomputes_analysis_and_catches_forged_bundles_and_unrecord
     evil_py.unlink()
 
 
-def test_p1_1_lock_and_diff_probe_use_raw_args_in_memory_without_leaking_secret(
+def test_lock_and_diff_probe_use_raw_args_in_memory_without_leaking_secret(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """P1-1: lock/diff --probe spawns stdio server with raw secret arg, stores sanitized only."""
+    """lock/diff --probe spawns stdio server with raw secret arg, stores sanitized only."""
     ws = tmp_path / "probe_ws"
     ws.mkdir()
     real_secret = "LiveProbeSecretToken987654"
@@ -850,10 +850,10 @@ def test_p1_1_lock_and_diff_probe_use_raw_args_in_memory_without_leaking_secret(
     assert diff_out["summary"]["RUG_PULL_SUSPECT"] == 1
 
 
-def test_p1_1_harden_catches_type_error_cleanly(
+def test_harden_catches_type_error_cleanly(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P1-1: _cmd_harden catches TypeError cleanly and returns exit code 2."""
+    """_cmd_harden catches TypeError cleanly and returns exit code 2."""
     import mcpgov.cli as cli_mod
 
     def _boom(*_args: object, **_kwargs: object) -> list[object]:

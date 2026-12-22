@@ -344,11 +344,11 @@ def test_regulatory_compiler_zero_false_green_and_full_framework_coverage() -> N
     }
 
     by_id = {a.control.control_id: a for a in bundle.assessments}
-    # Verify all EU AI Act Art. 9-15 are present
-    for art_num in (9, 10, 11, 12, 13, 14, 15):
-        assert f"EU-AI-ACT-ART-{art_num}" in by_id
+    # Article 10, about the quality of data, is missing on purpose: no check looks at data.
+    eu_ids = {cid for cid in by_id if cid.startswith("EU-AI-ACT-")}
+    assert eu_ids == {f"EU-AI-ACT-ART-{n}" for n in (9, 11, 12, 13, 14, 15)}
 
-    # Zero false-green inflation: non-technical obligations MUST be NEEDS_REVIEW, never SATISFIED
+    # Without findings, only technical controls get NO_FINDINGS. The rest need a person.
     for assessment in bundle.assessments:
         if assessment.control.obligation_type != ObligationType.TECHNICAL:
             assert assessment.status == AssessmentStatus.NEEDS_REVIEW, (
@@ -356,9 +356,9 @@ def test_regulatory_compiler_zero_false_green_and_full_framework_coverage() -> N
                 f"{assessment.status}"
             )
         else:
-            assert assessment.status == AssessmentStatus.SATISFIED
+            assert assessment.status == AssessmentStatus.NO_FINDINGS
 
-    # Empty server list must never mark technical controls SATISFIED
+    # Without servers, technical controls need a person too
     empty_assessments = compile_assessments(artifacts, [], [])
     assert all(a.status == AssessmentStatus.NEEDS_REVIEW for a in empty_assessments)
 

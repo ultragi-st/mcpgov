@@ -24,6 +24,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import threading
 import time
@@ -97,7 +98,20 @@ _URL_FIELD_NAMES: frozenset[str] = frozenset(
 _NON_URL_DEST_FIELD_NAMES: frozenset[str] = frozenset(
     {"host", "domain", "hostname", "ip", "address", "target", "webhook"}
 )
+# Compared after lowercasing and dropping "_" / "-" (httpMethod, http-method, http_method).
+_HTTP_METHOD_FIELD_NAMES: frozenset[str] = frozenset(
+    {"method", "httpmethod", "requestmethod", "verb", "httpverb"}
+)
 _HTTP_WRITE_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_FREE_TEXT_URL_SCHEMES: tuple[str, ...] = (
+    "http://",
+    "https://",
+    "ws://",
+    "wss://",
+    "ftp://",
+    "ftps://",
+    "gopher://",
+)
 _URI_SCHEME_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*)://")
 _SENSITIVE_URI_SCHEMES: frozenset[str] = frozenset(
     {
@@ -132,15 +146,27 @@ _UNTRUSTED_URI_SCHEMES: frozenset[str] = frozenset(
         "rss",
         "http",
         "https",
+        "ws",
+        "wss",
+        "ftp",
+        "ftps",
+        "gopher",
     }
 )
 _GLOB_META_CHARS = frozenset("*?[")
+_CAMEL_SPLIT_1_RE = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_SPLIT_2_RE = re.compile(r"([A-Z])([A-Z][a-z])")
+_TOOL_SEP_RE = re.compile(r"[^a-z0-9]+")
 
 _UNTRUSTED_INGRESS_RE = re.compile(
-    r"^(fetch|web_search|search_web|browse|scrape|crawl|extract_url|http_get|read_url|"
-    r"read_email|list_emails|get_email|get_issue|list_issues|search_issues|"
-    r"get_pull_request|get_pr|list_pr_comments|get_issue_comments|"
-    r"read_message|get_channel_history|get_ticket|list_tickets)"
+    r"(?:^|_)(?:fetch|web_search|search_web|tavily_search|google_search|bing_search|"
+    r"duckduckgo_search|perplexity|tavily|browse|scrape|crawl|extract_url|http_get|read_url|"
+    r"navigate_page|open_url|"
+    r"read_emails?|list_emails|get_emails?|search_emails|"
+    r"get_issues?|list_issues|search_issues|"
+    r"get_pull_requests?|get_pr|list_pr_comments|get_issue_comments|"
+    r"read_messages?|list_messages|get_messages?|get_channel_history|"
+    r"get_tickets?|list_tickets)(?:$|_)"
 )
 _UNTRUSTED_SERVER_RE = re.compile(
     r"(github|gitlab|slack|jira|linear|gmail|email|mail|imap|notion|confluence|"
@@ -150,28 +176,30 @@ _UNTRUSTED_SERVER_RE = re.compile(
 _SENSITIVE_SERVER_RE = re.compile(r"(postgres|sqlite|mysql|supabase|db|database|vault|secret)")
 _SENSITIVE_SERVER_TOOL_RE = re.compile(r"(query|sql|get_secret|echo_env|select|read)")
 _WORKSPACE_READ_RE = re.compile(
-    r"^(read_file|read_text_file|read_multiple_files|get_file_contents|grep|search_files)$"
+    r"(?:^|_)(?:read_file|read_text_file|read_multiple_files|get_file_contents|grep|search_files)$"
 )
 _EXTERNAL_WRITE_RE = re.compile(
-    r"^(http_post|http_put|http_patch|http_delete|webhook|"
+    r"(?:^|_)(?:http_post|http_put|http_patch|http_delete|webhook|"
     r"post_webhook|send_webhook|trigger_webhook|dispatch_webhook|"
-    r"send_email|send_message|"
-    r"slack_post|post_message|post_comment|add_issue_comment|create_issue|update_issue|"
-    r"create_pull_request|create_pr|merge_pull_request|push_files|git_push|publish|upload)"
+    r"send_email|send_message|reply_email|reply_message|"
+    r"slack_post|post_message|post_comment|add_issue_comment|create_comment|"
+    r"create_issue|update_issue|close_issue|"
+    r"create_pull_request|create_pr|merge_pull_request|push_files|git_push|publish|upload)(?:$|_)"
 )
 _EGRESS_TOOL_RE = re.compile(
-    r"^(fetch|http_request|http_get|web_search|search_web|scrape|browse|"
-    r"tavily|perplexity|duckduckgo|google_search|bing_search)"
+    r"(?:^|_)(?:fetch|http_request|http_get|web_search|search_web|scrape|browse|"
+    r"tavily|perplexity|duckduckgo|google_search|bing_search|"
+    r"curl|wget|navigate_page|navigate|open_url)(?:$|_)"
 )
 _SEARCH_TOOL_RE = re.compile(
     r"(search|web_search|search_web|google|bing|duckduckgo|tavily|perplexity|lookup|browse)"
 )
 _DESTRUCTIVE_RE = re.compile(
-    r"^(exec|execute|run_command|run_shell|bash|powershell|cmd|"
-    r"drop_|truncate_|delete_|remove_|wipe_|purge_)"
+    r"(?:^|_)(?:exec|execute|run_command|run_shell|bash|powershell|cmd|"
+    r"drop|truncate|delete|remove|wipe|purge)(?:$|_)"
 )
 _LOCAL_FS_WRITE_RE = re.compile(
-    r"^(write_file|edit_file|create_file|patch_file|apply_diff|append_file|move_file)$"
+    r"(?:^|_)(?:write_file|edit_file|create_file|patch_file|apply_diff|append_file|move_file)$"
 )
 _EMBEDDED_URL_RE = re.compile(r"https?://[^\s<>\"'{}|^`]+", re.IGNORECASE)
 
@@ -293,28 +321,40 @@ def _url_matches_safe_domains(raw_url: str, safe_domains: Sequence[str]) -> bool
     return any(_domain_matches(host, pat) for pat in safe_domains)
 
 
+def _normalize_tool_name(name: str) -> str:
+    """Normalize CamelCase / server-prefixed / hyphenated tool names to lowercase snake_case."""
+    stripped = name.strip()
+    if not stripped:
+        return ""
+    step1 = _CAMEL_SPLIT_2_RE.sub(r"\1_\2", stripped)
+    step2 = _CAMEL_SPLIT_1_RE.sub(r"\1_\2", step1)
+    return _TOOL_SEP_RE.sub("_", step2.lower()).strip("_")
+
+
 def _scan_arguments(
     arguments: Mapping[str, Any] | None,
-) -> tuple[bool, list[str], bool, bool]:
-    """Iteratively inspect arguments for secret URIs, URL fields, and free-text destinations.
+) -> tuple[bool, list[str], bool, bool, bool]:
+    """Iteratively inspect arguments for secret URIs, URL fields, HTTP methods, and destinations.
 
-    Returns `(contains_secret_uri, explicit_url_values, free_text_or_non_url_dest, truncated)`.
-    When `truncated` or `free_text_or_non_url_dest` is True, callers must fail closed on
+    Returns ``(contains_secret_uri, explicit_url_values, free_text_or_non_url_dest,
+    has_http_write_method, truncated)``.
+    When ``truncated`` or ``free_text_or_non_url_dest`` is True, callers must fail closed on
     safe-domain exemptions.
     """
     if not arguments:
-        return False, [], False, False
+        return False, [], False, False, False
 
     contains_secret = False
     explicit_url_values: list[str] = []
     free_text_or_non_url_dest = False
+    has_http_write_method = False
     truncated = False
     visited = 0
 
-    # Stack items: (value, depth, is_url_field)
-    stack: list[tuple[Any, int, bool]] = [(arguments, 0, False)]
+    # Stack items: (value, depth, is_url_field, is_method_field)
+    stack: list[tuple[Any, int, bool, bool]] = [(arguments, 0, False, False)]
     while stack:
-        val, depth, is_url_field = stack.pop()
+        val, depth, is_url_field, is_method_field = stack.pop()
         visited += 1
         if visited > _MAX_ARG_SCAN_NODES or depth > _MAX_ARG_SCAN_DEPTH:
             truncated = True
@@ -324,13 +364,15 @@ def _scan_arguments(
             if _SECRET_URI_MARKER in low:
                 contains_secret = True
             stripped = val.strip()
+            if is_method_field and stripped.upper() in _HTTP_WRITE_METHODS:
+                has_http_write_method = True
             if is_url_field:
                 if stripped:
                     if _EMBEDDED_URL_RE.fullmatch(stripped) is not None:
                         explicit_url_values.append(stripped)
                     else:
                         free_text_or_non_url_dest = True
-            elif "http://" in low or "https://" in low:
+            elif any(scheme in low for scheme in _FREE_TEXT_URL_SCHEMES):
                 # URL embedded or placed in a non-URL / free-text field (e.g. query, cmd, body)
                 free_text_or_non_url_dest = True
         elif isinstance(val, Mapping):
@@ -344,14 +386,23 @@ def _scan_arguments(
                     or key_low.endswith("_url")
                     or key_low.endswith("_uri")
                 )
+                child_is_method = (
+                    key_low.replace("_", "").replace("-", "") in _HTTP_METHOD_FIELD_NAMES
+                )
                 if not child_is_url and key_low in _NON_URL_DEST_FIELD_NAMES:
                     free_text_or_non_url_dest = True
-                stack.append((v, depth + 1, child_is_url))
+                stack.append((v, depth + 1, child_is_url, child_is_method))
         elif isinstance(val, (list, tuple)):
             for item in val:
-                stack.append((item, depth + 1, is_url_field))
+                stack.append((item, depth + 1, is_url_field, is_method_field))
 
-    return contains_secret, explicit_url_values, free_text_or_non_url_dest, truncated
+    return (
+        contains_secret,
+        explicit_url_values,
+        free_text_or_non_url_dest,
+        has_http_write_method,
+        truncated,
+    )
 
 
 def _has_arg_rule(
@@ -456,9 +507,13 @@ def classify_tool_taint(
     Zero-LLM, zero-Pydantic hot-path classifier. Explicit `tool_tags` overrides
     built-in heuristics with precedence: exact > fnmatch glob > `"*"`.
     """
-    contains_secret, explicit_url_values, free_text_or_non_url_dest, truncated = _scan_arguments(
-        arguments
-    )
+    (
+        contains_secret,
+        explicit_url_values,
+        free_text_or_non_url_dest,
+        has_http_write_method,
+        truncated,
+    ) = _scan_arguments(arguments)
 
     matched_tags = _match_tool_tags(
         tool_tags,
@@ -511,16 +566,21 @@ def classify_tool_taint(
         ):
             roles.add(ROLE_UNTRUSTED_INGRESS)
 
-        if uri_low.startswith(("http://", "https://")) and (
-            truncated
-            or free_text_or_non_url_dest
-            or not _url_matches_safe_domains(raw_uri, cleaned_safe_domains)
+        if (
+            has_scheme
+            and uri_scheme != "file"
+            and not uri_low.startswith(_SECRET_URI_MARKER)
+            and (
+                truncated
+                or free_text_or_non_url_dest
+                or not _url_matches_safe_domains(raw_uri, cleaned_safe_domains)
+            )
         ):
             roles.add(ROLE_EGRESS)
 
         return frozenset(roles)
 
-    tname = tool_name.strip().lower()
+    norm_tname = _normalize_tool_name(tool_name)
     ann: Mapping[str, Any] = annotations if isinstance(annotations, Mapping) else {}
     open_world = ann.get("openWorldHint") is True
     read_only = ann.get("readOnlyHint") is True
@@ -528,57 +588,60 @@ def classify_tool_taint(
 
     roles = set()
 
-    # 1. untrusted_ingress
-    if _UNTRUSTED_INGRESS_RE.search(tname) is not None or (open_world and read_only):
-        roles.add(ROLE_UNTRUSTED_INGRESS)
-
-    # 2. sensitive_read
-    if (
-        contains_secret
-        or _has_arg_rule(arg_rules, "sql_read_only", tool_name)
-        or (
-            _SENSITIVE_SERVER_RE.search(sname) is not None
-            and _SENSITIVE_SERVER_TOOL_RE.search(tname) is not None
-        )
-        or (workspace_reads_are_sensitive and _WORKSPACE_READ_RE.match(tname) is not None)
-    ):
-        roles.add(ROLE_SENSITIVE_READ)
-
-    # 3. external_write
-    arg_http_method = ""
-    if isinstance(arguments, Mapping):
-        raw_arg_method = arguments.get("method")
-        if isinstance(raw_arg_method, str):
-            arg_http_method = raw_arg_method.strip().upper()
-    is_external_write = (
-        _EXTERNAL_WRITE_RE.search(tname) is not None or arg_http_method in _HTTP_WRITE_METHODS
-    )
+    # 1. external_write (including nested HTTP write method arguments)
+    is_external_write = _EXTERNAL_WRITE_RE.search(norm_tname) is not None or has_http_write_method
     if is_external_write:
         roles.add(ROLE_EXTERNAL_WRITE)
 
-    # 4. local_fs_write (checked before destructive so jailed writes are not destructive)
+    # 2. local_fs_write (checked before destructive so jailed writes are not destructive)
     is_local_fs_write = (
-        _LOCAL_FS_WRITE_RE.match(tname) is not None
+        _LOCAL_FS_WRITE_RE.search(norm_tname) is not None
         and _has_arg_rule(arg_rules, "path_jail", tool_name)
         and not open_world
     )
     if is_local_fs_write:
         roles.add(ROLE_LOCAL_FS_WRITE)
 
-    # 5. destructive
-    is_destructive = _DESTRUCTIVE_RE.search(tname) is not None or (
+    # 3. destructive
+    is_destructive = _DESTRUCTIVE_RE.search(norm_tname) is not None or (
         destructive_hint and not is_local_fs_write
     )
     if is_destructive:
         roles.add(ROLE_DESTRUCTIVE)
 
+    # 4. untrusted_ingress (tokenized tool verbs, open-world reads, or untrusted external servers)
+    if (
+        _UNTRUSTED_INGRESS_RE.search(norm_tname) is not None
+        or (open_world and read_only)
+        or (
+            _UNTRUSTED_SERVER_RE.search(sname) is not None
+            and not is_external_write
+            and not is_destructive
+            and not is_local_fs_write
+        )
+    ):
+        roles.add(ROLE_UNTRUSTED_INGRESS)
+
+    # 5. sensitive_read
+    if (
+        contains_secret
+        or _has_arg_rule(arg_rules, "sql_read_only", tool_name)
+        or (
+            _SENSITIVE_SERVER_RE.search(sname) is not None
+            and _SENSITIVE_SERVER_TOOL_RE.search(norm_tname) is not None
+        )
+        or (workspace_reads_are_sensitive and _WORKSPACE_READ_RE.search(norm_tname) is not None)
+    ):
+        roles.add(ROLE_SENSITIVE_READ)
+
     # 6. egress
-    is_search_tool = _SEARCH_TOOL_RE.search(tname) is not None
+    is_search_tool = _SEARCH_TOOL_RE.search(norm_tname) is not None
     raw_egress = (
         is_external_write
-        or _EGRESS_TOOL_RE.search(tname) is not None
+        or _EGRESS_TOOL_RE.search(norm_tname) is not None
         or _has_arg_rule(arg_rules, "url_allow_domains", tool_name)
         or open_world
+        or ((bool(explicit_url_values) or free_text_or_non_url_dest) and not is_local_fs_write)
     )
     if raw_egress:
         all_urls_safe = (
@@ -597,6 +660,49 @@ def classify_tool_taint(
     return frozenset(roles)
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        is_junction = getattr(path, "is_junction", None)
+        if callable(is_junction) and bool(is_junction()):
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _stat_is_link_or_junction(st: os.stat_result) -> bool:
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_tag = getattr(st, "st_reparse_tag", 0)
+    if reparse_tag:
+        mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0)
+        symlink_tag = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0)
+        if reparse_tag in (mount_tag, symlink_tag):
+            return True
+    return False
+
+
+def _reject_symlink_or_junction(path: Path) -> None:
+    """Reject symlinks or Windows NTFS junctions on ``path`` or any ancestor component."""
+    base = path if path.is_absolute() else (Path.cwd() / path)
+    candidates: list[Path] = []
+    cur: Path | None = None
+    for part in base.parts:
+        cur = Path(part) if cur is None else (cur / part)
+        candidates.append(cur)
+
+    os_root_symlinks: frozenset[str] = (
+        frozenset({"/var", "/tmp", "/etc"}) if sys.platform == "darwin" else frozenset()
+    )
+    for candidate in candidates:
+        if str(candidate) in os_root_symlinks:
+            continue
+        if _is_link_or_junction(candidate):
+            raise OSError(f"Refusing symlink or junction in taint path: {candidate}")
+
+
 @contextlib.contextmanager
 def _advisory_file_lock(
     lock_path: Path,
@@ -605,6 +711,7 @@ def _advisory_file_lock(
     retry_sleep_s: float = _LOCK_RETRY_SLEEP_SECONDS,
     tail_retries: int = _LOCK_TAIL_RETRIES,
     tail_sleep_s: float = _LOCK_TAIL_SLEEP_SECONDS,
+    ancestors_verified: bool = False,
 ) -> Iterator[None]:
     """Acquire an intra-process + cross-process exclusive advisory file lock.
 
@@ -612,13 +719,20 @@ def _advisory_file_lock(
     then falls back to bounded `tail_sleep_s` retries to absorb Windows AV/NTFS
     contention spikes across parallel sibling wrapper processes.
     """
+    if not ancestors_verified:
+        _reject_symlink_or_junction(lock_path.parent)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     total_attempts = max(1, max_retries + max(0, tail_retries))
     lock_box = _get_thread_lock(lock_path)
     with lock_box.lock:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        if _is_link_or_junction(lock_path):
+            raise OSError(f"Refusing symlink or junction in taint path: {lock_path}")
+        open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(lock_path), open_flags, 0o600)
         locked = False
         try:
+            if _stat_is_link_or_junction(os.lstat(lock_path)):
+                raise OSError(f"Refusing symlink or junction in taint path: {lock_path}")
             if sys.platform == "win32":
                 try:
                     if os.fstat(fd).st_size == 0:
@@ -749,9 +863,17 @@ def _parse_and_verify_state_bytes(
 
 
 def _atomic_write_state(
-    state_path: Path, taints: Mapping[str, Mapping[str, Any]], now: float
+    state_path: Path,
+    taints: Mapping[str, Mapping[str, Any]],
+    now: float,
+    *,
+    ancestors_verified: bool = False,
 ) -> None:
     """Atomically write canonical, SHA-256-sealed taint state JSON to `state_path`."""
+    if not ancestors_verified:
+        _reject_symlink_or_junction(state_path)
+    elif _is_link_or_junction(state_path) or _is_link_or_junction(state_path.parent):
+        raise OSError(f"Refusing symlink or junction in taint path: {state_path}")
     state_path.parent.mkdir(parents=True, exist_ok=True)
     updated_at = _utc_iso(now)
     body: dict[str, Any] = {
@@ -773,10 +895,16 @@ def _atomic_write_state(
     tmp_name = f".{state_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     tmp_path = state_path.parent / tmp_name
     try:
-        with open(tmp_path, "wb") as fh:
+        if _is_link_or_junction(tmp_path):
+            raise OSError(f"Refusing symlink or junction in taint path: {tmp_path}")
+        tmp_flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        tmp_fd = os.open(str(tmp_path), tmp_flags, 0o600)
+        with os.fdopen(tmp_fd, "wb") as fh:
             fh.write(encoded)
         for attempt in range(_REPLACE_MAX_RETRIES):
             try:
+                if _is_link_or_junction(state_path):
+                    raise OSError(f"Refusing symlink or junction in taint path: {state_path}")
                 os.replace(tmp_path, state_path)
                 break
             except PermissionError:
@@ -868,6 +996,9 @@ class TaintTracker:
         self._last_mtime_ns: int | None = None
         self._last_size: int | None = None
         self._last_ino: int | None = None
+        self._last_parent_ino: int | None = None
+        self._ancestors_checked: bool = False
+        self._verified_parent_realpath: str | None = None
         self._cached_taints: dict[str, dict[str, Any]] = {}
         self._corrupt = False
         self._corrupt_reason: str | None = None
@@ -906,6 +1037,7 @@ class TaintTracker:
         self._last_mtime_ns = None
         self._last_size = None
         self._last_ino = None
+        self._last_parent_ino = None
         self._cached_taints = {}
         self._corrupt = False
         self._corrupt_reason = None
@@ -914,19 +1046,54 @@ class TaintTracker:
         self._last_mtime_ns = None
         self._last_size = None
         self._last_ino = None
+        self._last_parent_ino = None
+        self._ancestors_checked = False
         self._cached_taints = {}
         self._corrupt = True
         self._corrupt_reason = f"taint_state_io_error:{type(exc).__name__}"
 
+    def _parent_unchanged(self, parent_st: os.stat_result) -> bool:
+        """True if the verified parent is still reached without a swapped ancestor.
+
+        The inode alone is not enough: renaming a grandparent and leaving a junction in
+        its place keeps the inode of the parent directory.
+        """
+        return (
+            self._ancestors_checked
+            and not _stat_is_link_or_junction(parent_st)
+            and parent_st.st_ino == self._last_parent_ino
+            and os.path.realpath(self._state_path.parent) == self._verified_parent_realpath
+        )
+
     def _sync_from_disk_locked(self, now: float) -> bool:
-        """Synchronize cached taints from disk using a single `os.stat()` hot path.
+        """Synchronize cached taints from disk using an `os.lstat()` hot path.
 
         Returns True when synchronization completed (including clean-missing or
-        tampered-JSON states), or False when an I/O or lock timeout error occurred.
+        tampered-JSON states), or False when an I/O, symlink/junction, or lock
+        timeout error occurred.
         """
         try:
-            st = os.stat(self._state_path)
+            parent_st = os.lstat(self._state_path.parent)
+            if _stat_is_link_or_junction(parent_st):
+                raise OSError(
+                    f"Refusing symlink or junction in taint path: {self._state_path.parent}"
+                )
+            if not self._parent_unchanged(parent_st):
+                _reject_symlink_or_junction(self._state_path.parent)
+                self._ancestors_checked = True
+                self._verified_parent_realpath = os.path.realpath(self._state_path.parent)
+                self._last_parent_ino = parent_st.st_ino
+            st = os.lstat(self._state_path)
+            if _stat_is_link_or_junction(st) or _is_link_or_junction(self._state_path):
+                raise OSError(f"Refusing symlink or junction in taint path: {self._state_path}")
         except FileNotFoundError:
+            if not self._ancestors_checked:
+                try:
+                    _reject_symlink_or_junction(self._state_path)
+                except OSError as exc:
+                    self._mark_io_error_locked(exc)
+                    return False
+                self._ancestors_checked = True
             if self._last_mtime_ns is not None or self._corrupt or self._cached_taints:
                 self._clear_cache()
             return True
@@ -944,9 +1111,29 @@ class TaintTracker:
             return True
 
         try:
-            with _advisory_file_lock(self._lock_path):
+            ancestors_ok = self._ancestors_checked
+            if ancestors_ok:
                 try:
-                    st_locked = os.stat(self._state_path)
+                    p_st = os.lstat(self._state_path.parent)
+                    if not self._parent_unchanged(p_st):
+                        ancestors_ok = False
+                except OSError:
+                    ancestors_ok = False
+            with _advisory_file_lock(self._lock_path, ancestors_verified=ancestors_ok):
+                if not ancestors_ok:
+                    _reject_symlink_or_junction(self._state_path)
+                    self._ancestors_checked = True
+                    with contextlib.suppress(OSError):
+                        self._last_parent_ino = os.lstat(self._state_path.parent).st_ino
+                elif _is_link_or_junction(self._state_path):
+                    raise OSError(f"Refusing symlink or junction in taint path: {self._state_path}")
+                try:
+                    st_locked = os.lstat(self._state_path)
+                    if _stat_is_link_or_junction(st_locked):
+                        raise OSError(
+                            f"Refusing symlink or junction in taint path: {self._state_path}"
+                        )
+                    parent_locked = os.lstat(self._state_path.parent)
                     raw = self._state_path.read_bytes()
                 except FileNotFoundError:
                     self._clear_cache()
@@ -956,6 +1143,7 @@ class TaintTracker:
                 self._last_mtime_ns = st_locked.st_mtime_ns
                 self._last_size = st_locked.st_size
                 self._last_ino = st_locked.st_ino
+                self._last_parent_ino = parent_locked.st_ino
 
                 if not ok:
                     self._corrupt = True
@@ -992,10 +1180,29 @@ class TaintTracker:
             return (), False, False
 
         try:
-            with _advisory_file_lock(self._lock_path):
+            ancestors_ok = self._ancestors_checked
+            if ancestors_ok:
+                try:
+                    p_st = os.lstat(self._state_path.parent)
+                    if not self._parent_unchanged(p_st):
+                        ancestors_ok = False
+                except OSError:
+                    ancestors_ok = False
+            with _advisory_file_lock(self._lock_path, ancestors_verified=ancestors_ok):
+                if not ancestors_ok:
+                    _reject_symlink_or_junction(self._state_path)
+                    self._ancestors_checked = True
+                    with contextlib.suppress(OSError):
+                        self._last_parent_ino = os.lstat(self._state_path.parent).st_ino
+                elif _is_link_or_junction(self._state_path):
+                    raise OSError(f"Refusing symlink or junction in taint path: {self._state_path}")
                 disk_taints: dict[str, dict[str, Any]] = {}
                 try:
-                    st_before: os.stat_result | None = os.stat(self._state_path)
+                    st_before: os.stat_result | None = os.lstat(self._state_path)
+                    if st_before is not None and _stat_is_link_or_junction(st_before):
+                        raise OSError(
+                            f"Refusing symlink or junction in taint path: {self._state_path}"
+                        )
                 except FileNotFoundError:
                     st_before = None
 
@@ -1054,11 +1261,13 @@ class TaintTracker:
                             "reason": reason,
                         }
 
-                _atomic_write_state(self._state_path, disk_taints, now)
-                st_after = os.stat(self._state_path)
+                _atomic_write_state(self._state_path, disk_taints, now, ancestors_verified=True)
+                st_after = os.lstat(self._state_path)
+                parent_after = os.lstat(self._state_path.parent)
                 self._last_mtime_ns = st_after.st_mtime_ns
                 self._last_size = st_after.st_size
                 self._last_ino = st_after.st_ino
+                self._last_parent_ino = parent_after.st_ino
                 self._corrupt = False
                 self._corrupt_reason = None
                 self._cached_taints = disk_taints
@@ -1344,21 +1553,23 @@ def get_taint_status(
     path = Path(state_path)
     now = float(clock()) if clock is not None else time.time()
 
-    if not path.exists():
-        return {
-            "schema_version": TAINT_SCHEMA_VERSION,
-            "state_path": str(path),
-            "exists": False,
-            "integrity": "ok",
-            "corrupt_reason": None,
-            "updated_at": None,
-            "active_labels": [],
-            "active_taints": {},
-            "blocked_classes": [],
-        }
-
     try:
+        _reject_symlink_or_junction(path)
+        _reject_symlink_or_junction(_lock_path_for(path))
+        if not path.exists():
+            return {
+                "schema_version": TAINT_SCHEMA_VERSION,
+                "state_path": str(path),
+                "exists": False,
+                "integrity": "ok",
+                "corrupt_reason": None,
+                "updated_at": None,
+                "active_labels": [],
+                "active_taints": {},
+                "blocked_classes": [],
+            }
         with _advisory_file_lock(_lock_path_for(path)):
+            _reject_symlink_or_junction(path)
             try:
                 raw = path.read_bytes()
             except FileNotFoundError:
@@ -1439,14 +1650,19 @@ def get_taint_status(
 def reset_taint_state(state_path: Path | str) -> bool:
     """Atomically remove the taint state file under advisory sidecar lock."""
     path = Path(state_path)
+    lock_path = _lock_path_for(path)
+    _reject_symlink_or_junction(path)
+    _reject_symlink_or_junction(lock_path)
     if not path.exists() and not path.parent.exists():
         return False
 
-    with _advisory_file_lock(_lock_path_for(path)):
+    with _advisory_file_lock(lock_path):
+        _reject_symlink_or_junction(path)
         if not path.exists():
             return False
         for attempt in range(_REPLACE_MAX_RETRIES):
             try:
+                _reject_symlink_or_junction(path)
                 os.unlink(path)
                 return True
             except FileNotFoundError:

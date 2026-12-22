@@ -1,4 +1,4 @@
-"""Adversarial red-team test suite for mcpgov (ingest, analyze, export).
+"""Adversarial input tests for mcpgov (ingest, analyze, export).
 
 Attack surfaces covered:
 1. Secret value leakage in env_keys, CLI args, URLs, and exported artifacts.
@@ -634,7 +634,7 @@ def test_three_server_trifecta_bypassed_by_remote_http_url_host(tmp_path: Path) 
 
 
 def test_eu_ai_act_non_technical_controls_never_false_green(tmp_path: Path) -> None:
-    """EU AI Act governance & documentation controls must NEVER evaluate to SATISFIED."""
+    """EU AI Act controls about governance and documents always need a person."""
     _write_bytes(tmp_path / "CLAUDE.md", "# Policy\n")
     _write_bytes(tmp_path / "AGENTS.md", "# Rules\n")
     _write_bytes(tmp_path / "requirements.txt", "fastmcp==2.0.0\n")
@@ -666,7 +666,6 @@ def test_eu_ai_act_non_technical_controls_never_false_green(tmp_path: Path) -> N
     ]
     assert {a.control.control_id for a in eu_non_tech} == {
         "EU-AI-ACT-ART-9",
-        "EU-AI-ACT-ART-10",
         "EU-AI-ACT-ART-11",
         "EU-AI-ACT-ART-13",
     }
@@ -685,7 +684,7 @@ def test_eu_ai_act_empty_servers_never_false_green(tmp_path: Path) -> None:
     assert all(a.status is AssessmentStatus.NEEDS_REVIEW for a in eu_assessments)
 
 
-def test_eu_ai_act_opaque_pinned_server_must_not_inflate_to_satisfied(tmp_path: Path) -> None:
+def test_eu_ai_act_opaque_pinned_server_must_need_review(tmp_path: Path) -> None:
     """An uninspected opaque server without logging or HITL must NOT pass Art. 12/14/15."""
     _write_bytes(tmp_path / "package-lock.json", '{"lockfileVersion": 3}')
     _write_bytes(
@@ -708,13 +707,13 @@ def test_eu_ai_act_opaque_pinned_server_must_not_inflate_to_satisfied(tmp_path: 
 
     bundle = analyze_bundle(str(tmp_path), artifacts, servers, generated_at=FIXED_TS)
     eu_by_id = {a.control.control_id: a for a in bundle.assessments}
-    assert eu_by_id["EU-AI-ACT-ART-12"].status is not AssessmentStatus.SATISFIED
-    assert eu_by_id["EU-AI-ACT-ART-14"].status is not AssessmentStatus.SATISFIED
-    assert eu_by_id["EU-AI-ACT-ART-15"].status is not AssessmentStatus.SATISFIED
+    assert eu_by_id["EU-AI-ACT-ART-12"].status is not AssessmentStatus.NO_FINDINGS
+    assert eu_by_id["EU-AI-ACT-ART-14"].status is not AssessmentStatus.NO_FINDINGS
+    assert eu_by_id["EU-AI-ACT-ART-15"].status is not AssessmentStatus.NO_FINDINGS
 
 
 def test_unused_import_logging_must_not_inflate_eu_ai_act_art12(tmp_path: Path) -> None:
-    """Merely importing logging without any logging call must not satisfy EU-AI-ACT-ART-12."""
+    """Importing logging without calling it does not count as a log for EU-AI-ACT-ART-12."""
     _write_bytes(tmp_path / "requirements.txt", "fastmcp==2.0.0\n")
     _write_bytes(
         tmp_path / "mcp.json",
@@ -744,7 +743,7 @@ def test_unused_import_logging_must_not_inflate_eu_ai_act_art12(tmp_path: Path) 
     artifacts, servers = collect_bundle_inputs(tmp_path)
     bundle = analyze_bundle(str(tmp_path), artifacts, servers, generated_at=FIXED_TS)
     eu_art12 = next(a for a in bundle.assessments if a.control.control_id == "EU-AI-ACT-ART-12")
-    assert eu_art12.status is not AssessmentStatus.SATISFIED
+    assert eu_art12.status is not AssessmentStatus.NO_FINDINGS
 
 
 # ===========================================================================
@@ -794,7 +793,7 @@ def test_bundle_rejects_tampered_or_malformed_evidence_digests() -> None:
             assessments=(
                 ControlAssessment(
                     control=ctrl,
-                    status=AssessmentStatus.SATISFIED,
+                    status=AssessmentStatus.NO_FINDINGS,
                     evidence_digests=(forged_digest,),
                 ),
             ),

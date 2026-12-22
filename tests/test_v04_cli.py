@@ -409,7 +409,7 @@ def test_e2e_keys_wrap_signing_verify_and_forged_genesis_chain(
     )
     assert main(["verify", str(audit_path)]) == 0
     capsys.readouterr()
-    # B1: Passing --pubkey alone (WITHOUT --require-signatures) MUST fail closed (exit 1)!
+    # Passing --pubkey alone (WITHOUT --require-signatures) MUST fail closed (exit 1)!
     assert main(["verify", str(audit_path), "--pubkey", str(pub_path)]) == 1
     assert "missing ed25519_sig while verifying with --pubkey" in capsys.readouterr().err
     # Explicit --require-signatures also fails closed
@@ -541,7 +541,7 @@ def test_zero_pydantic_hot_path_with_signing_and_cli_wrap_help(tmp_path: Path) -
             (
                 "import sys, mcpgov, mcpgov.wrap, mcpgov.vault, mcpgov.taint, "
                 "mcpgov.signing, mcpgov.cli; "
-                "assert mcpgov.__version__ == '0.5.0'; "
+                "assert mcpgov.__version__ == '0.6.0'; "
                 "pyd = [m for m in sys.modules if m == 'pydantic' or m.startswith('pydantic.')]; "
                 "assert not pyd, f'pydantic loaded: {pyd}'"
             ),
@@ -652,7 +652,7 @@ def test_cli_verify_mixed_downgrade_and_doctor_signing_policy_enforcement(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """B1 CLI: mixed downgrade fails `--pubkey`, passes `--allow-unsigned`, and fails `doctor`."""
+    """Mixed downgrade fails `--pubkey`, passes `--allow-unsigned`, and fails `doctor`."""
     from mcpgov.wrap import _AuditChainWriter
 
     ws = tmp_path / "ws"

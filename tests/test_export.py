@@ -161,7 +161,7 @@ def _make_sample_bundle(*, reverse_order: bool = False, tz_offset_hours: int = 0
                 title="Risk Management System",
                 obligation_type=ObligationType.GOVERNANCE,
             ),
-            status=AssessmentStatus.NOT_SATISFIED,
+            status=AssessmentStatus.OPEN,
             finding_ids=("F-001",),
             evidence_digests=(DIGEST_A, DIGEST_B),
             rationale="Critical cross-server lethal trifecta path remains unmitigated.",
@@ -173,7 +173,7 @@ def _make_sample_bundle(*, reverse_order: bool = False, tz_offset_hours: int = 0
                 title="Technical Documentation",
                 obligation_type=ObligationType.DOCUMENTATION,
             ),
-            status=AssessmentStatus.SATISFIED,
+            status=AssessmentStatus.NO_FINDINGS,
             finding_ids=("F-003",),
             evidence_digests=(DIGEST_C,),
             rationale="Static technical documentation and artifact digests are complete.",
@@ -355,7 +355,7 @@ def test_to_oscal_assessment_results_structure_uuids_and_evidence_binding() -> N
         if f["target"]["type"] == "objective-id"
     }
     assert status_by_target["EU-AI-ACT-ART-9"] == {"state": "not-satisfied", "reason": "fail"}
-    assert status_by_target["EU-AI-ACT-ART-11"] == {"state": "satisfied", "reason": "pass"}
+    assert status_by_target["EU-AI-ACT-ART-11"] == {"state": "not-satisfied", "reason": "other"}
     assert status_by_target["ISO-42001-A.6.2"] == {"state": "not-satisfied", "reason": "other"}
     assert status_by_target["NIST-GAI-2.1"] == {
         "state": "satisfied",
@@ -408,18 +408,19 @@ def test_to_annex_iv_markdown_sections_and_content() -> None:
     bundle = _make_sample_bundle()
     md = to_annex_iv_markdown(bundle)
 
-    assert md.startswith("# EU AI Act Annex IV Technical Documentation\n")
-    assert "## 1. General Description of the System (Annex IV, Section 1)" in md
-    assert "## 2. Architecture, Components & Capability Flows (Annex IV, Section 2)" in md
-    assert "## 3. Tamper-Evident Artifact Manifest (Annex IV, Section 3)" in md
-    assert "## 4. Risk Management & Static Analysis Findings (Annex IV, Section 5)" in md
-    assert "## 5. Regulatory Control Assessments (Annex IV, Section 6)" in md
-    assert "## 6. Human Oversight & Logging Readiness (Annex IV, Sections 4 & 8)" in md
+    assert md.startswith("# Draft input for EU AI Act Annex IV technical documentation\n")
+    assert "nothing of points 4, 6, 8 and 9." in md
+    assert "## 1. General description of the system (Annex IV, point 1)" in md
+    assert "## 2. Architecture, components and capability flows (Annex IV, point 2)" in md
+    assert "## 3. Files read and their digests (Annex IV, point 1(c))" in md
+    assert "## 4. Findings, as input for risk management (Annex IV, point 5)" in md
+    assert "## 5. Status of controls (Annex IV, point 7)" in md
+    assert "## 6. Human oversight and logs (Annex IV, points 2(e) and 3)" in md
 
     assert "shell-runner" in md
     assert "web-fetcher" in md
     assert DIGEST_A in md
-    assert "MCP-TRIFECTA-001" in md
+    assert "| critical | F-001 | shell-runner | `config/mcp.json:14` |" in md
     assert "EU-AI-ACT-ART-9" in md
     assert "`web-fetcher`" in md
 
@@ -474,7 +475,7 @@ def test_all_exporters_handle_empty_bundle() -> None:
 
     md = to_annex_iv_markdown(empty)
     assert "No MCP servers were discovered" in md
-    assert "No static analysis findings detected." in md
+    assert "No findings." in md
 
     data = to_json(empty)
     assert data["artifacts"] == []

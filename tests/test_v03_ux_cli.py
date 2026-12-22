@@ -1,4 +1,4 @@
-"""Comprehensive test suite for mcpgov v0.3.0 UX & CLI commands.
+"""Tests for the demo, doctor, setup, vault and taint commands.
 
 Covers `doctor`, `setup`, `demo`, `vault`, `taint`, and `wrap --vault/--taint-state`.
 """
@@ -559,12 +559,12 @@ def test_cli_taint_text_output_and_invalid_ttl(
 
 
 # ---------------------------------------------------------------------------
-# Wave 4D Regressions: A[P2-1], A[P2-4], B[P1-1], B[P2-2]
+# Hot-path imports, passphrase prompts, and audited taint resets
 # ---------------------------------------------------------------------------
 
 
 def test_zero_pydantic_hot_path_imports_and_cli_wrap_entrypoint(tmp_path: Path) -> None:
-    """A[P2-1]: Importing hot-path modules or invoking `mcpgov wrap` loads 0 pydantic modules."""
+    """Importing hot-path modules or invoking `mcpgov wrap` loads 0 pydantic modules."""
     import subprocess
     import sys
 
@@ -594,7 +594,7 @@ def test_zero_pydantic_hot_path_imports_and_cli_wrap_entrypoint(tmp_path: Path) 
             "-c",
             (
                 "from mcpgov import Finding, __version__; "
-                "assert __version__ == '0.5.0'; "
+                "assert __version__ == '0.6.0'; "
                 "assert Finding.__name__ == 'Finding'"
             ),
         ],
@@ -633,7 +633,7 @@ def test_zero_pydantic_hot_path_imports_and_cli_wrap_entrypoint(tmp_path: Path) 
 def test_cli_vault_verify_and_remove_interactive_getpass_prompt(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A[P2-4]: `vault verify` and `vault remove` prompt via getpass on TTY when locked."""
+    """`vault verify` and `vault remove` prompt via getpass on TTY when locked."""
     vault_path = tmp_path / ".mcpgov" / "vault.enc.json"
     passphrase = "interactive-tty-passphrase-123"
 
@@ -676,7 +676,7 @@ def test_cli_vault_verify_and_remove_interactive_getpass_prompt(
 def test_cli_taint_reset_audits_without_mcpgov_yaml_and_honors_explicit_null(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """B[P1-1]: `taint reset` writes chained audit record even without mcpgov.yaml."""
+    """`taint reset` writes chained audit record even without mcpgov.yaml."""
     # 1. Workspace with NO mcpgov.yaml and NO pre-existing audit.jsonl
     ws_no_yaml = tmp_path / "no_yaml"
     ws_no_yaml.mkdir()

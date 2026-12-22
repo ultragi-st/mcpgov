@@ -1,5 +1,5 @@
-name: "mcpgov — MCP & Agent Governance Evidence Compiler"
-description: "Zero-execution static governance audit for MCP configs & servers emitting SARIF 2.1.0, OSCAL 1.1.2, and EU AI Act Annex IV artifacts."
+name: "mcpgov audit"
+description: "Check the MCP servers and AI client settings of a repository, and write SARIF, OSCAL and Markdown evidence."
 branding:
   icon: "shield"
   color: "blue"
@@ -10,7 +10,7 @@ inputs:
     required: false
     default: "."
   output-dir:
-    description: "Directory where compiled governance artifacts will be written."
+    description: "Directory for the evidence files."
     required: false
     default: "mcpgov-evidence"
   formats:
@@ -22,7 +22,7 @@ inputs:
     required: false
     default: "none"
   verify:
-    description: "Run `mcpgov verify` on the generated bundle against on-disk SHA-256 digests."
+    description: "Run `mcpgov verify` on the result."
     required: false
     default: "true"
   python-version:
@@ -36,7 +36,7 @@ inputs:
 
 outputs:
   bundle-path:
-    description: "Path to the canonical bundle.json."
+    description: "Path to bundle.json."
     value: ${{ steps.audit.outputs.bundle-path }}
   sarif-path:
     description: "Path to the SARIF 2.1.0 report."
@@ -48,7 +48,7 @@ outputs:
     description: "Path to the OSCAL 1.1.2 Component Definition JSON."
     value: ${{ steps.audit.outputs.oscal-cd-path }}
   annex-iv-path:
-    description: "Path to the EU AI Act Annex IV Markdown report."
+    description: "Path to the Markdown draft for EU AI Act Annex IV."
     value: ${{ steps.audit.outputs.annex-iv-path }}
 
 runs:

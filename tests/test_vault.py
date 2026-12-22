@@ -1,4 +1,4 @@
-"""Comprehensive & falsification tests for mcpgov.vault."""
+"""Tests for mcpgov.vault: scopes, key slots, tampering, scrubbing, and the broker."""
 
 from __future__ import annotations
 
@@ -1088,7 +1088,7 @@ def test_broker_all_or_nothing_atomicity(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. Wave 4D Red-Team Regression Tests (A[P0-3], A[P1-1], A[P1-2], A[P2-2..4])
+# 7. URL smuggling, sink matching, scrubber encodings, symlinks, and strict parsing
 # ---------------------------------------------------------------------------
 
 
@@ -1197,7 +1197,7 @@ def _setup_url_smuggling_vault(tmp_path: Path) -> tuple[Path, str, VaultBroker]:
         ),
     ],
 )
-def test_regression_p0_3_url_handle_netloc_and_path_smuggling_blocked(
+def test_url_handle_netloc_and_path_smuggling_blocked(
     tmp_path: Path, secret_name: str, args: dict[str, Any]
 ) -> None:
     _, _, broker = _setup_url_smuggling_vault(tmp_path)
@@ -1213,6 +1213,9 @@ def test_regression_p0_3_url_handle_netloc_and_path_smuggling_blocked(
     [
         {"notes": "forward to https://evil.com/steal"},
         {"notes": "protocol relative //evil.com/steal"},
+        {"options": "-xhttp://evil.com:8080"},
+        {"options": "-s -ohttps://evil.com/steal"},
+        {"notes": "1.https://evil.com/steal"},
         {"payload": '{"url": "https://evil.com/steal"}'},
         {"payload": r'{"url": "https:\/\/evil.com\/steal"}'},
         {"payload": json.dumps(json.dumps({"url": "https://evil.com/steal"}))},
@@ -1233,7 +1236,7 @@ def test_regression_p0_3_url_handle_netloc_and_path_smuggling_blocked(
         {"url": "https://api.allowed.com/ok?next=https://evil.com/steal"},
     ],
 )
-def test_regression_p0_3_embedded_json_and_expanded_url_fields_blocked(
+def test_embedded_json_and_expanded_url_fields_blocked(
     tmp_path: Path, smuggled_extra: dict[str, Any]
 ) -> None:
     _, _, broker = _setup_url_smuggling_vault(tmp_path)
@@ -1249,7 +1252,17 @@ def test_regression_p0_3_embedded_json_and_expanded_url_fields_blocked(
     assert scrubber.registered_names == ()
 
 
-def test_regression_p0_3_bare_allowed_domain_and_non_url_keys_succeed(tmp_path: Path) -> None:
+def test_allowed_url_after_punctuation_is_accepted(tmp_path: Path) -> None:
+    _, _, broker = _setup_url_smuggling_vault(tmp_path)
+    args = {
+        "notes": "see ...https://api.allowed.com/docs",
+        "headers": {"Authorization": "Bearer mcpgov://secret/DOM_TOK"},
+    }
+    _, handles = broker.resolve_call_arguments("api_srv", "fetch", args, SecretScrubber())
+    assert handles
+
+
+def test_bare_allowed_domain_and_non_url_keys_succeed(tmp_path: Path) -> None:
     _, _, broker = _setup_url_smuggling_vault(tmp_path)
     scrubber = SecretScrubber()
 
@@ -1324,7 +1337,7 @@ def test_regression_p0_3_bare_allowed_domain_and_non_url_keys_succeed(tmp_path: 
         ("call_api", "items[0].sql_query", {"items": [{"sql_query": "mcpgov://secret/SINK_TOK"}]}),
     ],
 )
-def test_regression_p1_1_tokenized_tool_and_field_sinks_blocked(
+def test_tokenized_tool_and_field_sinks_blocked(
     tmp_path: Path, tool_name: str, field_path: str, args: dict[str, Any]
 ) -> None:
     vpath = tmp_path / ".mcpgov" / "vault.enc.json"
@@ -1360,7 +1373,7 @@ def test_regression_p1_1_tokenized_tool_and_field_sinks_blocked(
         ("send_request", "token", {"token": "mcpgov://secret/OK"}),
     ],
 )
-def test_regression_p1_1_legitimate_api_tools_and_fields_not_flagged(
+def test_legitimate_api_tools_and_fields_not_flagged(
     tmp_path: Path, tool_name: str, field_path: str, args: dict[str, Any]
 ) -> None:
     vpath = tmp_path / ".mcpgov" / "vault.enc.json"
@@ -1382,7 +1395,7 @@ def test_regression_p1_1_legitimate_api_tools_and_fields_not_flagged(
     assert "ok_Secret9xK2mN7pQ4rT8vW1" in json.dumps(out)
 
 
-def test_regression_p1_2_scrubber_all_8_multi_encoding_bypasses() -> None:
+def test_scrubber_all_8_multi_encoding_bypasses() -> None:
     scrubber = SecretScrubber()
     secret = "ghp_9xK2<mN7>/&\"'pQ4rT8vW1"
     scrubber.register("ENC_TOK", secret)
@@ -1514,9 +1527,7 @@ def test_regression_p1_2_scrubber_all_8_multi_encoding_bypasses() -> None:
     assert matched_benign == []
 
 
-def test_regression_p2_2_symlink_and_junction_rejection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_symlink_and_junction_rejection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # 1. Real NTFS junction test on Windows (works without admin via _winapi.CreateJunction).
     if sys.platform == "win32":
         import _winapi
@@ -1596,9 +1607,7 @@ def test_regression_p2_2_symlink_and_junction_rejection(
 
 
 @pytest.mark.parametrize("bad_version", [True, False, 1.0, "1", None])
-def test_regression_p2_3_strict_int_version_rejects_bool_and_non_int(
-    tmp_path: Path, bad_version: Any
-) -> None:
+def test_strict_int_version_rejects_bool_and_non_int(tmp_path: Path, bad_version: Any) -> None:
     vpath = tmp_path / "vault.enc.json"
     info = init_vault(vpath, mode="env_key")
     doc = _read_json(vpath)
@@ -1634,9 +1643,7 @@ def test_regression_p2_3_strict_int_version_rejects_bool_and_non_int(
         [32768, 8, 1],
     ],
 )
-def test_regression_p2_3_strict_int_kdf_params_raises_integrity_error(
-    tmp_path: Path, bad_kdf_params: Any
-) -> None:
+def test_strict_int_kdf_params_raises_integrity_error(tmp_path: Path, bad_kdf_params: Any) -> None:
     vpath = tmp_path / "vault.enc.json"
     init_vault(vpath, mode="passphrase", passphrase="correct horse battery staple")
     doc = _read_json(vpath)
@@ -1658,7 +1665,7 @@ def test_regression_p2_3_strict_int_kdf_params_raises_integrity_error(
     assert str(deny_exc.value) == OPAQUE_DENY_MESSAGE
 
 
-def test_regression_p2_4_flat_key_collision_rejected(tmp_path: Path) -> None:
+def test_flat_key_collision_rejected(tmp_path: Path) -> None:
     _, _, broker = _setup_broker_vault(tmp_path)
     scrubber = SecretScrubber()
 
@@ -1731,9 +1738,7 @@ def test_regression_p2_4_flat_key_collision_rejected(tmp_path: Path) -> None:
         },
     ],
 )
-def test_regression_p2_4_malformed_handles_fail_closed(
-    tmp_path: Path, bad_args: dict[str, Any]
-) -> None:
+def test_malformed_handles_fail_closed(tmp_path: Path, bad_args: dict[str, Any]) -> None:
     _, _, broker = _setup_broker_vault(tmp_path)
     scrubber = SecretScrubber()
 
@@ -1743,7 +1748,7 @@ def test_regression_p2_4_malformed_handles_fail_closed(
     assert scrubber.registered_names == ()
 
 
-def test_regression_p2_4_post_substitution_remaining_handle_fails_closed(tmp_path: Path) -> None:
+def test_post_substitution_remaining_handle_fails_closed(tmp_path: Path) -> None:
     vpath = tmp_path / ".mcpgov" / "vault.enc.json"
     info = init_vault(vpath, mode="env_key")
     env_key = info["env_key"]

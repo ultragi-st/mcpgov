@@ -345,7 +345,7 @@ def test_verify_audit_jsonl_detects_all_tamper_modes(tmp_path: Path) -> None:
         harden_workspace(tmp_path, clients=("unknown-client",))
 
 
-def test_p1_2_harden_toml_array_of_tables_datetime_and_vscode_jsonc(tmp_path: Path) -> None:
+def test_harden_toml_array_of_tables_datetime_and_vscode_jsonc(tmp_path: Path) -> None:
     # Codex config with [[notify]] array-of-tables and TOML datetime/date/time values
     (tmp_path / ".codex").mkdir()
     (tmp_path / ".codex" / "config.toml").write_text(
@@ -396,7 +396,7 @@ def test_p1_2_harden_toml_array_of_tables_datetime_and_vscode_jsonc(tmp_path: Pa
     assert vscode_parsed["chat.agent.sandbox.enabled"] is True
 
 
-def test_p1_3_harden_claude_placement_and_all_unsafe_modes(tmp_path: Path) -> None:
+def test_harden_claude_placement_and_all_unsafe_modes(tmp_path: Path) -> None:
     from mcpgov.clients import discover_client_profiles
 
     for unsafe_mode in ("bypassPermissions", "auto", "dontAsk"):
@@ -429,7 +429,7 @@ def test_p1_3_harden_claude_placement_and_all_unsafe_modes(tmp_path: Path) -> No
         assert claude_profiles and claude_profiles[0].bypass_mode_disabled is True
 
 
-def test_p0_1_init_policy_fetch_rule_fails_closed_explicitly(tmp_path: Path) -> None:
+def test_init_policy_fetch_rule_fails_closed_explicitly(tmp_path: Path) -> None:
     specs = [
         McpServerSpec(
             name="fetcher",
@@ -470,12 +470,12 @@ def test_load_policy_backward_compatible_with_v02_schema(tmp_path: Path) -> None
 
 
 # ---------------------------------------------------------------------------
-# Wave 4D Regressions: B[P1-3] & B[P2-1]
+# Claude shell denies, OpenCode nested permissions, Codex, and stdio wrapping
 # ---------------------------------------------------------------------------
 
 
 def test_harden_claude_shell_bypass_denies_and_opencode_nested_bash_map(tmp_path: Path) -> None:
-    """B[P1-3]: Expanded Claude shell denies and OpenCode nested permission.bash map."""
+    """Expanded Claude shell denies and OpenCode nested permission.bash map."""
     from mcpgov.analyze import analyze_bundle
     from mcpgov.ingest import collect_extended_inputs
 
@@ -540,7 +540,7 @@ def test_harden_claude_shell_bypass_denies_and_opencode_nested_bash_map(tmp_path
 
 
 def test_harden_codex_full_auto_and_modern_permissions_no_legacy_conflict(tmp_path: Path) -> None:
-    """B[P2-1]: Codex full-auto + [permissions.*] hardens cleanly with 0 MCP-AGENT-005."""
+    """Codex full-auto + [permissions.*] hardens cleanly with 0 MCP-AGENT-005."""
     from mcpgov.analyze import analyze_bundle
     from mcpgov.ingest import collect_extended_inputs
 
@@ -581,7 +581,7 @@ def test_harden_codex_full_auto_and_modern_permissions_no_legacy_conflict(tmp_pa
 def test_wrap_stdio_configs_covers_all_client_config_formats(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """B[P2-1]: Wrap stdio servers in mcp.json, .roo, .gemini, opencode.json, and .codex."""
+    """Wrap stdio servers in mcp.json, .roo, .gemini, opencode.json, and .codex."""
     monkeypatch.setattr("mcpgov.policy.mcpgov_on_user_path", lambda: True)
     (tmp_path / "mcp.json").write_text(
         json.dumps({"mcpServers": {"root_srv": {"command": "python", "args": ["a.py"]}}}),

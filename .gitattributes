@@ -1,0 +1,2 @@
+# The tool compares digests, so every system must check out the same bytes.
+* text=auto eol=lf

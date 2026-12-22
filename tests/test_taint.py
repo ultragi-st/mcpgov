@@ -1,4 +1,4 @@
-"""Comprehensive tests for `mcpgov.taint` (Cross-Server Lethal Trifecta Circuit Breaker)."""
+"""Tests for `mcpgov.taint` (Cross-Server Lethal Trifecta Circuit Breaker)."""
 
 from __future__ import annotations
 
@@ -938,7 +938,9 @@ def test_operator_status_mark_reset_and_validation(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_hot_path_100_steady_calls_under_50ms_and_immediate_ttl_refresh(tmp_path: Path) -> None:
+def test_hot_path_neither_reads_nor_writes_the_state_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     state = _state_path(tmp_path)
     tracker = TaintTracker(state, ttl_seconds=900.0)
 
@@ -952,8 +954,11 @@ def test_hot_path_100_steady_calls_under_50ms_and_immediate_ttl_refresh(tmp_path
     assert first.newly_added == (LABEL_UNTRUSTED_INGRESS,)
     mtime_after_first = state.stat().st_mtime_ns
 
-    # 100 consecutive pure-check (non-taint-producing) calls hit stat cache (< 50 ms, 0 disk writes)
-    t0 = time.perf_counter()
+    def fail(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the state file was read again")
+
+    # Calls that add no label use the cached state: nothing is parsed or written.
+    monkeypatch.setattr(json, "loads", fail)
     for _ in range(100):
         dec = tracker.evaluate_and_record(
             server_name="neutral",
@@ -962,10 +967,7 @@ def test_hot_path_100_steady_calls_under_50ms_and_immediate_ttl_refresh(tmp_path
         )
         assert dec.allowed is True
         assert dec.newly_added == ()
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
     assert state.stat().st_mtime_ns == mtime_after_first
-    assert elapsed_ms < 50.0, f"100 pure-check calls took {elapsed_ms:.2f} ms (limit: 50 ms)"
 
 
 def test_immediate_ttl_refresh_persists_across_sibling_trackers(tmp_path: Path) -> None:
@@ -1104,11 +1106,11 @@ def test_corrupt_tracker_recovers_after_external_reset_on_forced_mark(tmp_path: 
 
 
 # ---------------------------------------------------------------------------
-# 12. Wave 4D Red-Team Regression Tests (B[P0-1], B[P0-2], B[P1-4], B[P1-5])
+# 12. Safe-domain bypasses, resources/read, tag overrides, and I/O failures
 # ---------------------------------------------------------------------------
 
 
-def test_redteam_b_p0_1_safe_egress_domains_bypasses() -> None:
+def test_safe_egress_domains_bypasses() -> None:
     from mcpgov.taint import _EMBEDDED_URL_RE
 
     safe = ("docs.python.org", "api.github.com")
@@ -1216,7 +1218,7 @@ def test_redteam_b_p0_1_safe_egress_domains_bypasses() -> None:
     assert ROLE_EGRESS in destructive_roles
 
 
-def test_redteam_b_p0_2_resources_read_complete_classification() -> None:
+def test_resources_read_complete_classification() -> None:
     # Relative workspace path without URI scheme -> ROLE_SENSITIVE_READ
     assert classify_tool_taint(
         server_name="res",
@@ -1308,7 +1310,7 @@ def test_redteam_b_p0_2_resources_read_complete_classification() -> None:
         assert ROLE_UNTRUSTED_INGRESS in roles, f"Scheme {scheme}:// missed ROLE_UNTRUSTED_INGRESS"
 
 
-def test_redteam_b_p1_4_tool_tags_never_suppress_secret_handle(tmp_path: Path) -> None:
+def test_tool_tags_never_suppress_secret_handle(tmp_path: Path) -> None:
     # Even taint_exempt CANNOT suppress ROLE_SENSITIVE_READ when mcpgov://secret/ is in arguments
     roles_exempt = classify_tool_taint(
         server_name="api",
@@ -1346,7 +1348,7 @@ def test_redteam_b_p1_4_tool_tags_never_suppress_secret_handle(tmp_path: Path) -
     assert blocked.rule == "taint_trifecta_blocked"
 
 
-def test_redteam_b_p1_5_taint_tracker_fails_closed_on_io_and_timeout_errors(
+def test_taint_tracker_fails_closed_on_io_and_timeout_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import contextlib
