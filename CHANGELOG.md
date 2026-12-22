@@ -2,6 +2,11 @@
 
 For versions before 0.6.0, see the [releases page](https://github.com/ultragi-st/mcpgov/releases).
 
+## 0.7.0 - 2026-12-22
+
+- **New policies are usable from the start.** `setup` and `init-policy` used to make almost every server read-only and allow no web address. Now servers can act, except for tools whose name says that they run commands or delete, and can reach public web addresses. Databases stay read-only and file servers stay inside the project folder. Existing policies do not change. For the old behavior, set `read_only: true` and `allow_any_public_domain: false`.
+- **Patterns in `deny_tools` ignore case.** `*delete*` now also refuses `DELETE_ROW`.
+
 ## 0.6.0 - 2026-12-22
 
 ### Before you upgrade

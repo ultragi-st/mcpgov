@@ -4,7 +4,7 @@ This draft holds only what mcpgov can read from configuration files and code. It
 
 - **Folder:** `examples`
 - **Date (UTC):** 2026-12-22T00:00:00Z
-- **Made with:** mcpgov 0.6.0
+- **Made with:** mcpgov 0.7.0
 - **Files read:** 3
 - **MCP servers:** 3
 - **Findings:** 5 `critical`, 10 `high`, 3 `medium`

@@ -1067,8 +1067,8 @@ def evaluate_tool_access(
         return False, f"Tool {tool_name!r} is explicitly denied"
     if tool_name in exact_allow:
         return True, "explicit_allow"
-    for pat in pattern_deny:
-        if fnmatch.fnmatchcase(tool_name, pat):
+    for pat in pattern_deny:  # ignore case: DELETE_ROW must not slip past *delete*
+        if fnmatch.fnmatchcase(tool_name.lower(), pat.lower()):
             return False, f"Tool {tool_name!r} matched deny pattern {pat!r}"
     for pat in pattern_allow:
         if fnmatch.fnmatchcase(tool_name, pat):
@@ -2080,6 +2080,8 @@ def deny_hint(rule: str, reason: str, server: str) -> str:
             "mcpgov.yaml, or run 'mcpgov taint reset' from your own terminal "
             "(agents are denied this command)"
         )
+    if rule == "tool_access" and "deny pattern" in reason:
+        return f"To allow: remove that pattern from servers.{srv}.deny_tools in mcpgov.yaml"
     if rule == "tool_access":
         return (
             f"To allow: add the tool to servers.{srv}.allow_tools or remove it from "

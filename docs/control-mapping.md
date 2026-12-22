@@ -87,7 +87,7 @@ Trust Services Criteria, common criteria. Only on this page: the tool does not g
 | Control | What mcpgov does | Evidence | Not covered |
 | --- | --- | --- | --- |
 | CC6.1: logical access to protected information | `wrap` allows or refuses each tool of each server. The vault encrypts API keys | `mcpgov.yaml`, `.mcpgov/audit.jsonl`, `mcpgov vault list` | User accounts and login. mcpgov does not identify the person |
-| CC6.3: access by role and least privilege | New policies are read-only, except for file servers, which can write inside the project folder. `tighten` proposes to remove tools that were not used | `mcpgov.yaml`, `mcpgov tighten` | Roles, separation of duties and periodic reviews of users |
+| CC6.3: access by role and least privilege | New policies refuse tools that run commands or delete, keep databases read-only, and keep file servers inside the project folder. `tighten` proposes to remove tools that were not used | `mcpgov.yaml`, `mcpgov tighten` | Roles, separation of duties and periodic reviews of users |
 | CC6.6: threats from outside | `wrap` limits web addresses and removes known patterns of hidden instructions | `.mcpgov/audit.jsonl` | Firewalls, and connections that a server opens on its own |
 | CC6.7: limits on sending information | `wrap` refuses to send data out after the session read untrusted content and private data | `.mcpgov/audit.jsonl` | Connections that a server opens on its own |
 | CC6.8: unauthorized or malicious software | Reports packages without a fixed version and hidden code in skills. `wrap` refuses tools that are not in the lockfile | `results.sarif.json`, `mcpgov.lock.json` | Malware detection |
@@ -119,7 +119,7 @@ Only on this page: the tool does not give them a status.
 | --- | --- | --- | --- |
 | AC-3: access enforcement | `wrap` refuses calls that the policy does not allow | `mcpgov.yaml`, `.mcpgov/audit.jsonl` | Access of people |
 | AC-4: information flow | `wrap` refuses to send data out after the session read untrusted content and private data | `.mcpgov/audit.jsonl` | Connections that a server opens on its own |
-| AC-6: least privilege | New policies are read-only, except for file servers, which can write inside the project folder. `tighten` proposes to remove tools that were not used | `mcpgov.yaml`, `mcpgov tighten` | Permissions of the operating system |
+| AC-6: least privilege | New policies refuse tools that run commands or delete, keep databases read-only, and keep file servers inside the project folder. `tighten` proposes to remove tools that were not used | `mcpgov.yaml`, `mcpgov tighten` | Permissions of the operating system |
 | AU-3, AU-12: audit records | `wrap` writes time, server, tool, decision and reason for each call | `.mcpgov/audit.jsonl` | The identity of the person |
 | AU-9: protection of audit records | Each record contains the digest of the previous one. Signatures are optional | `mcpgov verify` | Deletion of the file or of the last records |
 | AU-10: non-repudiation | Only with signing on: the signature shows that the holder of the key wrote the record | `mcpgov verify --pubkey` | Which person holds the key |

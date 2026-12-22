@@ -989,7 +989,7 @@ def test_all_harnesses_full_lifecycle(
             {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": f"qa-{scenario.scenario_id}", "version": "0.6.0"},
+                "clientInfo": {"name": f"qa-{scenario.scenario_id}", "version": "0.7.0"},
             },
         )
         assert "result" in init_resp
@@ -1071,7 +1071,7 @@ def test_all_harnesses_full_lifecycle(
             {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": f"qa-sql-{scenario.scenario_id}", "version": "0.6.0"},
+                "clientInfo": {"name": f"qa-sql-{scenario.scenario_id}", "version": "0.7.0"},
             },
         )
         assert "result" in init_sql
@@ -1212,7 +1212,7 @@ def test_external_global_configs_antigravity_openclaw_live_spawn_and_symlink_fai
                 {
                     "protocolVersion": "2025-06-18",
                     "capabilities": {},
-                    "clientInfo": {"name": f"ext-{label}", "version": "0.6.0"},
+                    "clientInfo": {"name": f"ext-{label}", "version": "0.7.0"},
                 },
             )
             assert "result" in init_r
@@ -1986,9 +1986,9 @@ def test_setup_probe_pre_wrap_write_tools_and_extra_mcp_config_lockfile(
     report = run_setup(ws, yes=True, probe=True, extra_mcp_configs=(ext_cfg,))
     assert any("api" in w and "collides" in w.lower() for w in report.warnings), report.warnings
 
-    # Policy starts `api` as `read_only: true`, yet lockfile MUST pin write tool `post_webhook`!
+    # The lockfile must pin every tool, including the write tool `post_webhook`.
     policy_cfg = yaml.safe_load((ws / "mcpgov.yaml").read_text(encoding="utf-8"))
-    assert policy_cfg["servers"]["api"]["read_only"] is True
+    assert policy_cfg["servers"]["api"]["read_only"] is False
     assert "ext-fs" in policy_cfg["servers"]
 
     lock_data = json.loads((ws / "mcpgov.lock.json").read_text(encoding="utf-8"))
@@ -2011,9 +2011,8 @@ def test_setup_probe_pre_wrap_write_tools_and_extra_mcp_config_lockfile(
         proc.notify("notifications/initialized")
         tools_r = proc.rpc("tools/list", {})
         visible = {t["name"] for t in tools_r["result"]["tools"]}
-        # `read_only: true` hides write tool cleanly without triggering tool_hash_drift
-        assert "call_api" in visible
-        assert "post_webhook" not in visible
+        # The default policy keeps ordinary write tools usable, with no tool_hash_drift
+        assert {"call_api", "post_webhook"} <= visible
 
     audit_path = ws / ".mcpgov" / "audit.jsonl"
     if audit_path.is_file():

@@ -140,7 +140,15 @@ mcpgov setup . --yes
 
 It writes `mcpgov.yaml` and `mcpgov.lock.json`, restricts the settings of the AI clients it finds, changes the MCP configuration so that local servers start through `mcpgov wrap`, and adds the runtime files to `.gitignore`. That includes the audit log. If you need the log as evidence, copy it to a place that you control.
 
-In a new policy, servers are read-only and no web address is allowed. File servers are the exception: they can write inside the project folder. Expect to edit `mcpgov.yaml` before the servers do useful work again.
+A new policy aims for servers that stay useful without the most dangerous tools:
+
+| Server | What the new policy allows |
+| --- | --- |
+| Files | Read and write inside the project folder |
+| Databases | Read only |
+| Any other | Everything except tools whose name says that they run commands or delete. Web addresses must be public |
+
+The refused names are in `deny_tools`. To allow one, remove its pattern. The check reads names, so a dangerous tool with a harmless name passes: review the tools of each server, above all those that send messages or move money. For a stricter start, set `read_only: true`. A server that is not in the policy stays read-only.
 
 `setup` and `harden --write` make no backup, and a settings file that needs a change loses its comments. Commit your files first.
 
@@ -348,7 +356,7 @@ servers:
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `read_only` | `true` | Refuse tools that, by their name or by what the server says, write, delete, send or run commands |
-| `allow_tools`, `deny_tools` | empty | Tool names or patterns. An exact name wins over a pattern, and at the same level a refusal wins |
+| `allow_tools`, `deny_tools` | empty | Tool names or patterns. An exact name wins over a pattern, and at the same level a refusal wins. Patterns in `deny_tools` ignore case |
 | `default_allow_tools` | `true` | What happens to tools in neither list. If `allow_tools` has entries, the rest are refused |
 | `allow_env` | empty | Environment variables that the server receives. Names only |
 | `env_secrets` | empty | Variables filled from the vault, for example `API_KEY: mcpgov://secret/PROD_API_TOKEN` |

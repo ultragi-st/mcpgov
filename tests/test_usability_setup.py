@@ -19,6 +19,7 @@ from mcpgov.doctor import run_doctor
 from mcpgov.ingest import collect_extended_inputs
 from mcpgov.models import Severity
 from mcpgov.policy import (
+    BALANCED_DENY_TOOLS,
     PolicyConfig,
     ServerPolicy,
     _is_already_wrapped,
@@ -28,6 +29,7 @@ from mcpgov.policy import (
     mcpgov_on_user_path,
 )
 from mcpgov.ux import format_setup_text, run_setup
+from mcpgov.wrap import evaluate_tool_access
 
 
 def _make_realistic_workspace(ws: Path) -> Path:
@@ -190,17 +192,17 @@ def test_init_policy_path_jailed_fs_servers_allow_writes(tmp_path: Path) -> None
     servers = loaded["servers"]
     assert servers["filesystem"]["read_only"] is False
     assert servers["filesystem"]["arg_rules"]["*"]["path_jail"]["allowed_roots"] == ["."]
-    # No path jail (egress / SQL) -> read-only stays on.
-    assert servers["fetch"]["read_only"] is True
+    assert servers["filesystem"]["deny_tools"] == []
+    # Databases stay read-only; the rest may act without running commands or deleting.
     assert servers["postgres"]["read_only"] is True
-    # Unrecognized servers only get the generic fallback jail, which constrains nothing for
-    # a SaaS API, so they stay read-only.
-    assert servers["linear"]["read_only"] is True
+    for name in ("fetch", "linear"):
+        assert servers[name]["read_only"] is False
+        assert servers[name]["deny_tools"] == list(BALANCED_DENY_TOOLS)
 
     assert "# filesystem: writes allowed inside workspace" in text
     assert (
-        "# fetch: no domains allowed yet -> edit "
-        "servers.fetch.arg_rules['*'].url_allow_domains.allowed_domains"
+        "# fetch: egress to any public domain "
+        "(servers.fetch.arg_rules['*'].url_allow_domains.allow_any_public_domain)"
     ) in text
     assert "safe_egress_domains" in text and "#   - docs.python.org" in text
     assert "mcpgov taint reset" in text
@@ -208,9 +210,29 @@ def test_init_policy_path_jailed_fs_servers_allow_writes(tmp_path: Path) -> None
     assert all("block_outbound_secrets" not in cfg for cfg in servers.values())
 
 
-def test_init_policy_fs_read_only_signal_does_not_enable_writes(tmp_path: Path) -> None:
-    """A server that merely reads files (fs_read) keeps read_only: true; destructive tools
-    such as drop_table are not constrained by a path jail."""
+@pytest.mark.parametrize(
+    ("tool", "allowed"),
+    [
+        *((t, True) for t in ("Click", "Type", "create_issue", "send_message", "get_skill")),
+        *((t, True) for t in ("browser_navigate", "retrieval_search", "process_image")),
+        *((t, False) for t in ("PowerShell", "run_command", "execute_code", "runScript")),
+        *((t, False) for t in ("GMAIL_DELETE_MESSAGE", "drop_table", "kill_process")),
+        *((t, False) for t in ("Registry", "Process", "FileSystem", "browser_evaluate")),
+    ],
+)
+def test_balanced_default_is_usable_and_refuses_dangerous_tools(tool: str, allowed: bool) -> None:
+    assert evaluate_tool_access(tool, [], BALANCED_DENY_TOOLS)[0] is allowed
+
+
+def test_balanced_default_drops_dangerous_tools_from_known_list(tmp_path: Path) -> None:
+    spec = {"name": "crm", "command": "python", "tools": ["get_user", "delete_user"]}
+    crm = yaml.safe_load(init_policy(tmp_path, [spec]))["servers"]["crm"]
+    assert crm["allow_tools"] == ["get_user"]
+    assert not evaluate_tool_access("delete_user", crm["allow_tools"], crm["deny_tools"])[0]
+
+
+def test_init_policy_only_file_servers_skip_the_deny_list(tmp_path: Path) -> None:
+    """A path jail does not constrain drop_table or exec, so only real file servers skip it."""
     specs = [
         {
             "name": "mock",
@@ -229,12 +251,8 @@ def test_init_policy_fs_read_only_signal_does_not_enable_writes(tmp_path: Path) 
         },
     ]
     servers = yaml.safe_load(init_policy(tmp_path, specs))["servers"]
-    assert servers["mock"]["read_only"] is True
-    assert servers["docs"]["read_only"] is True
-    assert servers["fs"]["read_only"] is False
-    assert servers["srv"]["read_only"] is False
-    # Shell traits add no_shell_meta; the jail does not constrain exec, so stay read-only.
-    assert servers["repo-tools"]["read_only"] is True
+    assert not any(cfg["read_only"] for cfg in servers.values())
+    assert {n for n, cfg in servers.items() if not cfg["deny_tools"]} == {"fs", "srv"}
 
 
 def test_setup_text_lists_posture_and_every_added_client_rule(
@@ -248,8 +266,8 @@ def test_setup_text_lists_posture_and_every_added_client_rule(
     assert "filesystem: writes allowed inside workspace" in out
     assert "(servers.filesystem.read_only)" in out
     assert (
-        "fetch: no domains allowed yet -> edit "
-        "servers.fetch.arg_rules['*'].url_allow_domains.allowed_domains"
+        "fetch: egress to any public domain "
+        "(servers.fetch.arg_rules['*'].url_allow_domains.allow_any_public_domain)"
     ) in out
     assert "mcpgov taint reset" in out and "safe_egress_domains" in out
 

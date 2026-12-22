@@ -1208,7 +1208,7 @@ def _infer_arg_rules(info: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         wildcard_rules["url_allow_domains"] = {
             "fields": ["url", "uri"],
             "allowed_domains": [],
-            "allow_any_public_domain": False,
+            "allow_any_public_domain": True,
             "allow_http_localhost": False,
         }
     if not wildcard_rules:
@@ -1252,10 +1252,9 @@ def _is_workspace_jailed_fs_server(
 ) -> bool:
     """True for filesystem-style servers whose inferred path_jail confines them to `.`.
 
-    The generic fallback path_jail given to unrecognized servers does not qualify: for a
-    SaaS/API server the jail constrains nothing, so it keeps ``read_only: true``. Servers that
-    also show database, shell or network traits (any other inferred arg rule) stay read-only
-    too, because the jail does not constrain e.g. a ``drop_table`` or ``exec`` tool.
+    Other servers do not qualify, because the jail does not constrain e.g. a ``drop_table``
+    or ``exec`` tool. Their generated policy adds ``BALANCED_DENY_TOOLS``, or stays
+    ``read_only: true`` for databases.
     """
     if not _has_fs_write_signal(info):
         return False
@@ -1264,6 +1263,40 @@ def _is_workspace_jailed_fs_server(
         return False
     jail = wildcard.get("path_jail")
     return isinstance(jail, Mapping) and list(jail.get("allowed_roots") or ()) == ["."]
+
+
+# Tools a generated policy refuses on servers that may write: running commands or code, and
+# deletions that usually cannot be undone. Patterns ignore case (see evaluate_tool_access).
+BALANCED_DENY_TOOLS: tuple[str, ...] = (
+    "*shell*",
+    "*bash*",
+    "*terminal*",
+    "*command*",
+    "*exec*",
+    "*evaluate*",
+    "*run*code*",
+    "*run*script*",
+    "*run*python*",
+    "*delete*",
+    "*remove*",
+    "*destroy*",
+    "*purge*",
+    "*wipe*",
+    "*truncate*",
+    "*uninstall*",
+    "*drop*table*",
+    "*drop*collection*",
+    "*drop*database*",
+    "kill*",
+    "*[_-]kill*",
+    "FileSystem",
+    "Process",
+    "Registry",
+)
+
+
+def _matches_balanced_deny(tool: str) -> bool:
+    return any(fnmatch.fnmatchcase(tool.lower(), pat.lower()) for pat in BALANCED_DENY_TOOLS)
 
 
 _TAINT_GUIDANCE_COMMENT: tuple[str, ...] = (
@@ -1306,6 +1339,11 @@ def describe_server_posture(name: str, cfg: Mapping[str, Any]) -> list[str]:
         lines.append(
             f"{name}: read-only; write/destructive tools are hidden and denied "
             f"-> set {srv_key}.read_only: false to allow writes"
+        )
+    elif set(BALANCED_DENY_TOOLS) <= {str(t) for t in cfg.get("deny_tools") or ()}:
+        lines.append(
+            f"{name}: can act, but tools that run commands or delete are refused "
+            f"({srv_key}.deny_tools)"
         )
     elif jail is not None:
         roots = [str(r) for r in (jail[1].get("allowed_roots") or ())]
@@ -1368,13 +1406,18 @@ def init_policy(target: Path, server_specs: Sequence[Any] = ()) -> str:
         if secret_env:
             env_comments[name] = secret_env
         arg_rules = _infer_arg_rules(info)
+        # Databases start read-only. Filesystem-style servers are confined by path_jail +
+        # defaults.deny_globs. The rest may act, except for BALANCED_DENY_TOOLS.
+        read_only = "sql_read_only" in arg_rules["*"]
+        balanced = not read_only and not _is_workspace_jailed_fs_server(info, arg_rules)
+        tools = [str(t) for t in info.get("tools") or ()]
+        if balanced:  # an exact allow would win over a deny pattern
+            tools = [t for t in tools if not _matches_balanced_deny(t)]
         servers_dict[name] = {
-            # Filesystem-style servers are confined to the workspace by path_jail +
-            # defaults.deny_globs, so writes stay enabled; everything else starts read-only.
-            "read_only": not _is_workspace_jailed_fs_server(info, arg_rules),
+            "read_only": read_only,
             "allow_env": safe_env,
-            "allow_tools": list(info.get("tools") or ()),
-            "deny_tools": [],
+            "allow_tools": tools,
+            "deny_tools": list(BALANCED_DENY_TOOLS) if balanced else [],
             "arg_rules": arg_rules,
         }
 
@@ -2910,7 +2953,7 @@ def tighten_policy(
             _deny_list: list[str] = deny_list,
         ) -> bool:
             return tool_name in _deny_set or any(
-                fnmatch.fnmatchcase(tool_name, pat) for pat in _deny_list
+                fnmatch.fnmatchcase(tool_name.lower(), pat.lower()) for pat in _deny_list
             )
 
         allowed_obs = sorted(t for t in obs_set if not _is_denied(t))

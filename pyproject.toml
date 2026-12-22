@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcpgov"
-version = "0.6.0"
+version = "0.7.0"
 description = "Checks and limits what AI assistants can do through MCP servers, and writes evidence that an auditor can verify."
 readme = "README.md"
 license = "Apache-2.0"

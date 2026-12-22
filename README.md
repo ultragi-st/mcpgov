@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/ultragi-st/mcpgov/actions/workflows/ci.yml/badge.svg)](https://github.com/ultragi-st/mcpgov/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Release: v0.6.0](https://img.shields.io/badge/release-v0.6.0-blue.svg)](https://github.com/ultragi-st/mcpgov/releases/tag/v0.6.0)
+[![Release: v0.7.0](https://img.shields.io/badge/release-v0.7.0-blue.svg)](https://github.com/ultragi-st/mcpgov/releases/tag/v0.7.0)
 
 mcpgov checks and limits what AI assistants can do through MCP servers, and writes evidence that an auditor can verify. It runs on your computer and uses no cloud service and no AI model.
 
@@ -29,10 +29,10 @@ You need Python 3.12 or later and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 # 1. Try it. This uses a temporary folder and made-up secrets, not your files
-uvx --from git+https://github.com/ultragi-st/mcpgov@v0.6.0 mcpgov demo
+uvx --from git+https://github.com/ultragi-st/mcpgov@v0.7.0 mcpgov demo
 
 # 2. Install it
-uv tool install git+https://github.com/ultragi-st/mcpgov@v0.6.0
+uv tool install git+https://github.com/ultragi-st/mcpgov@v0.7.0
 
 # 3. Write the evidence files for the project in the current folder
 mcpgov audit . --out mcpgov-evidence
@@ -44,7 +44,7 @@ To apply limits, run `mcpgov setup . --dry-run`. It shows the changes for the as
 
 ## What the demo shows
 
-`mcpgov demo` replays eight cases against two test servers. This is real output of v0.6.0, trimmed to four cases:
+`mcpgov demo` replays eight cases against two test servers. This is real output of v0.7.0, trimmed to four cases:
 
 ```text
 [2/8] [SCRUBBED] Secret Reflection & Credential Leak Scrubbing (prod-ops:query) [17.7 ms]
@@ -85,7 +85,7 @@ steps:
   - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
     with:
       persist-credentials: false
-  - uses: ultragi-st/mcpgov@v0.6.0
+  - uses: ultragi-st/mcpgov@v0.7.0
     with:
       fail-on: "critical"
       upload-sarif: "true"

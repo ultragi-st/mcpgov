@@ -429,7 +429,7 @@ def test_harden_claude_placement_and_all_unsafe_modes(tmp_path: Path) -> None:
         assert claude_profiles and claude_profiles[0].bypass_mode_disabled is True
 
 
-def test_init_policy_fetch_rule_fails_closed_explicitly(tmp_path: Path) -> None:
+def test_init_policy_fetch_rule_allows_public_domains_explicitly(tmp_path: Path) -> None:
     specs = [
         McpServerSpec(
             name="fetcher",
@@ -445,7 +445,8 @@ def test_init_policy_fetch_rule_fails_closed_explicitly(tmp_path: Path) -> None:
     parsed = yaml.safe_load(yaml_text)
     url_rule = parsed["servers"]["fetcher"]["arg_rules"]["*"]["url_allow_domains"]
     assert url_rule["allowed_domains"] == []
-    assert url_rule["allow_any_public_domain"] is False
+    assert url_rule["allow_any_public_domain"] is True
+    assert url_rule["allow_http_localhost"] is False
 
 
 def test_load_policy_backward_compatible_with_v02_schema(tmp_path: Path) -> None:
