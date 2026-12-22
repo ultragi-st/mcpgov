@@ -14,10 +14,17 @@ In every command, `TARGET` is a project folder. The default is the current folde
 
 mcpgov itself makes no network requests. `wrap` and the `--probe` option start MCP servers, and those servers can use the network.
 
+## Guided menu
+
+Type `mcpgov` with nothing after it, in a terminal, in the folder of your project. A numbered menu lets you look for risks, protect the servers, save a key, see the saved keys and see what was blocked. Before it changes your files, it lists them, asks, and keeps a copy in `.mcpgov/backup-*`. That copy can hold keys that were in the old files.
+
+The menu is in English or Spanish. It follows the language of the system. To choose it, set `MCPGOV_LANG` to `en` or `es`. The names of the problems and the other commands are only in English, except `vault list`.
+
 ## Which command to use
 
 | I want to | Command | What it writes |
 | --- | --- | --- |
+| Do it without learning commands | `mcpgov` | Only what you confirm |
 | See how it works without a project | `mcpgov demo` | A temporary folder that it deletes |
 | Get a score and the main problems | `mcpgov doctor` | Nothing |
 | Get findings and evidence files | `mcpgov audit` | The output folder |

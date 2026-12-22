@@ -1626,17 +1626,9 @@ def _cmd_vault_list(args: argparse.Namespace) -> int:
         print(_canonical_json_dumps({"vault": str(vault_path), "secrets": items}), end="")
         return 0
 
-    print(f"mcpgov vault ({vault_path}): {len(items)} secret(s) (metadata only)")
-    for item in items:
-        scope = item.get("scope") or {}
-        env_srvs = ", ".join(scope.get("allowed_env_servers") or ()) or "-"
-        calls = ", ".join(scope.get("allowed_calls") or ()) or "-"
-        domains = ", ".join(scope.get("url_allow_domains") or ()) or "-"
-        print(f"  - mcpgov://secret/{item['name']}")
-        print(
-            f"      env_servers=[{env_srvs}] | calls=[{calls}] | "
-            f"domains=[{domains}] | updated={item.get('updated_at', '')}"
-        )
+    from mcpgov.guide import detect_lang, format_vault_list
+
+    print(format_vault_list(items, vault_path, detect_lang()), end="")
     return 0
 
 
@@ -2881,6 +2873,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args_list and args_list[0] == "wrap":
         wrap_args = _build_wrap_fast_parser().parse_args(args_list[1:])
         return int(_cmd_wrap(wrap_args))
+    if not args_list:
+        from mcpgov import guide
+
+        if guide.can_run_menu():
+            return guide.run_menu()
     parser = build_parser()
     args = parser.parse_args(args_list)
     handler = args.func

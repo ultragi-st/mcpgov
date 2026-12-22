@@ -38,6 +38,8 @@ uv tool install git+https://github.com/ultragi-st/mcpgov@v0.7.0
 mcpgov audit . --out mcpgov-evidence
 ```
 
+If you prefer a menu, in English or Spanish, type `mcpgov` with nothing after it.
+
 `audit` only reads files. It does not start any server. To check later that nobody edited the evidence or the configuration, run `mcpgov verify mcpgov-evidence/bundle.json --target .`
 
 To apply limits, run `mcpgov setup . --dry-run`. It shows the changes for the assistants that it finds: Claude Code, VS Code, Cursor, Codex, OpenCode, Gemini CLI, Antigravity or OpenClaw. It writes nothing until you run it with `--yes`.
